@@ -39,12 +39,13 @@ const REVIEWS_AT_ONCE = Infinity;
 
 /**
  * The models that review a PR, best first. "opus" is the newest Opus there is. The first one that is set up in T3 Code
- * and didn't write the PR reviews it. If it fails, the next one does. Without any of these it is T3 Code's default model.
+ * and didn't write the PR reviews it. If it fails, the next one does. It runs on its maker's own provider, or on the one
+ * after an "@", as in "opus@claude-work". "default" is T3 Code's default model, for when none of the others is set up.
  */
-const REVIEWERS = ["astra", "opus", "neon"];
+const REVIEWERS = ["astra", "opus", "neon", "default"];
 
 /** The same for security reviews. The model that did the normal review only does this one too if there is no other. */
-const SECURITY_REVIEWERS = ["neon", "astra", "opus"];
+const SECURITY_REVIEWERS = ["neon", "astra", "opus", "default"];
 
 const ASK_REVIEW = "Review this PR. Don't change anything. Say whether it needs a security review.";
 const ASK_SECURITY = "Do a security review of this PR. Don't change anything.";
@@ -1036,8 +1037,17 @@ const Model = Schema.Struct({
 });
 type Model = typeof Model.Type;
 
-/** The models a provider makes itself. Another one that offers them too often has only older versions. */
+/** The models a provider makes itself. Another one that offers them too is only used if the list names it. */
 const MADE_BY: Record<string, RegExp> = { codex: /^gpt-/, claudeAgent: /^claude-/, antigravity: /^gemini-/ };
+const isAnothers = (driverKind: string, model: string) =>
+  !MADE_BY[driverKind]?.test(model) && Object.values(MADE_BY).some((its) => its.test(model.replace(/^.*\//, "")));
+/** What a list calls T3 Code's default model. */
+const DEFAULT = "default";
+/** The model that an entry of a list names, and the provider it has to run on, if it says. */
+const entryOf = (entry: string) => {
+  const [name = "", from] = entry.split("@").map((part) => part.trim());
+  return { name, from };
+};
 /** What providers call how long a model thinks. */
 const EFFORTS = ["reasoningEffort", "effort", "thought_level", "thinking", "variant"];
 
@@ -1071,37 +1081,40 @@ const isOut = (constraints: ReadonlyArray<string>) =>
   (constraints.length > 1 && constraints[0] === "Provider executable is not installed.");
 
 /**
- * The models on a list that are set up, best first. Those in `last` come after the others, in that order. `unsure` says why
- * T3 Code can't tell about a provider just now, and `none` whether no provider at all can be used.
+ * The models on a list that are set up, best first. Each comes with every provider that has it, as one can be off for a
+ * project. Those in `last` come after the others, in that order. `unsure` says why T3 Code can't tell about a provider just
+ * now, and `none` whether no provider at all can be used.
  */
 const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
   withTools(async (call) => {
+    const entries = list.filter((entry) => entry !== DEFAULT).map(entryOf);
     const look = async (refresh: boolean) => {
       const ask = async (input: object) =>
         // It checks each provider that had failed again first, which can take one 90 seconds.
         (await call("orchestrator_capabilities", input, 4 * MINUTE)).providers as ReadonlyArray<any>;
       const providers = await ask(refresh ? { refresh } : {});
       // Without a search it leaves out older models, and most of a long list.
-      const found = (await Promise.all(list.map((search) => (search.trim() === "" ? [] : ask({ search }))))).flat();
+      const found = (await Promise.all(entries.map(({ name }) => (name === "" ? [] : ask({ search: name }))))).flat();
       const usable = [...providers, ...found].filter(({ canRunChildTask }) => canRunChildTask);
-      const models = list.flatMap((name): ReadonlyArray<Model> => {
-        const [best] = usable
+      const models = entries.flatMap(({ name, from }): ReadonlyArray<ReadonlyArray<Model>> => {
+        const its = usable
+          .filter(({ providerInstanceId }) => from === undefined || providerInstanceId === from)
           .flatMap(({ providerInstanceId, driverKind, models }) =>
             models
-              .filter(({ id }: any) => isNamed(name, id))
+              .filter(({ id }: any) => isNamed(name, id) && (from !== undefined || !isAnothers(driverKind, id)))
               .map(({ id, options }: any) => ({
                 model: { instanceId: providerInstanceId, model: id, options: optionsFor(options) },
-                isOwn: MADE_BY[driverKind]?.test(id) === true,
                 // "gemini-pro-orchestrator-neon" is not quite Neon.
                 extra: wordsIn(id).filter((word) => !/^\d+$/.test(word)).length,
                 isFirst: providerInstanceId === driverKind,
               })),
           )
           .sort(
-            (a, b) =>
-              Number(b.isOwn) - Number(a.isOwn) || a.extra - b.extra || newerFirst(a.model.model, b.model.model) || Number(b.isFirst) - Number(a.isFirst),
-          );
-        return best === undefined ? [] : [best.model];
+            (a, b) => a.extra - b.extra || newerFirst(a.model.model, b.model.model) || Number(b.isFirst) - Number(a.isFirst),
+          )
+          .map(({ model }) => model)
+          .filter(({ instanceId }, at, all) => all.findIndex((other) => other.instanceId === instanceId) === at);
+        return its.length === 0 ? [] : [its];
       });
       const unsure = providers.flatMap(({ displayName, providerInstanceId, driverKind, canRunChildTask, constraints, models }) => {
         const why = canRunChildTask
@@ -1113,13 +1126,14 @@ const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
     };
     let found = await look(false);
     if (found.models.length === 0 && found.unsure !== null) found = await look(true);
-    const place = ({ model }: Model) => last.findLastIndex((one) => list.some((name) => isNamed(name, one) && isNamed(name, model)));
-    const models = found.models.filter((one, at, all) => all.findIndex((other) => other.model === one.model && other.instanceId === one.instanceId) === at);
-    return { ...found, models: models.toSorted((a, b) => place(a) - place(b)) };
+    const place = ([best]: ReadonlyArray<Model>) =>
+      last.findLastIndex((one) => entries.some(({ name }) => isNamed(name, one) && isNamed(name, best!.model)));
+    return { ...found, models: found.models.toSorted((a, b) => place(a) - place(b)) };
   });
-const Able = Schema.Struct({ models: Schema.Array(Model), unsure: Schema.NullOr(Schema.String), none: Schema.Boolean });
+const Able = Schema.Struct({ models: Schema.Array(Schema.Array(Model)), unsure: Schema.NullOr(Schema.String), none: Schema.Boolean });
 
 const NO_MODEL = "No model that can review PRs is set up in T3 Code.";
+const DEFAULT_NAME = "T3 Code's default model";
 
 // ---- One review --------------------------------------------------------------------------------
 
@@ -1312,10 +1326,22 @@ const review = workflow(
         const able = yield* step.try(`${name}: which models${again}`, { returns: Able }, modelsFor(list, last));
         if (able.outcome === "failed") failed.push(able.reason);
         const { models, unsure, none } = able.outcome === "failed" ? { models: [], unsure: null, none: true } : able.value;
-        // Without a model, T3 Code takes its default one.
-        const reviewers: ReadonlyArray<Model | undefined> = models.length > 0 ? models : none ? [] : [undefined];
-        let isMissing = able.outcome === "done" && reviewers.length === 0;
-        for (const model of reviewers) {
+        /** Whether none on the list could even start. Only then T3 Code takes its default model, which it does without a `model`. */
+        let isMissing = able.outcome === "done";
+        // A provider that T3 Code can't tell about may be back in a moment, so it gets two waits first.
+        const hasDefault = list.includes(DEFAULT) && !none && (unsure === null || round > 2);
+        /** Why each provider that is off for the project didn't start. */
+        const off = new Map<string | undefined, string>();
+        const worn = new Set<string>();
+        let over = -1;
+        for (const { model, entry } of [...models, [undefined]].flatMap((its, entry) => its.map((model) => ({ model, entry })))) {
+          // An entry's next provider is only for when the one before is off.
+          if (entry === over || off.has(model?.instanceId) || (model === undefined && !(isMissing && hasDefault))) continue;
+          const key = `${model?.instanceId}/${model?.model}`;
+          if (worn.has(key)) {
+            over = entry;
+            continue;
+          }
           if (++tries > 1 && failed.length > 0) yield* isStill(`${name} ${tries}`);
           const nth = tries === 1 ? "" : ` ${tries}`;
           const got: any = yield* within(
@@ -1339,7 +1365,12 @@ const review = workflow(
               Effect.gen(function* () {
                 yield* stuckOf(run.id).delete;
                 yield* reportTrouble("models", NO_MODEL, []);
-                return model?.model ?? (yield* withTools((call) => call("t3_thread_read", { threadId: got.thread.threadId, limit: 1, runLimit: 1 }))).thread.model;
+                if (model !== undefined) return model.model;
+                // The review is there already, so it doesn't wait for a name.
+                return yield* Effect.orElseSucceed(
+                  withTools(async (call) => String((await call("t3_thread_read", { threadId: got.thread.threadId, limit: 1, runLimit: 1 })).thread.model)),
+                  () => DEFAULT_NAME,
+                );
               }),
             );
             return { value: got.value, by, failed: null };
@@ -1347,15 +1378,29 @@ const review = workflow(
           const why = got.reason as string;
           // One that ran out of time was stopped too, but not by the user.
           if (why.includes("turn was stopped") && !why.includes("it was not done after")) return yield* stop("You stopped the reviewer.");
-          if (model === undefined && /has no default model|is disabled for project/.test(why)) isMissing = true;
-          else failed.push(`${model === undefined ? "T3 Code's default model" : nameOf(model.model)}: ${why}`);
+          if (/is disabled for project/.test(why) || (model === undefined && /has no default model/.test(why))) {
+            off.set(model?.instanceId, why);
+            continue;
+          }
+          isMissing = false;
+          over = entry;
+          worn.add(key);
+          failed.push(`${model === undefined ? DEFAULT_NAME : nameOf(model.model)}: ${why}`);
         }
         if (isMissing && unsure === null) {
           if (name !== "security") {
             yield* step(
               "say that there is no model",
               { returns: Schema.Void },
-              reportTrouble("models", NO_MODEL, [`Set up one of these there: ${list.join(", ")}. Or choose a default model. Then push again to get a review.`], 0),
+              reportTrouble(
+                "models",
+                NO_MODEL,
+                [
+                  `Set up one of these there: ${list.filter((entry) => entry !== DEFAULT).join(", ")}.${list.includes(DEFAULT) ? " Or choose a default model." : ""} Then push again to get a review.`,
+                  ...off.values(),
+                ],
+                0,
+              ),
             );
           }
           return { value: null, by: "", failed: NO_MODEL };

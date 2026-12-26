@@ -32,6 +32,8 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 Copy `t3rabbit.ts` into `~/.t3/workflows/`. T3 Code turns it on as soon as the file is there. PRs that are already open get no review until their next push.
 
+To update, replace the file. T3 Code goes on with the old one until every review that it started is over, which can take 7 days if one waits for a model that doesn't work. To get the new one sooner, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
+
 To stop it, remove the file.
 
 ## Usage limits
@@ -56,12 +58,18 @@ They are at the top of `t3rabbit.ts`.
 | `POST_ON_OTHER_REPOS` | Comment on any other repo | None |
 | `CHECK_EVERY_SECONDS` | How often it checks GitHub | 15 |
 | `REVIEWS_AT_ONCE` | How many reviews run at once | No limit |
-| `REVIEWERS` | The models that review, best first | Astra, Opus, Neon |
-| `SECURITY_REVIEWERS` | The models that do security reviews, best first | Neon, Astra, Opus |
+| `REVIEWERS` | The models that review, best first | Astra, Opus, Neon, your default model |
+| `SECURITY_REVIEWERS` | The models that do security reviews, best first | Neon, Astra, Opus, your default model |
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
 
 Models are named without a version: `"opus"` is the newest Opus you have. T3Rabbit takes the first one that is set up in T3 Code and didn't write the PR. If it fails or is at its usage limit, the next one takes over right away, even if that one wrote the PR. Only when none of them works does it wait and try again. A security review goes to another model than the normal one, if there is one.
+
+These lists also decide who gets to see your code:
+
+- A model only runs on its maker's own provider, so Opus runs on Claude. To use another provider, or one of two accounts, add its id in T3 Code: `"opus@claude-work"`.
+- `"default"` is T3 Code's default model. It only reviews when none of the others is set up. Take it out, and nothing that isn't on the list ever reviews.
+- With just one model on the list, no other takes over.
 
 ## Tests
 
