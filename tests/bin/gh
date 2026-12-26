@@ -32,7 +32,7 @@ if (a[0] === "api" && a[1] === "graphql") {
     // Keeps when each repo's PRs were last seen to change, as GitHub does.
     const U = path.join(F, "updated.json"), was = fs.existsSync(U) ? JSON.parse(fs.readFileSync(U, "utf8")) : {}, ids = JSON.parse(/ids: (\[.*?\])\)/.exec(q)[1]).map((i) => i.slice(3)); if (ids.length > 100) die("at most 100");
     if (ids.some((r) => !repos.includes(r))) die("Could not resolve to a node with the global id");
-    const nodes = ids.map((r) => { const all = open.filter((p) => p.repo === r), as = JSON.stringify(all); if (was[r]?.as !== as) was[r] = { as, at: all.length && all.every((p) => p.updatedAt) ? all.map((p) => p.updatedAt).sort().at(-1) : now() }; return { id: `ID:${r}`, nameWithOwner: r, viewerPermission: first(r).perm ?? "ADMIN", isPrivate: first(r).private ?? true, pullRequests: { totalCount: all.length, nodes: all.slice(0, 1).map((p) => ({ updatedAt: was[r].at, headRefOid: p.sha })) } }; });
+    const nodes = ids.map((r) => { const all = open.filter((p) => p.repo === r), as = JSON.stringify(all); if (was[r]?.as !== as) was[r] = { as, at: all.length && all.every((p) => p.updatedAt) ? all.map((p) => p.updatedAt).sort().at(-1) : now() }; return { id: `ID:${r}`, nameWithOwner: r, viewerPermission: first(r).perm ?? s.perm ?? "ADMIN", isPrivate: first(r).private ?? true, pullRequests: { totalCount: all.length, nodes: all.slice(0, 1).map((p) => ({ updatedAt: was[r].at, headRefOid: p.sha })) } }; });
     fs.writeFileSync(U, JSON.stringify(was)); say({ nodes });
   } else if (q.includes("node(id: $repo)")) say({ node: { pullRequests: list(open.filter((p) => `ID:${p.repo}` === v.repo)) } });
   else if (q.includes("reviewThreads(")) {

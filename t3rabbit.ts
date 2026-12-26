@@ -26,9 +26,9 @@ const REVIEW = ["*"];
 
 /**
  * Whose PRs get reviewed besides your own, and by which reviewer. In a list of people, "team" is everyone who can push to
- * the repo, "octocat" is a person or a bot, and "*" and "!" work as above. For instance:
+ * the repo, "octocat" is a person, "dependabot[bot]" is a bot, and "*" and "!" work as above. For instance:
  *
- *   "my-company/*": { full: ["team"], readOnly: ["dependabot"] },
+ *   "my-company/*": { full: ["team"], readOnly: ["dependabot[bot]"] },
  *
  * `full` can run commands on this computer while it reads what is in the PR, so only name who you trust. "*" does nothing
  * there. `readOnly` does nothing yet. People get their reviews as comments, so one of the lists below has to have the repo.
@@ -342,9 +342,11 @@ const graphql = (query: string, variables: Record<string, string | number | null
 
 /** Whether someone with this permission can push, in the words of either of GitHub's APIs. */
 const isPusher = (permission: string | null | undefined) => ["ADMIN", "MAINTAIN", "WRITE"].includes(permission?.toUpperCase() ?? "");
-/** Whether reviews of a repo go on GitHub, by what the user may do there. */
-const postsOn = (permission: string, repo: string) =>
-  has(permission === "ADMIN" ? POST_ON_MY_REPOS : isPusher(permission) ? POST_ON_TEAM_REPOS : POST_ON_OTHER_REPOS, repo);
+const POSTING = { POST_ON_MY_REPOS, POST_ON_TEAM_REPOS, POST_ON_OTHER_REPOS };
+/** Which of the posting lists a repo goes by, from what the user may do there. */
+const postingFor = (permission: string) => (permission === "ADMIN" ? "POST_ON_MY_REPOS" : isPusher(permission) ? "POST_ON_TEAM_REPOS" : "POST_ON_OTHER_REPOS");
+/** Whether reviews of a repo go on GitHub. */
+const postsOn = (permission: string, repo: string) => has(POSTING[postingFor(permission)], repo);
 
 const OPEN_PRS = `pullRequests(states: OPEN, first: 100, after: $after) {
     totalCount
@@ -418,7 +420,7 @@ const prsIn = Effect.fn(function* (query: string, listOf: (data: any) => any, va
     });
 });
 
-/** Someone who opened a PR. The name of a bot ends with "[bot]", as a person can have the same one without it. */
+/** Someone who opened a PR. The name of a bot ends with "[bot]", as somebody could take the one without it. */
 type Opener = { readonly isUser: boolean; readonly isBot: boolean; readonly name: string };
 /** Any stranger could get commands to run here if these counted in `full`. */
 const isTooOpen = (entry: string) => entry.includes("*") && !entry.startsWith("!");
@@ -429,8 +431,10 @@ const fullFor = (repo: string) => {
 };
 const isTeam = (entry: string) => /^!?team$/i.test(entry);
 /** Whether an entry of a list of people is about this one by name. */
-const isAbout = (entry: string, { isBot, name }: Opener) =>
-  !isTeam(entry) && name !== "" && (matches(entry, name) || (isBot && matches(entry, name.replace("[bot]", ""))));
+const isAbout = (entry: string, { name }: Opener) => !isTeam(entry) && name !== "" && matches(entry, name);
+/** Whether a list has people that get reviews if they are posted. Nobody is on the team where the user can't push. */
+const hasPeople = (list: ReadonlyArray<string>, permission: string) =>
+  list.some((entry) => !entry.startsWith("!") && !entry.endsWith("[bot]") && (!isTeam(entry) || isPusher(permission)));
 /** Whether a list of people has this one, or null if that depends on whether they can push and GitHub can't tell. */
 const isIn = Effect.fn(function* (list: ReadonlyArray<string>, who: Opener, canPush: Effect.Effect<boolean | null>) {
   for (const entry of list.toReversed()) {
@@ -464,7 +468,8 @@ const prsOfRepo = new Map<string, { readonly at: number; readonly as: string; re
 
 /**
  * Every open PR of others that is on the list, or was. Asks GitHub once for each 100 repos, and then only for the PRs of
- * those where something changed. `repos` has the ones it looked at.
+ * those where something changed. `repos` has the ones it looked at, and `unposted` those where people get no reviews as
+ * a posting list doesn't have the repo.
  */
 const othersPrs = Effect.fn(function* () {
   const now = Date.now();
@@ -533,7 +538,13 @@ const othersPrs = Effect.fn(function* () {
     }),
     { concurrency: 4 },
   );
-  return { prs: prs.flat(), repos: new Set(repos.map(({ nameWithOwner }) => nameWithOwner as string)) };
+  return {
+    prs: prs.flat(),
+    repos: new Set(repos.map(({ nameWithOwner }) => nameWithOwner as string)),
+    unposted: repos
+      .filter(({ nameWithOwner: repo, viewerPermission }) => !postsOn(viewerPermission, repo) && hasPeople(fullFor(repo), viewerPermission))
+      .map(({ nameWithOwner, viewerPermission }) => ({ repo: nameWithOwner as string, list: postingFor(viewerPermission) })),
+  };
 });
 
 /** Every open PR that this deals with, the user's own first, in any repo. */
@@ -554,6 +565,7 @@ const openPrs = Effect.fn(function* () {
       ...others.prs,
     ],
     repos: others.repos,
+    unposted: others.unposted,
   };
 });
 
@@ -1910,7 +1922,7 @@ const warning = workflow(
 
 /** Warns once a day while something keeps failing, and takes it back once it works. */
 const reportTrouble = Effect.fn(function* (
-  kind: "devices" | "reviews" | "setting" | "stuck" | "threads",
+  kind: "devices" | "posting" | "reviews" | "setting" | "stuck" | "threads",
   problem: string,
   details: ReadonlyArray<string>,
   wait = TROUBLE_WAIT,
@@ -2208,7 +2220,19 @@ const watch = workflow(
           "PR reviews have stopped. Pushes made meanwhile get theirs once this works again.",
           looked.outcome === "failed" ? [looked.reason] : [],
         );
-        if (looked.outcome === "done") yield* reportStuck(new Map((yield* openPrs()).prs.map(({ pr }) => [pr.url, pr])));
+        if (looked.outcome === "failed") return;
+        const { prs, unposted } = yield* openPrs();
+        yield* reportStuck(new Map(prs.map(({ pr }) => [pr.url, pr])));
+        yield* reportTrouble(
+          "posting",
+          "Some people in `full` of ALSO_REVIEW get no reviews, as nothing is posted in these repos.",
+          Object.keys(POSTING).flatMap((list) => {
+            const all = unposted.filter((one) => one.list === list).map(({ repo }) => repo);
+            const more = all.length > 3 ? ` and ${all.length - 3} more` : "";
+            return all.length === 0 ? [] : [`Add ${all.slice(0, 3).join(", ")}${more} to \`${list}\`, or leave people there out of \`full\`.`];
+          }),
+          0,
+        );
       }),
     );
     // The next minute tries again.
