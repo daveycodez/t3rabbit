@@ -1,4 +1,5 @@
 // Adapted from T3 Code's evals/workflow-authoring/grade.ts. MIT License, Copyright (c) 2026 T3 Tools Inc.
+// The full license text is in grade.LICENSE, beside this file.
 // Grades a workflow file the way the server would use it: loaded by the real loader, registered
 // in the real engine on a throwaway database, and driven with a stand-in for agents.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
