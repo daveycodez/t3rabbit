@@ -23,9 +23,10 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 ## What it needs
 
-- T3 Code, running on a Mac that stays on
+- T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
 - The [GitHub CLI](https://cli.github.com), signed in
-- Codex, Claude and Antigravity set up in T3 Code
+- The `sqlite3` command on your `PATH`, version 3.33 or newer for its JSON output. Macs come with it, many Linux systems don't. Without it, old review threads stay, and so do outdated messages that wait in a thread's queue.
+- At least one AI model set up in T3 Code. T3Rabbit looks for Astra, Opus and Neon, which come with Codex, Claude and Antigravity. Without any of them it uses your default model. With two or more, the model that wrote the code isn't the one that reviews it.
 
 ## Install
 
@@ -45,8 +46,12 @@ They are at the top of `t3rabbit.ts`.
 | `POST_ON_OTHER_REPOS` | Comment on any other repo | None |
 | `CHECK_EVERY_SECONDS` | How often it checks GitHub | 15 |
 | `REVIEWS_AT_ONCE` | How many reviews run at once | No limit |
+| `REVIEWERS` | The models that review, best first | Astra, Opus, Neon |
+| `SECURITY_REVIEWERS` | The models that do security reviews, best first | Neon, Astra, Opus |
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
+
+Models are named without a version: `"opus"` is the newest Opus you have. T3Rabbit takes the first one that is set up in T3 Code and didn't write the PR. If it fails or is at its usage limit, the next one takes over right away, even if that one wrote the PR. Only when none of them works does it wait and try again. A security review goes to another model than the normal one, if there is one.
 
 ## Tests
 

@@ -1,7 +1,8 @@
-// Reviews every PR I open and every push to one, and posts what it finds on GitHub as me. The agent that wrote the PR
-// fixes that or replies to it there, and gets a message once a review is done. GitHub remembers it all: a review reads the
-// open comments and their replies first, and a reply alone gets an answer too. For a repo that gets nothing on GitHub, all
-// of that goes through the thread that has the PR. If none has it, what a review finds opens a new one.
+// Reviews every PR the user opens and every push to one, and posts what it finds on GitHub from their account. The agent
+// that wrote the PR fixes that or replies to it there, and gets a message once a review is done. GitHub remembers it all:
+// a review reads the open comments and their replies first, and a reply alone gets an answer too. For a repo that gets
+// nothing on GitHub, all of that goes through the thread that has the PR. If none has it, what a review finds opens a
+// new one.
 //
 // T3 Code reloads it on save. Raise a workflow's `version` when you change its steps: T3 Code then goes on with the
 // whole old file until no run of the old version is left.
@@ -15,16 +16,16 @@ const { every, Tick, store, start, runs, cancel } = T3;
 
 // ---- Settings ----------------------------------------------------------------------------------
 
-// In each list "*" is all, "auth-ts/*" is an account, "auth-ts/auth-ts" is one repo, and "!" leaves out what follows it.
+// In each list "*" is all, "owner/*" is an account, "owner/repo" is one repo, and "!" leaves out what follows it.
 // The last one that matches counts.
 
 /** Repos whose PRs get reviewed. */
 const REVIEW = ["*"];
 
-/** Repos I am an admin of that get the review posted on GitHub. For any that doesn't, it goes to the thread. */
+/** Repos you're an admin of that get the review posted on GitHub. For any that doesn't, it goes to the thread. */
 const POST_ON_MY_REPOS = ["*"];
 
-/** The same for repos I can push to, but am no admin of. */
+/** The same for repos you can push to, but are no admin of. */
 const POST_ON_TEAM_REPOS: Array<string> = [];
 
 /** The same for all other repos. */
@@ -54,7 +55,7 @@ const FIX_ON_GITHUB =
 const FIX_HERE =
   "Make these changes and push. Only skip one if it's wrong, or too unlikely to be worth the code it adds, and say why.";
 
-/** Its name on GitHub, on the check and in messages, as all of it is from my account. */
+/** Its name on GitHub, on the check and in messages, as all of it is from the user's account. */
 const NAME = "T3Rabbit";
 /** Review threads, and copies of repos, are deleted this long after they were last used. */
 const KEEP_REVIEWS_DAYS = 30;
@@ -65,7 +66,7 @@ const HOME = homedir();
 const T3_HOME = join(HOME, ".t3");
 /** Reviewers run in T3 Code's "No project", and read the PR from a checkout of its own. */
 const REVIEW_PROJECT = join(T3_HOME, "scratch");
-const CHECKOUTS = join(T3_HOME, "pr-reviews");
+const CHECKOUTS = join(T3_HOME, "t3rabbit");
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -81,7 +82,7 @@ const THREAD_WAIT_OFF = 60 * MINUTE;
 const GIVE_UP = 7 * DAY;
 /** How often linked devices are asked which PRs their threads have, to know it once they sleep. */
 const ASK_DEVICES_EVERY = 10 * MINUTE;
-/** Something has to fail for this long before it is worth telling me. */
+/** Something has to fail for this long before it is worth telling the user. */
 const TROUBLE_WAIT = 30 * MINUTE;
 
 // ---- Shapes ------------------------------------------------------------------------------------
@@ -102,7 +103,7 @@ const Pr = Schema.Struct({
   title: Schema.String,
   /** Whether its reviews go on GitHub. */
   posts: Schema.Boolean,
-  /** Whether I can put a check on its commits. */
+  /** Whether the user can put a check on its commits. */
   checks: Schema.Boolean,
   isPrivate: Schema.Boolean,
 });
@@ -180,7 +181,7 @@ const Stuck = Schema.Struct({
 
 const At = Schema.Struct({ environmentId: Schema.String, threadId: Schema.String });
 type Where = typeof At.Type;
-/** The threads on linked devices that matter to my open PRs, as T3 Code last listed them. */
+/** The threads on linked devices that matter to the user's open PRs, as T3 Code last listed them. */
 const Linked = Schema.Struct({
   at: Schema.Number,
   threads: Schema.Array(
@@ -199,19 +200,19 @@ const Linked = Schema.Struct({
   ),
 });
 
-const PRS = "github-review/pr/";
-const REPOS = "github-review/repo/";
-const UNTOLD = "github-review/untold/";
-const STUCK = "github-review/stuck/";
+const PRS = "t3rabbit/pr/";
+const REPOS = "t3rabbit/repo/";
+const UNTOLD = "t3rabbit/untold/";
+const STUCK = "t3rabbit/stuck/";
 const stateOf = (url: string) => store.entry(`${PRS}${url}`, State);
-/** What I said to remember about a repo. Unlike what is known of a PR, it stays. */
+/** What the user said to remember about a repo. Unlike what is known of a PR, it stays. */
 const rulesOf = (repo: string) => store.entry(`${REPOS}${repo}`, Schema.Array(Schema.String));
 const untoldOf = (url: string) => store.entry(`${UNTOLD}${url}`, Untold);
 const stuckOf = (runId: string) => store.entry(`${STUCK}${runId}`, Stuck);
-const turnedOn = store.entry("github-review/turned-on", Schema.Number);
-const linkedEntry = store.entry("github-review/linked-threads", Linked);
+const turnedOn = store.entry("t3rabbit/turned-on", Schema.Number);
+const linkedEntry = store.entry("t3rabbit/linked-threads", Linked);
 /** Since when something has kept failing. */
-const troubleOf = (kind: string) => store.entry(`github-review/trouble/${kind}`, Schema.Number);
+const troubleOf = (kind: string) => store.entry(`t3rabbit/trouble/${kind}`, Schema.Number);
 /** Changes what is known of a PR, if anything is. */
 const note = (url: string, change: (state: State) => State) =>
   stateOf(url).update((last) => (Option.isSome(last) ? change(last.value) : undefined));
@@ -311,7 +312,7 @@ const OPEN_PRS = `query($after: String) {
   } }
 }`;
 
-/** Every PR I have open, in any repo. Fails rather than leave one out. */
+/** Every PR the user has open, in any repo. Fails rather than leave one out. */
 const openPrs = Effect.fn(function* () {
   const nodes: Array<any> = [];
   let after: string | null = null;
@@ -360,11 +361,11 @@ const prNow = (url: string) =>
   }));
 
 /**
- * Everything the workflow writes on GitHub ends with a note that nobody sees, as it is all from my account: it tells
- * its words from the agent's and mine, and what a review has posted already when a step runs again.
+ * Everything the workflow writes on GitHub ends with a note that nobody sees, as it is all from the user's account: it
+ * tells its words from the agent's and the user's, and what a review has posted already when a step runs again.
  */
-const mark = (runId: string, what: string) => `\n\n<!-- github-review:${what}:${runId} -->`;
-const MARK = /\n*<!-- github-review:(\w+):(\S+) -->/;
+const mark = (runId: string, what: string) => `\n\n<!-- t3rabbit:${what}:${runId} -->`;
+const MARK = /\n*<!-- t3rabbit:(\w+):(\S+) -->/;
 /** A model's name, from what T3 Code calls it: "GPT-6.3 Astra" for "gpt-6.3-astra", "Claude Opus 5.6" for "claude-opus-5-6". */
 const nameOf = (model: string) =>
   model
@@ -421,7 +422,7 @@ const inRepo = ({ repo, number }: { readonly repo: string; readonly number: numb
   return { owner, name, number };
 };
 
-/** The comments that reviews left on a PR, and the replies from my account. What others write there is not for an agent. */
+/** The comments that reviews left on a PR, and the replies from the user's account. What others write there is not for an agent. */
 const commentsOn = Effect.fn(function* (pr: { readonly url: string; readonly repo: string; readonly number: number }) {
   const { read = {} } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
   const all: Array<Comment> = [];
@@ -461,11 +462,11 @@ const commentsOn = Effect.fn(function* (pr: { readonly url: string; readonly rep
   return all;
 });
 /**
- * Whether a comment got a reply that the reviewer has to read. It is the agent's or mine: both are from my account.
+ * Whether a comment got a reply that the reviewer has to read. It is the agent's or the user's: both are from one account.
  * On a resolved one that is only one about what to remember, as agents say there what they fixed.
  */
 const hasReply = ({ resolved, unread, notes }: Comment) => unread !== null && (!resolved || notes);
-/** Whether it is up to me: the reviewer insisted, and the agent still wouldn't. */
+/** Whether it is up to the user: the reviewer insisted, and the agent still wouldn't. */
 const needsMe = ({ resolved, refused }: Comment) => !resolved && refused;
 /** Whether the agent still has to do something about it. */
 const needsAgent = (comment: Comment) => !comment.resolved && !comment.refused && !hasReply(comment);
@@ -566,7 +567,7 @@ const placeIn = (files: ReturnType<typeof changedIn>, where: string): Place | nu
   return whole === null ? null : { path: whole, from: null, to: null };
 };
 
-/** Leaves out where things are on this Mac, which nobody on GitHub needs to know. */
+/** Leaves out where things are on this computer, which nobody on GitHub needs to know. */
 const tidy = (words: string) =>
   words
     .replace(new RegExp(`${CHECKOUTS.replace(/[.\\]/g, "\\$&")}/runs/[^/\\s]+/code/`, "g"), "")
@@ -654,7 +655,7 @@ const showCheck = (pr: Pr, state: "pending" | "success" | "error", description: 
 
 // ---- T3 Code -----------------------------------------------------------------------------------
 
-/** Where this Mac's T3 Code answers. `t3 mcp url` can name its address on the internet, which is slower. */
+/** Where this computer's T3 Code answers. `t3 mcp url` can name its address on the internet, which is slower. */
 const t3Origin = Effect.catch(
   Effect.map(
     disk(() => readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8")),
@@ -698,7 +699,7 @@ const openTools = async (origin: string, token: string) => {
   await send({
     id: 0,
     method: "initialize",
-    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "pr-review", version: "1" } },
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t3rabbit", version: "1" } },
   });
   await send({ method: "notifications/initialized" });
   let id = 0;
@@ -730,7 +731,7 @@ const withTools = Effect.fn(function* <A>(use: (call: Tools) => Promise<A>) {
   }
   // As one of the outside agents T3 Code lets use its tools.
   const { token } = yield* signIn("1h", [
-    "--subject", "mcp-client", "--scope", "orchestration:read", "--label", "pr-review threads",
+    "--subject", "mcp-client", "--scope", "orchestration:read", "--label", "t3rabbit threads",
   ]);
   const call = yield* disk(() => openTools(origin, token));
   opened = { origin, until: Date.now() + 50 * MINUTE, call };
@@ -739,7 +740,7 @@ const withTools = Effect.fn(function* <A>(use: (call: Tools) => Promise<A>) {
 
 /**
  * Every PR a thread has, closed ones too: T3 Code can go on calling a PR closed long after it was reopened.
- * GitHub says which are open. `on` names its device, if that isn't this Mac.
+ * GitHub says which are open. `on` names its device, if that isn't this computer.
  */
 const prsOf = async (call: Tools, threadId: string, on: object) => {
   const linked: Array<any> = [];
@@ -757,10 +758,10 @@ const isNotFound = ({ message }: Error, threadId: string) =>
   message.includes("thread_not_found") || message.includes(`Thread ${threadId} was not found`);
 const isPr = (url: string) => (pr: any) => pr.url.toLowerCase() === url.toLowerCase() && pr.source !== "stack-dismissed";
 
-/** This Mac's id, by which threads that moved or were handed over name it. */
+/** This computer's id, by which threads that moved or were handed over name it. */
 const homeId = Effect.orElseSucceed(
   Effect.map(disk(() => readFile(join(T3_HOME, "userdata/environment-id"), "utf8")), (id) => id.trim()),
-  () => "this Mac",
+  () => "this computer",
 );
 
 /** Every thread T3 Code lists on one device, either the archived ones or all others. */
@@ -775,7 +776,7 @@ const listThreads = async (call: Tools, on: object, archived: boolean) => {
   return threads;
 };
 
-/** Every thread on one linked device, or on this Mac, with all of its PRs. */
+/** Every thread on one linked device, or on this computer, with all of its PRs. */
 const threadsOn = async (call: Tools, environment?: string) => {
   const on = environment === undefined ? {} : { environmentId: environment };
   // An archived one gets no messages, but the copy that a move left behind says where the thread went.
@@ -797,7 +798,7 @@ const threadsOn = async (call: Tools, environment?: string) => {
   return threads;
 };
 
-/** Every device linked to this Mac that can be written to, and whether it answers. */
+/** Every device linked to this computer that can be written to, and whether it answers. */
 const linkedDevices = async (call: Tools) =>
   ((await call("t3_environment_links", {})).links as ReadonlyArray<{
     readonly environmentId: string;
@@ -809,8 +810,8 @@ const linkedDevices = async (call: Tools) =>
 const later = (a: string, b: string) => (Date.parse(b) > Date.parse(a) ? b : a);
 
 /**
- * Finds who gets the review of a PR, on this Mac and every linked device. The threads of a device that is off stand in
- * for it as they were when it last answered. `opened` has the titles of the threads that were just opened for a PR.
+ * Finds who gets the review of a PR, on this computer and every linked device. The threads of a device that is off
+ * stand in for it as they were when it last answered. `opened` has the titles of the threads that were just opened for a PR.
  */
 const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: ReadonlyMap<string, string | undefined>) {
   const home = yield* homeId;
@@ -819,7 +820,7 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
     const answered = new Map<string, Array<any>>();
     const ask = async (device: { readonly environmentId: string; readonly label: string; readonly status: string }) => {
       // One that is off is no trouble. One that is on, or whose link ran out, is.
-      if (device.status === "expired") trouble.push(`${device.label}: its link to this Mac has expired. Link it again.`);
+      if (device.status === "expired") trouble.push(`${device.label}: its link to this computer has expired. Link it again.`);
       if (device.status !== "reachable") return;
       await threadsOn(call, device.environmentId).then(
         (threads) => answered.set(device.environmentId, threads),
@@ -948,7 +949,7 @@ const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, 
  */
 const isWork = (task: any) =>
   !String(task.taskId).startsWith("pull-request-watch:") && (task.awaited || !["command", "monitor"].includes(task.kind));
-/** Whether a thread's agent waits for me, for another thread, or for work it left running. */
+/** Whether a thread's agent waits for the user, for another thread, or for work it left running. */
 const isWaiting = (thread: any): boolean =>
   // The first is what a listed thread has, the second one that is read by itself.
   thread.waitingForInput ||
@@ -970,7 +971,7 @@ const isDone = ({ threadId, environment }: Thread) =>
     () => true,
   );
 
-/** The last thing a thread's agent said, or null if I stopped it. Fails if the thread can't be asked. */
+/** The last thing a thread's agent said, or null if the user stopped it. Fails if the thread can't be asked. */
 const answerOf = ({ threadId, environment }: Thread) =>
   withTools(async (call) => {
     const on = environment == null ? {} : { environmentId: environment };
@@ -1259,7 +1260,7 @@ const diffAt = (runId: string, code: string, name: string, base: string | undefi
 type Open = { readonly name: string; readonly comment: Comment | null; readonly point: Kept };
 
 const review = workflow(
-  "github-review",
+  "t3rabbit",
   {
     version: 2,
     payload: Schema.Struct({
@@ -1289,7 +1290,7 @@ const review = workflow(
     const label = `${pr.repo}#${pr.number}`;
     yield* title(`${label} ${pr.title}`);
 
-    const files = yield* within("pr-checkout", { limit: 1 }, step("checkout", { returns: CheckedOut }, checkOut(pr, run.id)));
+    const files = yield* within("t3rabbit-checkout", { limit: 1 }, step("checkout", { returns: CheckedOut }, checkOut(pr, run.id)));
     if (files.gone !== "") return yield* skip(files.gone);
     yield* step("show that it started", { returns: Schema.Void }, showCheck(pr, "pending", "Reviewing"));
 
@@ -1318,7 +1319,7 @@ const review = workflow(
           if (++tries > 1 && failed.length > 0) yield* isStill(`${name} ${tries}`);
           const nth = tries === 1 ? "" : ` ${tries}`;
           const got: any = yield* within(
-            "pr-reviewers",
+            "t3rabbit-reviewers",
             { limit: Math.min(REVIEWS_AT_ONCE, Number.MAX_SAFE_INTEGER) },
             agent.try(`${name}${nth}`, {
               project: REVIEW_PROJECT,
@@ -1344,7 +1345,7 @@ const review = workflow(
             return { value: got.value, by, failed: null };
           }
           const why = got.reason as string;
-          // One that ran out of time was stopped too, but not by me.
+          // One that ran out of time was stopped too, but not by the user.
           if (why.includes("turn was stopped") && !why.includes("it was not done after")) return yield* stop("You stopped the reviewer.");
           if (model === undefined && /has no default model|is disabled for project/.test(why)) isMissing = true;
           else failed.push(`${model === undefined ? "T3 Code's default model" : nameOf(model.model)}: ${why}`);
@@ -1624,7 +1625,7 @@ const review = workflow(
             }),
           )).url;
     const stillKept = verdicts.filter(({ comment, is }) => comment === null && is === "still needed");
-    /** The agent is asked about these again. The others are up to me: it was asked twice, and still wouldn't. */
+    /** The agent is asked about these again. The others are up to the user: it was asked twice, and still wouldn't. */
     const askAgain = stillKept.filter(({ point }) => !point.insisted);
     const upToMe = stillKept.filter(({ point }) => point.insisted);
     yield* step(
@@ -1674,7 +1675,7 @@ const review = workflow(
 
 // ---- Telling the thread ------------------------------------------------------------------------
 
-const MESSAGE = "github-review-message";
+const MESSAGE = "t3rabbit-message";
 /**
  * Sends a thread its message. Then it reminds it once of comments that it neither resolved nor replied to, and has the
  * reviewer read what it said to changes that aren't on GitHub.
@@ -1808,15 +1809,15 @@ const tellThread = workflow(
 
 // ---- Watching GitHub ---------------------------------------------------------------------------
 
-/** Asks me to look at something that keeps reviews from working. */
+/** Asks the user to look at something that keeps reviews from working. */
 const warning = workflow(
-  "github-review-warning",
+  "t3rabbit-warning",
   {
     version: 1,
     payload: Schema.Struct({
       problem: Schema.String,
       details: Schema.Array(Schema.String),
-      /** Whether it is said only once, and stays until I have seen it. */
+      /** Whether it is said only once, and stays until the user has seen it. */
       isOnce: Schema.optional(Schema.Boolean),
     }),
   },
@@ -1864,7 +1865,7 @@ type Listed = Effect.Success<ReturnType<typeof runs>>[number];
 const reviewOf = (url: string) =>
   Effect.map(runs({ workflow: review, keyPrefix: `${url}@`, limit: 10 }), (all: ReadonlyArray<Listed>) => all.find(({ endedAt }) => endedAt === null));
 
-/** Tells me about reviews that can't go on, here and on the PR. They are tried again until they can. */
+/** Tells the user about reviews that can't go on, here and on the PR. They are tried again until they can. */
 const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
   const now = Date.now();
   const paused: ReadonlyArray<Listed> = [
@@ -1979,7 +1980,7 @@ const look = Effect.fn(function* () {
   const all = yield* allThreads([...open.keys()], new Map(untold.map(({ url, message }) => [url, message.opened])));
   yield* reportTrouble(
     "devices",
-    "PR reviews can't find threads on your linked devices. This Mac's own threads still get theirs.",
+    "PR reviews can't find threads on your linked devices. This computer's own threads still get theirs.",
     all.trouble,
   );
 
@@ -2066,7 +2067,7 @@ const look = Effect.fn(function* () {
  * one, wouldn't be over before the next run.
  */
 const keepLooking = Effect.fn(function* () {
-  const every = Number(process.env.PR_REVIEW_LOOK_EVERY_MS ?? CHECK_EVERY_SECONDS * 1000);
+  const every = Number(process.env.T3RABBIT_LOOK_EVERY_MS ?? CHECK_EVERY_SECONDS * 1000);
   const end = Date.now() + 58_000;
   for (let started = 0; ; ) {
     const began = Date.now();
@@ -2079,7 +2080,7 @@ const keepLooking = Effect.fn(function* () {
 });
 
 const watch = workflow(
-  "github-review-watch",
+  "t3rabbit-watch",
   { version: 1, payload: Tick, triggers: [every("1 minute")], concurrency: 1 },
   Effect.fn(function* ({ scheduledAt }) {
     // Runs that had to wait for a slow one would each make the next wait too. The one after it is due by now.
@@ -2108,7 +2109,7 @@ const watch = workflow(
 // ---- Deleting old review threads ---------------------------------------------------------------
 
 /**
- * Threads that reviews made, also those of the pr-review workflow before this one, once the run has been over and the thread idle for 30 days.
+ * Threads that T3Rabbit's reviews made, once the run has been over and the thread idle for 30 days.
  * Only a thread a run made names that run, so the threads that wrote the PRs never match.
  * T3 Code deletes a thread's side chats and subagents with it, so one stays while any of those was active since.
  * One whose agent is still at it, waits for an answer, or left something running is in use however long ago that began.
@@ -2137,9 +2138,9 @@ const oldReviewThreads = Effect.fn(function* (only?: string) {
      SELECT thread.thread_id AS id
      FROM orchestration_v2_projection_threads AS thread
      JOIN workflow_runs AS run ON run.run_id = json_extract(thread.payload_json, '$.workflowRun.runId')
-     WHERE json_extract(thread.payload_json, '$.workflowRun.workflow') IN ('github-review', 'pr-review')
+     WHERE json_extract(thread.payload_json, '$.workflowRun.workflow') = 't3rabbit'
        AND json_extract(thread.payload_json, '$.lineage.workflowStep') = 1
-       AND run.workflow IN ('github-review', 'pr-review') AND run.ended_at < '${before}'
+       AND run.workflow = 't3rabbit' AND run.ended_at < '${before}'
        AND thread.deleted_at IS NULL
        AND thread.thread_id NOT IN (SELECT id FROM inUse)${only === undefined ? "" : ` AND thread.thread_id = '${only.replaceAll("'", "''")}'`}
      ORDER BY thread.updated_at LIMIT 200`,
@@ -2188,7 +2189,7 @@ const deleteThread = (origin: string, token: string, threadId: string) =>
               _tag: "Request",
               id: "0",
               tag: "orchestration.dispatchCommand",
-              payload: { type: "thread.delete", commandId: `pr-review-cleanup:${threadId}`, threadId },
+              payload: { type: "thread.delete", commandId: `t3rabbit-cleanup:${threadId}`, threadId },
               headers: [],
             }),
           );
@@ -2205,11 +2206,11 @@ const deleteThread = (origin: string, token: string, threadId: string) =>
   );
 
 const cleanup = workflow(
-  "github-review-cleanup",
+  "t3rabbit-cleanup",
   { version: 1, payload: Tick, triggers: [every("1 day")], concurrency: 1 },
   Effect.fn(function* () {
     const cleaned = yield* within(
-      "pr-checkout",
+      "t3rabbit-checkout",
       { limit: 1 },
       step.try("delete old copies of repos", { returns: Schema.Void }, deleteOldRepos()),
     );
@@ -2221,11 +2222,11 @@ const cleanup = workflow(
         if (old.length === 0) return 0;
         const origin = yield* t3Origin;
         // T3 Code's app may delete threads, so the sign-in for it ends right after.
-        const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "pr-review cleanup"]);
+        const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "t3rabbit cleanup"]);
         let count = 0;
         yield* Effect.gen(function* () {
           for (const threadId of old) {
-            // I may have gone back to it, or to one under it, while others were deleted.
+            // The user may have gone back to it, or to one under it, while others were deleted.
             if ((yield* oldReviewThreads(threadId)).length === 0) continue;
             yield* deleteThread(origin, token, threadId);
             count++;
