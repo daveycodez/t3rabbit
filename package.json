@@ -1,6 +1,7 @@
 {
   "name": "t3rabbit",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "test": "tests/run.sh"
