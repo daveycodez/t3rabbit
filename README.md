@@ -23,7 +23,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 ## What it needs
 
-- T3 Code, running on a Mac that stays on
+- T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
 - The [GitHub CLI](https://cli.github.com), signed in
 - Codex, Claude and Antigravity set up in T3 Code
 
