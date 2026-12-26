@@ -36,25 +36,14 @@ const CHECK_EVERY_SECONDS = 15;
 /** How many reviews can run at once, such as 2. Infinity is no limit. */
 const REVIEWS_AT_ONCE = Infinity;
 
-const ASTRA = {
-  is: /astra/i,
-  model: {
-    instanceId: "codex",
-    model: "gpt-6.3-astra",
-    // Standard speed, whatever ~/.codex/config.toml says. "priority" is Fast mode.
-    options: [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "default" }],
-  },
-};
-const OPUS = {
-  is: /opus/i,
-  model: { instanceId: "claudeAgent", model: "claude-opus-5-6", options: [{ id: "effort", value: "high" }] },
-};
-const NEON = {
-  model: { instanceId: "antigravity", model: "gemini-4-neon", options: [{ id: "thought_level", value: "high" }] },
-};
-/** The first of these reviews a PR, unless the thread that wrote it is on that model now: then the next one does. */
-const REVIEWERS = [ASTRA, OPUS];
-const reviewerFor = (author: Author | null) => REVIEWERS.find(({ is }) => !is.test(author?.model ?? "")) ?? REVIEWERS[0]!;
+/**
+ * The models that review a PR, best first. "opus" is the newest Opus there is. The first one that is set up in T3 Code
+ * and didn't write the PR reviews it. If it fails, the next one does. Without any of these it is T3 Code's default model.
+ */
+const REVIEWERS = ["astra", "opus", "neon"];
+
+/** The same for security reviews. The model that did the normal review only does this one too if there is no other. */
+const SECURITY_REVIEWERS = ["neon", "astra", "opus"];
 
 const ASK_REVIEW = "Review this PR. Don't change anything. Say whether it needs a security review.";
 const ASK_SECURITY = "Do a security review of this PR. Don't change anything.";
@@ -377,8 +366,9 @@ const prNow = (url: string) =>
 const mark = (runId: string, what: string) => `\n\n<!-- github-review:${what}:${runId} -->`;
 const MARK = /\n*<!-- github-review:(\w+):(\S+) -->/;
 /** A model's name, from what T3 Code calls it: "GPT-6.3 Astra" for "gpt-6.3-astra", "Claude Opus 5.6" for "claude-opus-5-6". */
-const nameOf = ({ model }: { readonly model: { readonly model: string } }) =>
-  model.model
+const nameOf = (model: string) =>
+  model
+    .replace(/^.*\//, "")
     .replace(/(\d)-(?=\d)/g, "$1.")
     .replace(/(^|-)([a-z])/g, (_, dash, letter) => `${dash && " "}${letter.toUpperCase()}`)
     .replaceAll("-", " ")
@@ -684,10 +674,10 @@ const REFUSED = "T3 Code answered ";
 /** Opens T3 Code's tools, the ones its agents have. Returns a function that calls one. */
 const openTools = async (origin: string, token: string) => {
   let session: string | null = null;
-  const send = async (message: object) => {
+  const send = async (message: object, timeout = 20_000) => {
     const response = await fetch(`${origin}/mcp`, {
       method: "POST",
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeout),
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
@@ -712,8 +702,8 @@ const openTools = async (origin: string, token: string) => {
   });
   await send({ method: "notifications/initialized" });
   let id = 0;
-  return async (name: string, input: object): Promise<any> => {
-    const reply = await send({ id: ++id, method: "tools/call", params: { name, arguments: input } });
+  return async (name: string, input: object, timeout?: number): Promise<any> => {
+    const reply = await send({ id: ++id, method: "tools/call", params: { name, arguments: input } }, timeout);
     if (reply?.error || reply?.result?.isError || !reply?.result?.structuredContent) {
       throw new Error(`${name}: ${JSON.stringify(reply?.error ?? reply?.result?.content ?? reply).slice(0, 300)}`);
     }
@@ -1036,6 +1026,100 @@ const isQueued = (run: { readonly id: string }) =>
     () => false,
   );
 
+// ---- Which model reviews -----------------------------------------------------------------------
+
+const Model = Schema.Struct({
+  instanceId: Schema.String,
+  model: Schema.String,
+  options: Schema.Array(Schema.Struct({ id: Schema.String, value: Schema.Union([Schema.String, Schema.Boolean]) })),
+});
+type Model = typeof Model.Type;
+
+/** The models a provider makes itself. Another one that offers them too often has only older versions. */
+const MADE_BY: Record<string, RegExp> = { codex: /^gpt-/, claudeAgent: /^claude-/, antigravity: /^gemini-/ };
+/** What providers call how long a model thinks. */
+const EFFORTS = ["reasoningEffort", "effort", "thought_level", "thinking", "variant"];
+
+const wordsIn = (model: string) => model.toLowerCase().replace(/^.*\//, "").split(/[^a-z0-9]+/).filter(Boolean);
+/** Whether a model is the one that a list calls `name`, in any version. */
+const isNamed = (name: string, model: string) => {
+  const words = wordsIn(name);
+  return words.length > 0 && `-${wordsIn(model).join("-")}-`.includes(`-${words.join("-")}-`);
+};
+/** A model's version, as in [5, 6]. A date, which some end with, is not part of it. */
+const versionOf = (model: string) => wordsIn(model).filter((word) => /^\d{1,3}$/.test(word)).map(Number);
+const newerFirst = (a: string, b: string) => {
+  const [one, other] = [versionOf(a), versionOf(b)];
+  for (let at = 0; at < Math.max(one.length, other.length); at++) {
+    const by = (other[at] ?? -1) - (one[at] ?? -1);
+    if (by !== 0) return by;
+  }
+  return 0;
+};
+/** High effort at standard speed, whatever the provider's own settings say. "priority" is Fast mode. */
+const optionsFor = (offered: ReadonlyArray<{ readonly id: string; readonly values: ReadonlyArray<string | boolean> }> = []): Model["options"] =>
+  offered.flatMap(({ id, values }): Model["options"] => {
+    const value = EFFORTS.includes(id) ? "high" : id === "serviceTier" ? "default" : id === "fastMode" ? false : undefined;
+    return value !== undefined && values.includes(value) ? [{ id, value }] : [];
+  });
+
+/** A provider that is off, signed out or not installed says so. Any other reason is one that may pass. */
+const isOut = (constraints: ReadonlyArray<string>) =>
+  constraints.some((why) => /is disabled|not authenticated|No V2 provider/.test(why)) ||
+  // By itself, this is one that T3 Code hasn't checked since it started.
+  (constraints.length > 1 && constraints[0] === "Provider executable is not installed.");
+
+/**
+ * The models on a list that are set up, best first. Those in `last` come after the others, in that order. `unsure` says why
+ * T3 Code can't tell about a provider just now, and `none` whether no provider at all can be used.
+ */
+const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
+  withTools(async (call) => {
+    const look = async (refresh: boolean) => {
+      const ask = async (input: object) =>
+        // It checks each provider that had failed again first, which can take one 90 seconds.
+        (await call("orchestrator_capabilities", input, 4 * MINUTE)).providers as ReadonlyArray<any>;
+      const providers = await ask(refresh ? { refresh } : {});
+      // Without a search it leaves out older models, and most of a long list.
+      const found = (await Promise.all(list.map((search) => (search.trim() === "" ? [] : ask({ search }))))).flat();
+      const usable = [...providers, ...found].filter(({ canRunChildTask }) => canRunChildTask);
+      const models = list.flatMap((name): ReadonlyArray<Model> => {
+        const [best] = usable
+          .flatMap(({ providerInstanceId, driverKind, models }) =>
+            models
+              .filter(({ id }: any) => isNamed(name, id))
+              .map(({ id, options }: any) => ({
+                model: { instanceId: providerInstanceId, model: id, options: optionsFor(options) },
+                isOwn: MADE_BY[driverKind]?.test(id) === true,
+                // "gemini-pro-orchestrator-neon" is not quite Neon.
+                extra: wordsIn(id).filter((word) => !/^\d+$/.test(word)).length,
+                isFirst: providerInstanceId === driverKind,
+              })),
+          )
+          .sort(
+            (a, b) =>
+              Number(b.isOwn) - Number(a.isOwn) || a.extra - b.extra || newerFirst(a.model.model, b.model.model) || Number(b.isFirst) - Number(a.isFirst),
+          );
+        return best === undefined ? [] : [best.model];
+      });
+      const unsure = providers.flatMap(({ displayName, providerInstanceId, driverKind, canRunChildTask, constraints, models }) => {
+        const why = canRunChildTask
+          ? driverKind in MADE_BY && models.length === 0 ? "It lists no models." : null
+          : isOut(constraints) ? null : constraints.join(" ");
+        return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
+      });
+      return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none: !providers.some(({ canRunChildTask }) => canRunChildTask) };
+    };
+    let found = await look(false);
+    if (found.models.length === 0 && found.unsure !== null) found = await look(true);
+    const place = ({ model }: Model) => last.findLastIndex((one) => list.some((name) => isNamed(name, one) && isNamed(name, model)));
+    const models = found.models.filter((one, at, all) => all.findIndex((other) => other.model === one.model && other.instanceId === one.instanceId) === at);
+    return { ...found, models: models.toSorted((a, b) => place(a) - place(b)) };
+  });
+const Able = Schema.Struct({ models: Schema.Array(Model), unsure: Schema.NullOr(Schema.String), none: Schema.Boolean });
+
+const NO_MODEL = "No model that can review PRs is set up in T3 Code.";
+
 // ---- One review --------------------------------------------------------------------------------
 
 /** What a reviewer returns. `earlier` names the open comments of earlier reviews. */
@@ -1177,7 +1261,7 @@ type Open = { readonly name: string; readonly comment: Comment | null; readonly 
 const review = workflow(
   "github-review",
   {
-    version: 1,
+    version: 2,
     payload: Schema.Struct({
       ...Pr.fields,
       /** The thread that has the PR, if one was found. */
@@ -1210,56 +1294,94 @@ const review = workflow(
     yield* step("show that it started", { returns: Schema.Void }, showCheck(pr, "pending", "Reviewing"));
 
     /**
-     * Runs a reviewer in its own thread, which T3 Code leaves out of the sidebar. One that fails, for instance on a
-     * usage limit, is tried again every hour for as long as its commit is still the one to review.
+     * Has the first model on a list that can review do it, in its own thread, which T3 Code leaves out of the sidebar.
+     * When one fails, for instance on a usage limit, the next one does it right away. Once all have, they are tried again
+     * every hour for as long as the commit is still the one to review. `by` is the model that did it.
      */
-    const reviewing = Effect.fn(function* <A>(name: string, by: { readonly model: object }, brief: string, returns: A, most: number) {
-      let last = "";
-      for (let tries = 1; tries <= most; tries++) {
-        const nth = tries === 1 ? "" : ` ${tries}`;
-        const got: any = yield* within(
-          "pr-reviewers",
-          { limit: Math.min(REVIEWS_AT_ONCE, Number.MAX_SAFE_INTEGER) },
-          agent.try(`${name}${nth}`, {
-            project: REVIEW_PROJECT,
-            model: by.model,
-            runtimeMode: "auto",
-            title: `${name === "security" ? "Security review" : name === "replies" ? "Replies on" : "Review"} ${label}`,
-            brief,
-            returns,
-            quiet: "10 minutes",
-            timeout: "1 hour",
-          } as any),
-        );
-        if (got.outcome === "done") {
-          if (tries > 1) yield* step(`${name}${nth}: works again`, { returns: Schema.Void }, stuckOf(run.id).delete);
-          return { value: got.value, failed: null };
+    const reviewing = Effect.fn(function* <A>(name: string, list: ReadonlyArray<string>, last: ReadonlyArray<string>, brief: string, returns: A, most: number) {
+      const isStill = Effect.fn(function* (when: string) {
+        const now = yield* step(`${when}: still so?`, { returns: PrNow }, prNow(pr.url));
+        if (!now.open) return yield* skip(CLOSED);
+        if (now.sha !== pr.sha) return yield* skip(REPLACED);
+      });
+      let tries = 0;
+      for (let round = 1; ; round++) {
+        const again = round === 1 ? "" : ` ${round}`;
+        const failed: Array<string> = [];
+        const able = yield* step.try(`${name}: which models${again}`, { returns: Able }, modelsFor(list, last));
+        if (able.outcome === "failed") failed.push(able.reason);
+        const { models, unsure, none } = able.outcome === "failed" ? { models: [], unsure: null, none: true } : able.value;
+        // Without a model, T3 Code takes its default one.
+        const reviewers: ReadonlyArray<Model | undefined> = models.length > 0 ? models : none ? [] : [undefined];
+        let isMissing = able.outcome === "done" && reviewers.length === 0;
+        for (const model of reviewers) {
+          if (++tries > 1 && failed.length > 0) yield* isStill(`${name} ${tries}`);
+          const nth = tries === 1 ? "" : ` ${tries}`;
+          const got: any = yield* within(
+            "pr-reviewers",
+            { limit: Math.min(REVIEWS_AT_ONCE, Number.MAX_SAFE_INTEGER) },
+            agent.try(`${name}${nth}`, {
+              project: REVIEW_PROJECT,
+              ...(model === undefined ? {} : { model }),
+              runtimeMode: "auto",
+              title: `${name === "security" ? "Security review" : name === "replies" ? "Replies on" : "Review"} ${label}`,
+              brief,
+              returns,
+              quiet: "10 minutes",
+              timeout: "1 hour",
+            } as any),
+          );
+          if (got.outcome === "done") {
+            const by = yield* step(
+              `${name}${nth}: works`,
+              { returns: Schema.String },
+              Effect.gen(function* () {
+                yield* stuckOf(run.id).delete;
+                yield* reportTrouble("models", NO_MODEL, []);
+                return model?.model ?? (yield* withTools((call) => call("t3_thread_read", { threadId: got.thread.threadId, limit: 1, runLimit: 1 }))).thread.model;
+              }),
+            );
+            return { value: got.value, by, failed: null };
+          }
+          const why = got.reason as string;
+          // One that ran out of time was stopped too, but not by me.
+          if (why.includes("turn was stopped") && !why.includes("it was not done after")) return yield* stop("You stopped the reviewer.");
+          if (model === undefined && /has no default model|is disabled for project/.test(why)) isMissing = true;
+          else failed.push(`${model === undefined ? "T3 Code's default model" : nameOf(model.model)}: ${why}`);
         }
-        last = got.reason as string;
-        if (last.includes("turn was stopped")) return yield* stop("You stopped the reviewer.");
-        if (tries === most) break;
+        if (isMissing && unsure === null) {
+          if (name !== "security") {
+            yield* step(
+              "say that there is no model",
+              { returns: Schema.Void },
+              reportTrouble("models", NO_MODEL, [`Set up one of these there: ${list.join(", ")}. Or choose a default model. Then push again to get a review.`], 0),
+            );
+          }
+          return { value: null, by: "", failed: NO_MODEL };
+        }
+        if (isMissing) failed.push(`T3 Code can't tell which models there are. ${unsure}`);
+        const why = failed.join("\n");
+        if (round === most) return { value: null, by: "", failed: why };
         yield* step(
-          `${name}${nth}: failed`,
+          `${name}${again}: failed`,
           { returns: Schema.Void },
           Effect.asVoid(
             stuckOf(run.id).update((before) => ({
               since: Option.isSome(before) ? before.value.since : Date.now(),
               ...(Option.isSome(before) && before.value.shown ? { shown: true } : {}),
-              why: `${label}: ${last}`,
+              why: `${label}: ${why}`,
               paused: false,
             })),
           ),
         );
-        yield* sleep(`${name}${nth}: wait`, tries < 3 ? "5 minutes" : "1 hour");
-        const now = yield* step(`${name}${nth}: still so?`, { returns: PrNow }, prNow(pr.url));
-        if (!now.open) return yield* skip(CLOSED);
-        if (now.sha !== pr.sha) return yield* skip(REPLACED);
+        yield* sleep(`${name}${again}: wait`, round < 3 ? "5 minutes" : "1 hour");
+        yield* isStill(`${name}${again}, after the wait`);
       }
-      return { value: null, failed: last };
     });
     const FOREVER = GIVE_UP / (60 * MINUTE);
 
-    const reviewer = reviewerFor(pr.author);
+    /** The model of the thread that wrote the PR, which reviews it only if no other can. */
+    const writers = pr.author === null ? [] : [pr.author.model];
     const before = yield* step(
       "earlier reviews",
       { returns: Schema.Struct({ comments: Schema.Array(Comment), state: State, rules: Schema.Array(Schema.String) }) },
@@ -1330,9 +1452,10 @@ const review = workflow(
         yield* finish(0, pr.url, "");
         return { result: "The replies were dealt with already." };
       }
-      const { value: ruled, failed }: any = yield* reviewing(
+      const { value: ruled, by: reviewer, failed }: any = yield* reviewing(
         "replies",
-        reviewer,
+        REVIEWERS,
+        writers,
         [ASK_RULING, ...where, ...remembered, listed, ...answered].join("\n\n"),
         Rulings(open, rules),
         FOREVER,
@@ -1410,9 +1533,10 @@ const review = workflow(
     const settled = over.length === 0
       ? []
       : [`These earlier comments were resolved. Check that what was fixed really is, and don't raise the others again:\n\n${over.join("\n\n")}`];
-    const { value: first, failed }: any = yield* reviewing(
+    const { value: first, by: reviewer, failed }: any = yield* reviewing(
       "review",
-      reviewer,
+      REVIEWERS,
+      writers,
       [
         ASK_REVIEW,
         ...where,
@@ -1436,7 +1560,8 @@ const review = workflow(
     const security: any = securityReason !== undefined
       ? yield* reviewing(
           "security",
-          NEON,
+          SECURITY_REVIEWERS,
+          [...writers, reviewer],
           [
             ASK_SECURITY,
             ...where,
@@ -1454,7 +1579,7 @@ const review = workflow(
     const isSecured = security !== null && security.failed === null;
     const all: ReadonlyArray<Found & { readonly by: string }> = [
       ...first.points.map((point: Found) => ({ ...point, by: nameOf(reviewer) })),
-      ...(isSecured ? security.value.points.map((point: Found) => ({ ...point, isSecurity: true, by: nameOf(NEON) })) : []),
+      ...(isSecured ? security.value.points.map((point: Found) => ({ ...point, isSecurity: true, by: nameOf(security.by) })) : []),
     ];
     const pointOf = ({ where, title, problem, severity, isSecurity }: Found): Point => ({
       where,
@@ -1465,7 +1590,7 @@ const review = workflow(
     const isPosted = ({ isSecurity }: Found) => pr.posts && (pr.isPrivate || !isSecurity);
     const posted = all.filter(isPosted).map((one) => ({ ...pointOf(one), severity: one.severity, by: one.by }));
     const kept = all.filter((one) => !isPosted(one)).map(pointOf);
-    const by = isSecured ? `${nameOf(reviewer)} and ${nameOf(NEON)}` : nameOf(reviewer);
+    const by = isSecured ? `${nameOf(reviewer)} and ${nameOf(security.by)}` : nameOf(reviewer);
 
     const now = yield* step("still open?", { returns: PrNow }, prNow(pr.url));
     if (!now.open) return yield* skip(CLOSED);
@@ -1521,7 +1646,7 @@ const review = workflow(
     const listOf = (point: Point, reason = "") => `${itemOf(point)}${reason && `\n\n  Still needed: ${reason}`}`;
     const list = [...kept.map((point) => listOf(point)), ...askAgain.map(({ point, reason }) => listOf(point, reason))].join("\n\n");
     const inThread = kept.length + askAgain.length;
-    const also = lacks && ` ${nameOf(NEON)}'s security review failed, so the next review tries it again.`;
+    const also = lacks && " The security review failed, so the next review tries it again.";
     const older = Math.max(0, forAgent.length - posted.length);
     const asks = posted.length + forAgent.length > 0;
     let says = `${signed(by)}Reviewed ${linkTo(pr)}`;
@@ -1686,29 +1811,36 @@ const tellThread = workflow(
 /** Asks me to look at something that keeps reviews from working. */
 const warning = workflow(
   "github-review-warning",
-  { version: 1, payload: Schema.Struct({ problem: Schema.String, details: Schema.Array(Schema.String) }) },
-  Effect.fn(function* ({ problem, details }) {
+  {
+    version: 1,
+    payload: Schema.Struct({
+      problem: Schema.String,
+      details: Schema.Array(Schema.String),
+      /** Whether it is said only once, and stays until I have seen it. */
+      isOnce: Schema.optional(Schema.Boolean),
+    }),
+  },
+  Effect.fn(function* ({ problem, details, isOnce }) {
     yield* title(problem);
     yield* ask("look", {
       title: `${problem}\n\n${details.join("\n")}`,
-      choices: [{ value: "Got it", description: "Asks again tomorrow if it still fails." }],
-      timeout: "1 day",
+      choices: [{ value: "Got it", description: isOnce ? "Doesn't ask again." : "Asks again tomorrow if it still fails." }],
+      ...(isOnce ? {} : { timeout: "1 day" }),
     });
     return { problem, details };
   }),
 );
 
-/** Warns once a day while something keeps failing, and takes it back once it works. */
+/** Warns once a day while something keeps failing, or just once without a model, and takes it back once it works. */
 const reportTrouble = Effect.fn(function* (
-  kind: "devices" | "reviews" | "stuck" | "threads",
+  kind: "devices" | "models" | "reviews" | "stuck" | "threads",
   problem: string,
   details: ReadonlyArray<string>,
   wait = TROUBLE_WAIT,
 ) {
   const entry = troubleOf(kind);
-  const since = yield* entry.get;
   if (details.length === 0) {
-    if (Option.isNone(since)) return;
+    if (Option.isNone(yield* entry.get)) return;
     yield* entry.delete;
     for (const run of yield* runs({ workflow: warning, status: "waiting", keyPrefix: `${kind}/` })) {
       yield* cancel(run.id, "It works again.");
@@ -1716,14 +1848,14 @@ const reportTrouble = Effect.fn(function* (
     return;
   }
   const now = Date.now();
-  if (Option.isNone(since)) yield* entry.set(now);
-  const began = Option.getOrElse(since, () => now);
+  // Several reviews can find out at once.
+  const began = Option.getOrElse(yield* entry.update((since) => Option.getOrElse(since, () => now)), () => now);
   const lasted = now - began;
   if (lasted < wait) return;
   yield* start(
     warning,
-    { problem, details },
-    { key: `${kind}/${began}/${Math.floor(lasted / (DAY))}` },
+    { problem, details, ...(kind === "models" ? { isOnce: true } : {}) },
+    { key: `${kind}/${began}/${kind === "models" ? 0 : Math.floor(lasted / (DAY))}` },
   );
 });
 
@@ -1859,7 +1991,7 @@ const look = Effect.fn(function* () {
     const { runId: id } = yield* start(review, { ...pr, author, of: "push" }, { key, subject: pr.url });
     // Without a check, nothing else shows that one is going on.
     if (!pr.checks && author !== null && !all.isOff(author)) {
-      const message = `${signed(nameOf(reviewerFor(author)))}Started reviewing ${linkTo(pr)}.`;
+      const message = `${signed(null)}Started reviewing ${linkTo(pr)}.`;
       yield* start(
         tellThread,
         { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, about: id, since: now, tries: 0, notBefore: 0, url: pr.url, repo: pr.repo, author, isNews: true },
