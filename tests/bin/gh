@@ -16,16 +16,26 @@ const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origi
 const has = (p, file, line) => { const d = git("diff", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
 if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect");
-  fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("reviewThreads") ? "comments" : q.includes("drafts") ? "reviews" : "prs")) + "\n");
+  fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("reviewThreads") ? "comments" : q.includes("drafts") ? "reviews" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
   const at = s.failOn?.findIndex((f) => q.includes(f.on) && --f.left < 0) ?? -1; let after = false;
   if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (!f.after) { save(); die("HTTP 502"); } after = true; } else if (s.failOn) save();
   const mine = s.prs.find((p) => p.repo === `${v.owner}/${v.name}` && p.number === v.number);
   const byReview = (r) => s.prs.find((p) => p.reviews?.some((x) => x.id === r)), byThread = (t) => s.prs.find((p) => p.threads?.some((x) => x.id === t));
-  if (q.includes("viewer { pullRequests")) {
-    const from = v.after ? +v.after : 0, open = s.prs.filter((p) => p.state === "OPEN"), page = open.slice(from, from + 2);
-    say({ viewer: { pullRequests: { totalCount: open.length + (s.extra ?? 0), pageInfo: { hasNextPage: from + 2 < open.length, endCursor: String(from + 2) },
-      nodes: page.map((p) => p.hidden ? null : { url: p.url, number: p.number, title: p.title, headRefOid: p.sha, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => r.state !== "PENDING").slice(-1).map((r) => ({ id: r.id })) } }) } } });
-  } else if (q.includes("reviewThreads(")) {
+  // A PR is the user's own unless it says who opened it with `by`: null is a deleted account, and one with [bot] is a bot.
+  const open = s.prs.filter((p) => p.state === "OPEN"), isMine = (p) => p.by === undefined, repos = [...new Set([...s.prs.map((p) => p.repo), ...(s.repos ?? [])])].filter((r) => !s.lost?.includes(r)), first = (repo) => s.prs.find((p) => p.repo === repo) ?? {};
+  const list = (all) => { const from = v.after ? +v.after : 0; return { totalCount: all.length + (s.extra ?? 0), pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) },
+      nodes: all.slice(from, from + 2).map((p) => p.hidden ? null : { url: p.url, number: p.number, title: p.title, headRefOid: p.sha, createdAt: p.createdAt ?? "2026-01-01T00:00:00Z", viewerDidAuthor: isMine(p), author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => r.state !== "PENDING").slice(-1).map((r) => ({ id: r.id })) } }) }; };
+  if (q.includes("viewer { pullRequests")) say({ viewer: { pullRequests: list(open.filter(isMine)) } });
+  else if (q.includes("viewer { repositories(")) { const from = v.after ? +v.after : 0; say({ viewer: { repositories: { totalCount: repos.length, pageInfo: { hasNextPage: from + 100 < repos.length, endCursor: String(from + 100) }, nodes: repos.slice(from, from + 100).filter((r) => !s.foreign?.includes(r)).map((r) => ({ id: `ID:${r}`, nameWithOwner: r })) } } });
+  } else if (q.includes("{ id nameWithOwner } }")) { const r = repos.find((r) => r.toLowerCase() === `${v.owner}/${v.name}`.toLowerCase()); if (!r) die("Could not resolve to a Repository"); say({ repository: { id: `ID:${r}`, nameWithOwner: r } });
+  } else if (q.includes("nodes(ids:")) {
+    // Keeps when each repo's PRs were last seen to change, as GitHub does.
+    const U = path.join(F, "updated.json"), was = fs.existsSync(U) ? JSON.parse(fs.readFileSync(U, "utf8")) : {}, ids = JSON.parse(/ids: (\[.*?\])\)/.exec(q)[1]).map((i) => i.slice(3)); if (ids.length > 100) die("at most 100");
+    if (ids.some((r) => !repos.includes(r))) die("Could not resolve to a node with the global id");
+    const nodes = ids.map((r) => { const all = open.filter((p) => p.repo === r), as = JSON.stringify(all); if (was[r]?.as !== as) was[r] = { as, at: all.length && all.every((p) => p.updatedAt) ? all.map((p) => p.updatedAt).sort().at(-1) : now() }; return { id: `ID:${r}`, nameWithOwner: r, viewerPermission: first(r).perm ?? "ADMIN", isPrivate: first(r).private ?? true, pullRequests: { totalCount: all.length, nodes: all.slice(0, 1).map((p) => ({ updatedAt: was[r].at, headRefOid: p.sha })) } }; });
+    fs.writeFileSync(U, JSON.stringify(was)); say({ nodes });
+  } else if (q.includes("node(id: $repo)")) say({ node: { pullRequests: list(open.filter((p) => `ID:${p.repo}` === v.repo)) } });
+  else if (q.includes("reviewThreads(")) {
     const from = v.after ? +v.after : 0, all = mine.threads ?? [];
     say({ viewer: { login: "me" }, repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: from + 3 < all.length, endCursor: String(from + 3) }, nodes: all.slice(from, from + 3).map((t) => ({ id: t.id, isResolved: t.resolved, path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map((c) => ({ ...c, author: c.by === null ? null : { login: c.by } })) } })) } } } });
   } else if (q.includes("drafts:")) {
@@ -46,6 +56,8 @@ if (a[0] === "api" && a[1] === "graphql") {
   } else if (q.includes("resolveReviewThread(")) { byThread(v.thread).threads.find((t) => t.id === v.thread).resolved = true; save(); say({ resolveReviewThread: { thread: { id: v.thread } } });
   } else die("unexpected query " + q);
   if (after) die("HTTP 502");
+} else if (a[0] === "api" && a[1].endsWith("/permission")) {
+  const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); const is = s.can?.[who]; if (is === undefined) die("Must have push access to view collaborator permission. (HTTP 403)"); console.log(JSON.stringify({ permission: is, role_name: is }));
 } else if (a[0] === "api") {
   if (s.noStatus) die("HTTP 403"); (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context }); save(); console.log("{}");
 } else if (a[0] === "pr" && a[1] === "view") {
