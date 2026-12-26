@@ -326,6 +326,7 @@ const graphql = (query: string, variables: Record<string, string | number | null
     (reply: any) => (reply.errors ? Effect.fail(new Error(`GitHub: ${reply.errors[0].message}`)) : Effect.succeed(reply.data)),
   );
 
+/** A draft review is left out until it is submitted, as it keeps its id then and would not show as new. */
 const OPEN_PRS = `query($after: String) {
   viewer { pullRequests(states: OPEN, first: 100, after: $after) {
     totalCount
@@ -333,7 +334,7 @@ const OPEN_PRS = `query($after: String) {
     nodes {
       url number title headRefOid
       baseRepository { nameWithOwner viewerPermission isPrivate }
-      reviews(last: 1) { nodes { id } }
+      reviews(last: 1, states: [COMMENTED, APPROVED, CHANGES_REQUESTED, DISMISSED]) { nodes { id } }
     }
   } }
 }`;
@@ -519,6 +520,15 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
   return { comments: all, computer };
 });
 const commentsOn = (pr: Parameters<typeof readComments>[0]) => Effect.map(readComments(pr), ({ comments }) => comments);
+/**
+ * Where this computer posts nothing, its comments are only read to see whether another one does, until it has said so.
+ * Nothing waits for that: returns false if it has to be tried again.
+ */
+const lookForOthers = Effect.fn(function* (pr: Pr) {
+  const reviewed = yield* reviewedRepoOf(pr.repo).get;
+  if (Option.isNone(reviewed) || reviewed.value.warned) return true;
+  return Option.isSome(yield* Effect.option(commentsOn(pr)));
+});
 /**
  * Whether a comment got a reply that the reviewer has to read. It is the agent's or the user's: both are from one account.
  * On a resolved one that is only one about what to remember, as agents say there what they fixed.
@@ -1318,9 +1328,9 @@ const review = workflow(
       Effect.gen(function* () {
         const state = Option.getOrElse(yield* stateOf(pr.url).get, (): State => ({ sha: pr.sha }));
         const rules = Option.getOrElse(yield* rulesOf(pr.repo).get, (): ReadonlyArray<string> => []);
-        // Read in any case, as another computer may post there. Without posts of its own, a review has nothing to answer.
-        const comments = yield* commentsOn(pr);
-        return { comments: pr.posts ? comments : [], state, rules };
+        // Without `latest`, the next look tries it again.
+        if (!pr.posts && !(yield* lookForOthers(pr))) yield* note(pr.url, ({ latest: _, ...last }) => last);
+        return { comments: pr.posts ? yield* commentsOn(pr) : [], state, rules };
       }),
     );
     const open: ReadonlyArray<Open> = [
@@ -1897,11 +1907,10 @@ const look = Effect.fn(function* () {
       if (!run) pushed.push({ pr, latest, since });
     } else if (state.unread !== undefined || state.latest !== latest) {
       if (yield* reviewOf(pr.url)) continue;
-      // Where this computer posts nothing, only to see whether another one does.
-      const comments = pr.posts || state.latest !== latest ? yield* Effect.option(commentsOn(pr)) : Option.some([]);
+      const comments = pr.posts ? yield* Effect.option(commentsOn(pr)) : Option.some([]);
       // The next look tries again. Other PRs don't wait for this one.
       if (Option.isNone(comments)) continue;
-      const replies = (pr.posts ? comments.value : []).filter(hasReply).map(({ unread }) => unread!).sort();
+      const replies = comments.value.filter(hasReply).map(({ unread }) => unread!).sort();
       // It may still be writing the next one.
       if (replies.length > 0 && now - Date.parse(replies.at(-1)!) < REPLY_WAIT) continue;
       if (replies.length > 0 || state.unread !== undefined) {
@@ -1912,7 +1921,8 @@ const look = Effect.fn(function* () {
         );
         started++;
       }
-      yield* note(pr.url, ({ unread, ...last }) => ({ ...last, latest, ...(unread === undefined || unread === state.unread ? {} : { unread }) }));
+      const isRead = pr.posts || state.latest === latest || (yield* lookForOthers(pr));
+      yield* note(pr.url, ({ unread, ...last }) => ({ ...last, ...(isRead ? { latest } : {}), ...(unread === undefined || unread === state.unread ? {} : { unread }) }));
     }
   }
 

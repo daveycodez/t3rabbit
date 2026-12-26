@@ -214,6 +214,16 @@ const scenarios: any[] = [
     quiet(); yield* looks(w, wf); const once = warnings(); yield* gotIt(wf); reply(0, "No"); noted(); yield* looks(w, wf); const log = () => fs.readFileSync(path.join(F, "gh.log"), "utf8").trim().split("\n"), before = log().length; yield* looks(w, wf, 2);
     return [...eq("once", once, [`waiting: ${TOO}`]), ...eq("in the end", warnings(), [`completed: ${TOO}`]), ...eq("posted", posted().length, 2), ...eq("reviews", said(w, "review").length, 2), ...eq("replies on GitHub are left to the other", runsOf().length, 2), ...eq("asks GitHub for no more than the open PRs", [...new Set(log().slice(before))], ["prs"])];
   }), LISTS)),
+  test("a look between another computer's draft review and its submission: the warning still comes once", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    computers()("quiet", ["*"], []); yield* on(w, wf); push(); yield* looks(w, wf); edit((s) => { (s.prs[0].reviews ??= []).push({ id: "D1", state: "PENDING", body: "Hm\n\n<!-- t3rabbit:review:r1:other-computer -->", url: "", createdAt: new Date().toISOString(), by: "me" }); }); yield* looks(w, wf, 2); const draft = warnings();
+    edit((s) => { s.prs[0].reviews[0].state = "COMMENTED"; }); yield* looks(w, wf, 2);
+    return [...eq("draft", draft, []), ...eq("submitted", warnings(), [`waiting: ${TOO}`]), ...eq("runs", runsOf().length, 1)];
+  }), LISTS),
+  test("comments can't be read where nothing is posted: reviews and answers go on, and the warning comes later", {}, () => ({ review: rev2([A]), tell: { reply: "Not needed" }, replies: OK }), Effect.fn(function* (w: any, wf: any) {
+    computers()("quiet", ["*"], []); yield* on(w, wf); push(); noted(); edit((s) => { s.failOn = Array.from({ length: 200 }, () => ({ on: "reviewThreads(", left: 0 })); }); yield* looks(w, wf, 4); const down = warnings(), did = after(w), failed = 200 - read().failOn.length;
+    edit((s) => { delete s.failOn; }); yield* looks(w, wf, 2);
+    return [...eq("failed", failed >= 2, true), ...eq("turns", did, ["review", "tell@T-author", "replies"]), ...eq("while down", down, []), ...eq("then", warnings(), [`waiting: ${TOO}`])];
+  }), LISTS),
   test("two computers with the repos split: neither says anything", {}, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     edit((s) => { s.prs.push({ ...s.prs[0], url: "https://github.com/you/lib/pull/8", number: 8, repo: "you/lib" }); s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: "https://github.com/you/lib/pull/8" }] })); });
     const as = computers(), one = () => as("one", ["*", "!you/*"]), two = () => as("two", ["you/*"]);
