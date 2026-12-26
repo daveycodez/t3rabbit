@@ -23,8 +23,9 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 ## What it needs
 
-- T3 Code, running on a Mac that stays on
+- T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
 - The [GitHub CLI](https://cli.github.com), signed in
+- The `sqlite3` command on your `PATH`, version 3.33 or newer for its JSON output. Macs come with it, many Linux systems don't. Without it, old review threads stay, and so do outdated messages that wait in a thread's queue.
 - Codex, Claude and Antigravity set up in T3 Code
 
 ## Install
