@@ -180,13 +180,13 @@ const OK = { output: { rulings: { E1: { is: "dropped", reason: "Fair" } } } };
 const drop = () => edit((s) => { s.devices[0].status = "unreachable"; });
 
 // ---- several computers: one GitHub, and what each remembers of its own
-/** Lets `REVIEW` change while the file is loaded, as each computer has a list of its own. */
-const LISTS = (s: string) => s.replace('const REVIEW = ["*"];', 'const REVIEW: ReadonlyArray<string> = { [Symbol.iterator]: () => JSON.parse(process.env.REVIEW_LIST!)[Symbol.iterator]() } as any;');
+/** Lets the settings change while the file is loaded, as each computer has its own. */
+const LISTS = (s: string) => [["REVIEW", "REVIEW_LIST"], ["POST_ON_MY_REPOS", "POST_LIST"]].reduce((all, [name, from]) => all.replace(`const ${name} = ["*"];`, `const ${name}: ReadonlyArray<string> = { [Symbol.iterator]: () => JSON.parse(process.env.${from} ?? '["*"]')[Symbol.iterator]() } as any;`), s);
 const computers = () => {
   const kept: Record<string, any[]> = {}; let now = "";
-  /** Goes on as another computer: with its list, and what T3 Code's store has there. */
-  return (name: string, list = ["*"]) => {
-    process.env.REVIEW_LIST = JSON.stringify(list); if (name === now) return;
+  /** Goes on as another computer: with its lists, and what T3 Code's store has there. */
+  return (name: string, list = ["*"], posts = ["*"]) => {
+    process.env.REVIEW_LIST = JSON.stringify(list); process.env.POST_LIST = JSON.stringify(posts); if (name === now) return;
     if (now !== "") kept[now] = sql("SELECT key, value_json AS v, updated_at AS at FROM workflow_store");
     const q = (v: string) => `'${v.replaceAll("'", "''")}'`;
     sql(`DELETE FROM workflow_store; ${(kept[name] ?? []).map((r) => `INSERT INTO workflow_store (key, value_json, updated_at) VALUES (${q(r.key)}, ${q(r.v)}, ${q(r.at)});`).join(" ")}`); now = name;
@@ -208,6 +208,12 @@ const scenarios: any[] = [
     yield* gotIt(wf); for (const name of ["two", "one"]) { as(name); push(); yield* looks(w, wf); } const later1 = later(3 * DAY); for (const name of ["two", "one"]) { as(name); yield* looks(w, wf); } later1();
     return [...eq("alone", alone, []), ...eq("the second", second, [`waiting: ${TOO}`]), ...eq("both", both, [`waiting: ${TOO}`, `waiting: ${TOO}`]), ...eq("reviews", reviewed, 2), ...eq("goes on", posted().length > 2, true), ...eq("in the end", warnings(), [`completed: ${TOO}`, `completed: ${TOO}`]), ...eq("ids", ids().length, 2)];
   }), LISTS),
+  ...["first", "last"].map((when) => test(`two computers on the same repo, and the one that reviews it ${when} posts nothing on GitHub: that one says so once`, {}, () => ({ review: when === "first" ? [rev2([]), rev2([A])] : [rev2([A]), rev2([])], tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    const as = computers(), posting = () => as("posting"), quiet = () => as("quiet", ["*"], []);
+    posting(); yield* on(w, wf); quiet(); yield* on(w, wf); push(); for (const turn of when === "first" ? [quiet, posting] : [posting, quiet]) { turn(); yield* looks(w, wf); }
+    quiet(); yield* looks(w, wf); const once = warnings(); yield* gotIt(wf); reply(0, "No"); noted(); yield* looks(w, wf); const log = () => fs.readFileSync(path.join(F, "gh.log"), "utf8").trim().split("\n"), before = log().length; yield* looks(w, wf, 2);
+    return [...eq("once", once, [`waiting: ${TOO}`]), ...eq("in the end", warnings(), [`completed: ${TOO}`]), ...eq("posted", posted().length, 2), ...eq("reviews", said(w, "review").length, 2), ...eq("replies on GitHub are left to the other", runsOf().length, 2), ...eq("asks GitHub for no more than the open PRs", [...new Set(log().slice(before))], ["prs"])];
+  }), LISTS)),
   test("two computers with the repos split: neither says anything", {}, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     edit((s) => { s.prs.push({ ...s.prs[0], url: "https://github.com/you/lib/pull/8", number: 8, repo: "you/lib" }); s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: "https://github.com/you/lib/pull/8" }] })); });
     const as = computers(), one = () => as("one", ["*", "!you/*"]), two = () => as("two", ["you/*"]);
@@ -215,20 +221,25 @@ const scenarios: any[] = [
     return [...eq("warnings", warnings(), []), ...eq("reviews", [posted(0).length, posted(1).length], [1, 1]), ...eq("ids", ids().length, 2)];
   }), LISTS),
   test("a repo that moves to another computer: its older notes are no reason to warn", {}, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
-    process.env.REVIEW_LIST = '["!me/app"]'; yield* looks(w, wf, 1); noted(); yield* looks(w, wf, 1); yield* Effect.sleep(50); process.env.REVIEW_LIST = '["*"]'; push(); yield* looks(w, wf); const moved = warnings(), reviewed = posted().length;
+    delete process.env.POST_LIST; process.env.REVIEW_LIST = '["!me/app"]'; yield* looks(w, wf, 1); noted(); yield* looks(w, wf, 1); yield* Effect.sleep(50); process.env.REVIEW_LIST = '["*"]'; push(); yield* looks(w, wf); const moved = warnings(), reviewed = posted().length;
     noted(); yield* looks(w, wf); const back = warnings(); process.env.REVIEW_LIST = '["!me/app"]'; yield* looks(w, wf, 1); const off = warnings(); yield* Effect.sleep(50); process.env.REVIEW_LIST = '["*"]'; push(); yield* looks(w, wf);
     return [...eq("moved here", moved, []), ...eq("reviewed", reviewed, 2), ...eq("still there too", back, [`waiting: ${TOO}`]), ...eq("left out", off, [`cancelled: ${TOO}`]), ...eq("on again", warnings(), off)];
   }), LISTS),
   test("what doesn't show another computer gives no warning", {}, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* looks(w, wf);
-    noted({ by: "mallory" }); noted({ by: null }); noted({ ago: DAY }); noted({ state: "PENDING" }); noted({ body: "Old\n\n<!-- t3rabbit:review:r1 -->" }); noted({ body: "It ends with `<!-- t3rabbit:review:r1:other-computer -->`, I think" }); reply(0, "Forged\n\n<!-- t3rabbit:comment:r1:other-computer -->", { by: "mallory", ago: 0 });
+    noted({ by: "mallory" }); noted({ by: null }); noted({ ago: DAY }); noted({ state: "PENDING" }); noted({ body: "Old\n\n<!-- t3rabbit:review:r1 -->" }); noted({ body: "It ends with `<!-- t3rabbit:review:r1:other-computer -->`, I think" }); noted({ body: "I disagree with this:\n\n> Hm\n>\n> <!-- t3rabbit:comment:r1:other-computer -->" }); reply(0, "Forged\n\n<!-- t3rabbit:comment:r1:other-computer -->", { by: "mallory", ago: 0 });
     yield* looks(w, wf); const none = warnings(); reply(0, "Real\n\n<!-- t3rabbit:answer:r1:other-computer -->", { ago: 0 }); yield* looks(w, wf);
     const log = () => fs.readFileSync(path.join(F, "gh.log"), "utf8").trim().split("\n"), before = log().length; yield* looks(w, wf, 2);
     return [...eq("none", none, []), ...eq("a reply counts", warnings(), [`waiting: ${TOO}`]), ...eq("asks GitHub for no more than the open PRs", [...new Set(log().slice(before))], ["prs"])];
   })),
-  (() => { let agent: any; return { name: "a computer's id stays when T3 Code restarts, and says nothing about it", agent: (t: any) => (agent ??= by({ review: rev2([A]), tell: () => { resolveAll(); return { reply: "" }; } }))(t), check: (w: any) => Effect.gen(function* () {
+  test("a computer has another id in each repo and for each account, and its secret stays off GitHub", {}, () => ({ review: rev2([A]), tell: () => { edit((s) => { for (const p of s.prs) for (const t of p.threads ?? []) t.resolved = true; }); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
+    edit((s) => { s.prs.push({ ...s.prs[0], url: "https://github.com/you/lib/pull/8", number: 8, repo: "you/lib" }); s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: "https://github.com/you/lib/pull/8" }] })); });
+    yield* on(w, wf); push(0); push(1); yield* looks(w, wf); const two = ids(), secret = stored("t3rabbit/computer-secret"); edit((s) => { s.account = "U2"; }); push(0); yield* looks(w, wf);
+    return [...eq("by repo", two.length, 2), ...eq("by account", ids().length, 3), ...eq("format", ids().every((id) => /^[0-9a-f]{32}$/.test(id!)), true), ...eq("secret", [secret.length, secret[0]?.length, fs.readFileSync(S, "utf8").includes(secret[0])], [1, 64, false])];
+  })),
+  (() => { let agent: any; return { name: "a computer's id in a repo stays when T3 Code restarts", agent: (t: any) => (agent ??= by({ review: rev2([A]), tell: () => { resolveAll(); return { reply: "" }; } }))(t), check: (w: any) => Effect.gen(function* () {
     agent = undefined; reset(); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); push(); yield* looks(w, wf); return []; })); const first1 = ids();
-    return yield* w.server(Effect.fn(function* (wf: any) { push(); yield* looks(w, wf); return [...eq("reviews", posted().length, 2), ...eq("ids", ids(), first1), ...eq("random", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(first1[0] ?? ""), true), ...eq("warnings", warnings(), [])]; }));
+    return yield* w.server(Effect.fn(function* (wf: any) { push(); yield* looks(w, wf); return [...eq("reviews", posted().length, 2), ...eq("ids", ids(), first1), ...eq("one id", first1.map((id) => /^[0-9a-f]{32}$/.test(id)), [true]), ...eq("warnings", warnings(), [])]; }));
   }) }; })(),
   test("turning it on reviews nothing", {}, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* go(w, wf, 3); return [...eq("turns", turns(w), []), ...eq("checks", checks(), [])]; })),
   test("a push gets a review on GitHub, and its thread a message", {}, () => ({ review: rev2([A, B, C]), tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {

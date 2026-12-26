@@ -7,7 +7,7 @@
 // T3 Code reloads it on save. Raise a workflow's `version` when you change its steps: T3 Code then goes on with the
 // whole old file until no run of the old version is left.
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -227,11 +227,16 @@ const linkedEntry = store.entry("t3rabbit/linked-threads", Linked);
 /** A repo this computer reviews: since when, and whether it has said that another computer does too. */
 const ReviewedRepo = Schema.Struct({ since: Schema.Number, warned: Schema.optional(Schema.Boolean) });
 const reviewedRepoOf = (repo: string) => store.entry(`${REVIEWED}${repo}`, ReviewedRepo);
-/** Tells this computer's notes on GitHub from another's. Anyone can read it there, so it is random and used for nothing else. */
-const computerId = Effect.map(
-  store.entry("t3rabbit/computer", Schema.String).update((last) => Option.getOrElse(last, () => randomUUID())),
-  Option.getOrThrow,
-);
+/**
+ * Tells this computer's notes in a repo from another's. Anyone can read it there, so it is another one for each repo and
+ * account, and the secret behind them stays here: nobody can tell that two of them are from the same computer.
+ * It takes GitHub's ids for both, as their names can change.
+ */
+const computerIn = (repository: { readonly id: string }, viewer: { readonly id: string }) =>
+  Effect.map(
+    store.entry("t3rabbit/computer-secret", Schema.String).update((last) => Option.getOrElse(last, () => randomBytes(32).toString("hex"))),
+    (secret) => createHmac("sha256", Option.getOrThrow(secret)).update(`${viewer.id} ${repository.id}`).digest("hex").slice(0, 32),
+  );
 /** Since when something has kept failing. */
 const troubleOf = (kind: string) => store.entry(`t3rabbit/trouble/${kind}`, Schema.Number);
 /** Changes what is known of a PR, if anything is. */
@@ -387,8 +392,8 @@ const prNow = (url: string) =>
  */
 const mark = (runId: string, what: string, computer: string) => `\n\n<!-- t3rabbit:${what}:${runId}:${computer} -->`;
 const MARK = /\n*<!-- t3rabbit:(\w+):([^\s:]+)(?::([\w-]+))? -->/;
-/** Only the note a comment ends with, not one it quotes. */
-const LAST_MARK = new RegExp(`${MARK.source}\\s*$`);
+/** Only the note a comment ends with, on a line of its own, and not one it quotes. */
+const LAST_MARK = new RegExp(`\\n${MARK.source}\\s*$`);
 /** A model's name, from what T3 Code calls it: "GPT-6.3 Astra" for "gpt-6.3-astra", "Claude Opus 5.6" for "claude-opus-5-6". */
 const nameOf = ({ model }: { readonly model: { readonly model: string } }) =>
   model.model
@@ -428,8 +433,8 @@ type Place = { readonly path: string; readonly from: number | null; readonly to:
 const placeName = ({ path, from, to }: Place) => (to === null ? path : `${path}:${from === to ? to : `${from}-${to}`}`);
 
 const COMMENTS = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
-  viewer { login }
-  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+  viewer { id login }
+  repository(owner: $owner, name: $name) { id pullRequest(number: $number) {
     reviews(last: 100) { nodes { body createdAt state author { login } } }
     reviewThreads(first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
@@ -446,10 +451,9 @@ const inRepo = ({ repo, number }: { readonly repo: string; readonly number: numb
 };
 
 /** Says so once if any of these comments and reviews from the user's account is by T3Rabbit on another computer. */
-const noticeOthers = Effect.fn(function* (repo: string, written: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>) {
+const noticeOthers = Effect.fn(function* (repo: string, own: string, written: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>) {
   const reviewed = Option.getOrUndefined(yield* reviewedRepoOf(repo).get);
   if (reviewed === undefined || reviewed.warned) return;
-  const own = yield* computerId;
   const isOther = ({ body, createdAt }: (typeof written)[number]) => {
     const computer = LAST_MARK.exec(body)?.[3];
     return computer !== undefined && computer !== own && Date.parse(createdAt) > reviewed.since;
@@ -467,16 +471,21 @@ const noticeOthers = Effect.fn(function* (repo: string, written: ReadonlyArray<{
   yield* reviewedRepoOf(repo).update((last) => (Option.isSome(last) ? { ...last.value, warned: true } : undefined));
 });
 
-/** The comments that reviews left on a PR, and the replies from the user's account. What others write there is not for an agent. */
-const commentsOn = Effect.fn(function* (pr: { readonly url: string; readonly repo: string; readonly number: number }) {
+/**
+ * The comments that reviews left on a PR, and the replies from the user's account. What others write there is not for an agent.
+ * With this computer's id in that repo.
+ */
+const readComments = Effect.fn(function* (pr: { readonly url: string; readonly repo: string; readonly number: number }) {
   const { read = {} } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
   const all: Array<Comment> = [];
   const written: Array<any> = [];
+  let computer = "";
   let after: string | null = null;
   do {
     const { viewer, repository }: any = yield* graphql(COMMENTS, { ...inRepo(pr), after });
     const { reviews, reviewThreads: page } = repository.pullRequest;
     const isMine = (one: any) => one.author?.login === viewer.login && one.state !== "PENDING";
+    computer = yield* computerIn(repository, viewer);
     written.push(...reviews.nodes.filter(isMine));
     for (const thread of page.nodes) {
       const [first, ...rest] = thread.comments.nodes.filter(isMine);
@@ -506,9 +515,10 @@ const commentsOn = Effect.fn(function* (pr: { readonly url: string; readonly rep
     }
     after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
   } while (after !== null);
-  yield* noticeOthers(pr.repo, written);
-  return all;
+  yield* noticeOthers(pr.repo, computer, written);
+  return { comments: all, computer };
 });
+const commentsOn = (pr: Parameters<typeof readComments>[0]) => Effect.map(readComments(pr), ({ comments }) => comments);
 /**
  * Whether a comment got a reply that the reviewer has to read. It is the agent's or the user's: both are from one account.
  * On a resolved one that is only one about what to remember, as agents say there what they fixed.
@@ -538,8 +548,7 @@ const KIND = { fixed: "answer", dropped: "drop", insisted: "insist", "left open"
 /** Puts what a reviewer said about earlier comments under them. One that got an answer from this review already gets no second. */
 const answerOn = Effect.fn(function* (pr: Pr, runId: string, by: string, verdicts: ReadonlyArray<Verdict>) {
   if (verdicts.length === 0) return;
-  const now = yield* commentsOn(pr);
-  const computer = yield* computerId;
+  const { comments: now, computer } = yield* readComments(pr);
   for (const { comment: { id }, is, reason, remember = "", forget = [] } of verdicts) {
     const comment = now.find((one) => one.id === id);
     if (comment === undefined || (comment.resolved && !hasReply(comment))) continue;
@@ -625,16 +634,18 @@ const tidy = (words: string) =>
 const Posted = Schema.Struct({ url: Schema.String });
 /** Posts a review with a comment for each point, from the model that found it. Posts nothing twice, also when it was cut off halfway. */
 const postReview = Effect.fn(function* (pr: Pr, runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
-  const { pullRequest } = (yield* graphql(
+  const { viewer, repository } = yield* graphql(
     `query($owner: String!, $name: String!, $number: Int!) {
-      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+      viewer { id }
+      repository(owner: $owner, name: $name) { id pullRequest(number: $number) {
         id
         reviews(last: 100) { nodes { id url body state } }
         drafts: reviews(last: 1, states: PENDING) { nodes { id url body } }
       } }
     }`,
     inRepo(pr),
-  )).repository;
+  );
+  const { pullRequest } = repository;
   const isIts = ({ body }: any) => MARK.exec(body)?.[2] === runId;
   const done = pullRequest.reviews.nodes.find((one: any) => one.state !== "PENDING" && isIts(one));
   if (done) return { url: done.url as string };
@@ -645,7 +656,7 @@ const postReview = Effect.fn(function* (pr: Pr, runId: string, says: string, poi
       { review: draft.id },
     );
   }
-  const computer = yield* computerId;
+  const computer = yield* computerIn(repository, viewer);
   const review = (yield* graphql(
     `mutation($pr: ID!, $commit: GitObjectID!, $body: String!) {
       addPullRequestReview(input: { pullRequestId: $pr, commitOID: $commit, body: $body }) { pullRequestReview { id } }
@@ -1307,7 +1318,9 @@ const review = workflow(
       Effect.gen(function* () {
         const state = Option.getOrElse(yield* stateOf(pr.url).get, (): State => ({ sha: pr.sha }));
         const rules = Option.getOrElse(yield* rulesOf(pr.repo).get, (): ReadonlyArray<string> => []);
-        return { comments: pr.posts ? yield* commentsOn(pr) : [], state, rules };
+        // Read in any case, as another computer may post there. Without posts of its own, a review has nothing to answer.
+        const comments = yield* commentsOn(pr);
+        return { comments: pr.posts ? comments : [], state, rules };
       }),
     );
     const open: ReadonlyArray<Open> = [
@@ -1882,12 +1895,13 @@ const look = Effect.fn(function* () {
         yield* showCheck(pr, "pending", run ? "Waits for the review before it" : "About to start");
       }
       if (!run) pushed.push({ pr, latest, since });
-    } else if (state.unread !== undefined || (pr.posts && state.latest !== latest)) {
+    } else if (state.unread !== undefined || state.latest !== latest) {
       if (yield* reviewOf(pr.url)) continue;
-      const comments = pr.posts ? yield* Effect.option(commentsOn(pr)) : Option.some([]);
+      // Where this computer posts nothing, only to see whether another one does.
+      const comments = pr.posts || state.latest !== latest ? yield* Effect.option(commentsOn(pr)) : Option.some([]);
       // The next look tries again. Other PRs don't wait for this one.
       if (Option.isNone(comments)) continue;
-      const replies = comments.value.filter(hasReply).map(({ unread }) => unread!).sort();
+      const replies = (pr.posts ? comments.value : []).filter(hasReply).map(({ unread }) => unread!).sort();
       // It may still be writing the next one.
       if (replies.length > 0 && now - Date.parse(replies.at(-1)!) < REPLY_WAIT) continue;
       if (replies.length > 0 || state.unread !== undefined) {
