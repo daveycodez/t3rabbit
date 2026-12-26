@@ -17,7 +17,8 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 - **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you.
 - **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
-- **No thread:** If no thread has the PR, findings open a new one.
+- **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
+- **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
 - **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
 - **Security:** On a public repo, security problems only go to your thread.
 
@@ -51,6 +52,7 @@ They are at the top of `t3rabbit.ts`.
 | Setting | What it does | Default |
 |---|---|---|
 | `REVIEW` | Repos whose PRs get reviewed | All |
+| `ALSO_REVIEW` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
 | `POST_ON_MY_REPOS` | Comment on repos you're an admin of | All |
 | `POST_ON_TEAM_REPOS` | Comment on repos you can push to | None |
 | `POST_ON_OTHER_REPOS` | Comment on any other repo | None |
@@ -58,6 +60,38 @@ They are at the top of `t3rabbit.ts`.
 | `REVIEWS_AT_ONCE` | How many reviews run at once | No limit |
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
+
+### Other people's PRs
+
+`ALSO_REVIEW` says whose PRs get reviewed besides your own, and by which reviewer, for each repo. It starts empty.
+
+```ts
+const ALSO_REVIEW = {
+  "my-company/*": { full: ["team"], readOnly: ["dependabot"] },
+  "auth-ts/auth-ts": { full: ["team", "!octocat"], readOnly: ["*", "!renovate"] },
+};
+```
+
+| Reviewer | What it can do |
+|---|---|
+| `full` | Run commands and tests, the same as on your own PRs |
+| `readOnly` | Only read the files of the PR. [Not there yet](https://github.com/daveycodez/t3rabbit/issues/14), so these PRs get no review for now |
+
+> [!WARNING]
+> `full` lets the reviewer run commands on your computer while it reads what is in the PR. On a public repo, only name people you trust. `readOnly` is meant for `"*"`, and for Dependabot, whose PRs have release notes written by others.
+
+- `"team"` is everyone who can push to the repo. GitHub only says who can on repos you can push to yourself. If GitHub can't say, they aren't on the team.
+- Any other name is a GitHub username, of a person or a bot. `"dependabot[bot]"` is only the bot, and never a person who has the same name.
+- `"!name"` leaves someone out, and the last one that matches counts. The same goes for the repos. Who is in both lists gets `full`.
+- `"*"` is everybody. It does nothing in `full`, as any stranger could then get commands to run on your computer. T3 Code shows a warning if it is there.
+
+**People** get the findings as comments on their PR and fix them there. T3Rabbit answers them and you, and nobody else. Only you can say "remember" and "forget". Your threads hear nothing, except of a security problem on a public repo.
+
+As comments are all that people get, their PRs are only reviewed in repos where T3Rabbit may comment. If you can push to a repo but aren't its admin, add it to `POST_ON_TEAM_REPOS` too.
+
+**Bots** don't fix anything, so their PRs go to a thread, like your own PRs without one.
+
+PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `REVIEWS_AT_ONCE`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
 
 ## Tests
 
