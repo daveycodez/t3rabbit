@@ -1,0 +1,55 @@
+#!/usr/bin/env node
+// Stand-in for GitHub, as it was found to behave: reads and changes $FAKE/state.json. Never goes online.
+const fs = require("fs"), cp = require("child_process"), path = require("path");
+const a = process.argv.slice(2), F = process.env.FAKE, S = path.join(F, "state.json"), L = path.join(F, "lock");
+const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+for (let i = 0; i < 2000; i++) { try { fs.mkdirSync(L); break; } catch { nap(5); } }
+const s = JSON.parse(fs.readFileSync(S, "utf8"));
+const save = () => { fs.writeFileSync(S + ".gh", JSON.stringify(s)); fs.renameSync(S + ".gh", S); };
+const free = () => { try { fs.rmdirSync(L); } catch {} };
+process.on("exit", free);
+const die = (m) => { console.error(m); process.exit(1); };
+const say = (data) => console.log(JSON.stringify({ data }));
+const v = {}; a.forEach((x, i) => { if (a[i - 1] === "-f" || a[i - 1] === "-F") { const at = x.indexOf("="); v[x.slice(0, at)] = a[i - 1] === "-F" ? Number(x.slice(at + 1)) : x.slice(at + 1); } });
+const now = () => new Date(Date.now() + (s.ahead ?? 0)).toISOString(), id = (p) => `${p}_${s.n = (s.n ?? 0) + 1}`;
+const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origin"), ...x], { encoding: "utf8" });
+const has = (p, file, line) => { const d = git("diff", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
+if (a[0] === "api" && a[1] === "graphql") {
+  const q = v.query ?? ""; if (s.down) die("could not connect");
+  fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("reviewThreads") ? "comments" : q.includes("drafts") ? "reviews" : "prs")) + "\n");
+  const at = s.failOn?.findIndex((f) => q.includes(f.on) && --f.left < 0) ?? -1; let after = false;
+  if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (!f.after) { save(); die("HTTP 502"); } after = true; } else if (s.failOn) save();
+  const mine = s.prs.find((p) => p.repo === `${v.owner}/${v.name}` && p.number === v.number);
+  const byReview = (r) => s.prs.find((p) => p.reviews?.some((x) => x.id === r)), byThread = (t) => s.prs.find((p) => p.threads?.some((x) => x.id === t));
+  if (q.includes("viewer { pullRequests")) {
+    const from = v.after ? +v.after : 0, open = s.prs.filter((p) => p.state === "OPEN"), page = open.slice(from, from + 2);
+    say({ viewer: { pullRequests: { totalCount: open.length + (s.extra ?? 0), pageInfo: { hasNextPage: from + 2 < open.length, endCursor: String(from + 2) },
+      nodes: page.map((p) => p.hidden ? null : { url: p.url, number: p.number, title: p.title, headRefOid: p.sha, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => r.state !== "PENDING").slice(-1).map((r) => ({ id: r.id })) } }) } } });
+  } else if (q.includes("reviewThreads(")) {
+    const from = v.after ? +v.after : 0, all = mine.threads ?? [];
+    say({ viewer: { login: "me" }, repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: from + 3 < all.length, endCursor: String(from + 3) }, nodes: all.slice(from, from + 3).map((t) => ({ id: t.id, isResolved: t.resolved, path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map((c) => ({ ...c, author: c.by === null ? null : { login: c.by } })) } })) } } } });
+  } else if (q.includes("drafts:")) {
+    const all = mine.reviews ?? []; say({ repository: { pullRequest: { id: mine.url, reviews: { nodes: all.slice(-100) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1) } } } });
+  } else if (q.includes("addPullRequestReview(")) {
+    const p = s.prs.find((p) => p.url === v.pr); if (p.reviews?.some((r) => r.state === "PENDING")) die("User can only have one pending review per pull request");
+    const r = id("PRR"); (p.reviews ??= []).push({ id: r, state: "PENDING", body: v.body, url: `${p.url}#${r}`, commit: v.commit }); save(); say({ addPullRequestReview: { pullRequestReview: { id: r } } });
+  } else if (q.includes("addPullRequestReviewThread(")) {
+    const p = byReview(v.review), ok = v.on === "LINE" ? (v.start === undefined || (v.start < v.line && has(p, v.path, v.start))) && has(p, v.path, v.line) : has(p, v.path);
+    if (ok) { const t = id("T"); (p.threads ??= []).push({ id: t, path: v.path, ...(v.on === "LINE" ? { line: v.line, ...(v.start ? { startLine: v.start } : {}) } : {}), on: v.on, resolved: false, review: v.review, comments: [{ body: v.body, url: `${p.url}#c${t}`, createdAt: now(), state: "PENDING", by: "me" }] }); save(); }
+    say({ addPullRequestReviewThread: { thread: ok ? { id: "x" } : null } });
+  } else if (q.includes("submitPullRequestReview(")) {
+    const p = byReview(v.review), r = p.reviews.find((r) => r.id === v.review); r.state = "COMMENTED"; r.body = v.body; for (const t of p.threads ?? []) if (t.review === r.id) t.comments[0].state = "SUBMITTED"; save(); say({ submitPullRequestReview: { pullRequestReview: { url: r.url } } });
+  } else if (q.includes("deletePullRequestReview(")) {
+    const p = byReview(v.review); p.reviews = p.reviews.filter((r) => r.id !== v.review); p.threads = (p.threads ?? []).filter((t) => t.review !== v.review); save(); say({ deletePullRequestReview: { pullRequestReview: { id: v.review } } });
+  } else if (q.includes("addPullRequestReviewThreadReply(")) {
+    const p = byThread(v.thread); p.threads.find((t) => t.id === v.thread).comments.push({ body: v.body, url: `${p.url}#r`, createdAt: now(), state: "SUBMITTED", by: "me" }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); say({ addPullRequestReviewThreadReply: { comment: { id: "x" } } });
+  } else if (q.includes("resolveReviewThread(")) { byThread(v.thread).threads.find((t) => t.id === v.thread).resolved = true; save(); say({ resolveReviewThread: { thread: { id: v.thread } } });
+  } else die("unexpected query " + q);
+  if (after) die("HTTP 502");
+} else if (a[0] === "api") {
+  if (s.noStatus) die("HTTP 403"); (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context }); save(); console.log("{}");
+} else if (a[0] === "pr" && a[1] === "view") {
+  const p = s.prs.find((p) => p.url === a[2]); if (!p || p.gone) die("GraphQL: Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
+  console.log(JSON.stringify({ headRefOid: p.sha, state: p.state, baseRefName: "main" }));
+} else if (a[0] === "repo" && a[1] === "clone") { free(); cp.execFileSync("/usr/bin/git", ["clone", "-q", "--no-checkout", path.join(F, "origin"), a[3]], { stdio: "inherit" });
+} else die("unexpected gh " + a.join(" "));

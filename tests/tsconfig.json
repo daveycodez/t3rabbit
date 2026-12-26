@@ -1,0 +1,13 @@
+{
+  "extends": "./.t3code/tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "lib": ["ESNext", "esnext.disposable"],
+    "noEmit": true,
+    "composite": false,
+    "incremental": false,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true
+  },
+  "files": ["check.ts", "globals.d.ts"]
+}

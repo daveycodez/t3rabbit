@@ -1,0 +1,58 @@
+# T3Rabbit
+
+Reviews your pull requests with the AI subscriptions you already use in [T3 Code](https://t3.codes), and has the agent that wrote the code fix what it finds.
+
+*An independent community project. Not affiliated with or endorsed by T3 Tools, Inc. or CodeRabbit.*
+
+> [!WARNING]
+> This is early. It has only been tried on small test PRs, and so far it expects one person's setup. The [open issues](https://github.com/daveycodez/t3rabbit/issues) list what has to change before others can use it.
+
+## What it does
+
+1. You or your agent open a PR, or push to one.
+2. A second model reviews it. It isn't the model that wrote the code, if T3Rabbit can tell which one did.
+3. Each finding becomes a review comment on the PR, posted from your GitHub account with a T3Rabbit label.
+4. The T3 Code thread that wrote the PR gets a message. Its agent fixes the findings, or replies with why not.
+5. The next push gets reviewed too, and T3Rabbit resolves what is fixed.
+
+- **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you.
+- **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
+- **No thread:** If no thread has the PR, findings open a new one.
+- **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
+- **Security:** On a public repo, security problems only go to your thread.
+
+## What it needs
+
+- T3 Code, running on a Mac that stays on
+- The [GitHub CLI](https://cli.github.com), signed in
+- Codex, Claude and Antigravity set up in T3 Code
+
+## Install
+
+Copy `t3rabbit.ts` into `~/.t3/workflows/`. T3 Code turns it on as soon as the file is there. PRs that are already open get no review until their next push.
+
+To stop it, remove the file.
+
+## Settings
+
+They are at the top of `t3rabbit.ts`.
+
+| Setting | What it does | Default |
+|---|---|---|
+| `REVIEW` | Repos whose PRs get reviewed | All |
+| `POST_ON_MY_REPOS` | Comment on repos you're an admin of | All |
+| `POST_ON_TEAM_REPOS` | Comment on repos you can push to | None |
+| `POST_ON_OTHER_REPOS` | Comment on any other repo | None |
+| `CHECK_EVERY_SECONDS` | How often it checks GitHub | 15 |
+| `REVIEWS_AT_ONCE` | How many reviews run at once | No limit |
+
+In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
+
+## Tests
+
+They run against T3 Code's real workflow engine, with GitHub and the agents faked. You need a T3 Code checkout beside this repo with its packages installed, or its path in `T3CODE`.
+
+```sh
+tests/run.sh              # everything
+tests/run.sh "a new PR"   # tests with this in their name
+```

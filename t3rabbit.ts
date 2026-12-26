@@ -1,0 +1,2117 @@
+// Reviews every PR I open and every push to one, and posts what it finds on GitHub as me. The agent that wrote the PR
+// fixes that or replies to it there, and gets a message once a review is done. GitHub remembers it all: a review reads the
+// open comments and their replies first, and a reply alone gets an answer too. For a repo that gets nothing on GitHub, all
+// of that goes through the thread that has the PR. If none has it, what a review finds opens a new one.
+//
+// T3 Code reloads it on save. Raise a workflow's `version` when you change its steps: T3 Code then goes on with the
+// whole old file until no run of the old version is left.
+import { execFile } from "node:child_process";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const { workflow, step, agent, ask, within, title, skip, stop, sleep } = T3;
+const { every, Tick, store, start, runs, cancel } = T3;
+
+// ---- Settings ----------------------------------------------------------------------------------
+
+// In each list "*" is all, "auth-ts/*" is an account, "auth-ts/auth-ts" is one repo, and "!" leaves out what follows it.
+// The last one that matches counts.
+
+/** Repos whose PRs get reviewed. */
+const REVIEW = ["*"];
+
+/** Repos I am an admin of that get the review posted on GitHub. For any that doesn't, it goes to the thread. */
+const POST_ON_MY_REPOS = ["*"];
+
+/** The same for repos I can push to, but am no admin of. */
+const POST_ON_TEAM_REPOS: Array<string> = [];
+
+/** The same for all other repos. */
+const POST_ON_OTHER_REPOS: Array<string> = [];
+
+/** How often to check for new PRs, commits and replies, in seconds. Below 5 can use up GitHub's hourly limit. */
+const CHECK_EVERY_SECONDS = 15;
+
+/** How many reviews can run at once, such as 2. Infinity is no limit. */
+const REVIEWS_AT_ONCE = Infinity;
+
+const ASTRA = {
+  is: /astra/i,
+  model: {
+    instanceId: "codex",
+    model: "gpt-6.3-astra",
+    // Standard speed, whatever ~/.codex/config.toml says. "priority" is Fast mode.
+    options: [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "default" }],
+  },
+};
+const OPUS = {
+  is: /opus/i,
+  model: { instanceId: "claudeAgent", model: "claude-opus-5-6", options: [{ id: "effort", value: "high" }] },
+};
+const NEON = {
+  model: { instanceId: "antigravity", model: "gemini-4-neon", options: [{ id: "thought_level", value: "high" }] },
+};
+/** The first of these reviews a PR, unless the thread that wrote it is on that model now: then the next one does. */
+const REVIEWERS = [ASTRA, OPUS];
+const reviewerFor = (author: Author | null) => REVIEWERS.find(({ is }) => !is.test(author?.model ?? "")) ?? REVIEWERS[0]!;
+
+const ASK_REVIEW = "Review this PR. Don't change anything. Say whether it needs a security review.";
+const ASK_SECURITY = "Do a security review of this PR. Don't change anything.";
+const ASK_RULING =
+  "Some review comments on this PR got a reply, from the agent that wrote it or from its user. Both use the same account. Respond to what each reply says, and if it is clearly the user who decides something, go with that. Don't change anything.";
+const FIX_ON_GITHUB =
+  "Make these changes and push, then resolve each comment. Only skip one if it's wrong, or too unlikely to be worth the code it adds. Reply to it with why, and leave it open.";
+const FIX_HERE =
+  "Make these changes and push. Only skip one if it's wrong, or too unlikely to be worth the code it adds, and say why.";
+
+/** Its name on GitHub, on the check and in messages, as all of it is from my account. */
+const NAME = "T3Rabbit";
+/** Review threads, and copies of repos, are deleted this long after they were last used. */
+const KEEP_REVIEWS_DAYS = 30;
+/** The version of T3 Code's connection that deleting a thread was written for. */
+const T3_PROTOCOL = 2;
+
+const HOME = homedir();
+const T3_HOME = join(HOME, ".t3");
+/** Reviewers run in T3 Code's "No project", and read the PR from a checkout of its own. */
+const REVIEW_PROJECT = join(T3_HOME, "scratch");
+const CHECKOUTS = join(T3_HOME, "pr-reviews");
+
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+/** A thread is linked to its PR a little after the push. Until then nobody knows which model wrote it. */
+const LINK_WAIT = MINUTE;
+/** An agent replies to one comment after another, so its replies are read once the last one is this old. */
+const REPLY_WAIT = MINUTE;
+/** With no thread found for a message, and no device off that may have it. */
+const THREAD_WAIT = 10 * MINUTE;
+/** The same while a device is off. It was asked for its threads while it was on, so it hardly has one that isn't known. */
+const THREAD_WAIT_OFF = 60 * MINUTE;
+/** How long a message waits for a device that is off, and how long a reviewer that keeps failing is tried again. */
+const GIVE_UP = 7 * DAY;
+/** How often linked devices are asked which PRs their threads have, to know it once they sleep. */
+const ASK_DEVICES_EVERY = 10 * MINUTE;
+/** Something has to fail for this long before it is worth telling me. */
+const TROUBLE_WAIT = 30 * MINUTE;
+
+// ---- Shapes ------------------------------------------------------------------------------------
+
+const Author = Schema.Struct({
+  threadId: Schema.String,
+  model: Schema.String,
+  /** The linked device the thread is on. Absent for this one. */
+  environment: Schema.optional(Schema.String),
+});
+type Author = typeof Author.Type;
+
+const Pr = Schema.Struct({
+  url: Schema.String,
+  sha: Schema.String,
+  repo: Schema.String,
+  number: Schema.Number,
+  title: Schema.String,
+  /** Whether its reviews go on GitHub. */
+  posts: Schema.Boolean,
+  /** Whether I can put a check on its commits. */
+  checks: Schema.Boolean,
+  isPrivate: Schema.Boolean,
+});
+type Pr = typeof Pr.Type;
+
+const Point = Schema.Struct({ where: Schema.String, problem: Schema.String });
+type Point = typeof Point.Type;
+/** One that only the thread was told. */
+const Kept = Schema.Struct({
+  ...Point.fields,
+  /** Whether the reviewer insisted on it already, after what the agent said to it. */
+  insisted: Schema.optional(Schema.Boolean),
+});
+type Kept = typeof Kept.Type;
+
+/** What is known of a PR, by its address. */
+const State = Schema.Struct({
+  /** The last commit that got a review, or was there when this was turned on. */
+  sha: Schema.String,
+  /** The PR's latest review or reply when its comments were last read. */
+  latest: Schema.optional(Schema.NullOr(Schema.String)),
+  /** A newer commit that waits for its review. */
+  next: Schema.optional(Schema.Struct({ sha: Schema.String, since: Schema.Number })),
+  /** The thread that had the PR last. */
+  author: Schema.optional(Author),
+  /** When the PR closed. Kept for a while, so that reopening it is not taken for a push. */
+  closed: Schema.optional(Schema.Number),
+  /** What the last review covered, and where the PR branched off then. */
+  reviewed: Schema.optional(Schema.Struct({ sha: Schema.String, base: Schema.String })),
+  secured: Schema.optional(Schema.Struct({ sha: Schema.String, base: Schema.String })),
+  /** Why a security review was asked for that has failed since. The next review makes up for it. */
+  unsecured: Schema.optional(Schema.String),
+  /** What only went to the thread and may still be open, and what its agent said to that. */
+  kept: Schema.optional(Schema.Array(Kept)),
+  answer: Schema.optional(Schema.String),
+  /** The message whose answer the reviewer still has to read, as no push came with it. */
+  unread: Schema.optional(Schema.String),
+  /** When the last reply came that the reviewer has read, by comment. One can come while it answers the one before. */
+  read: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+});
+type State = typeof State.Type;
+
+/** A message for the thread that has a PR. The watcher sends it once that thread can be reached. */
+const Untold = Schema.Struct({
+  sha: Schema.String,
+  number: Schema.Number,
+  message: Schema.String,
+  /** Whether its comments are on GitHub, where the agent may miss one. */
+  asks: Schema.Boolean,
+  /** How many changes it asks for. Those open a new thread if none has the PR. */
+  finds: Schema.Number,
+  /** The review it is about. */
+  about: Schema.String,
+  since: Schema.Number,
+  tries: Schema.Number,
+  notBefore: Schema.Number,
+  /** The thread that may have it already, as its device dropped off during the last try, and whether it surely has. */
+  sent: Schema.optional(Schema.Struct({ threadId: Schema.String, arrived: Schema.Boolean })),
+  /** What a new thread for it was called, which may be there even if T3 Code never said so. */
+  opened: Schema.optional(Schema.String),
+  /** Why the new thread couldn't be opened. */
+  failed: Schema.optional(Schema.String),
+});
+type Untold = typeof Untold.Type;
+
+/** A review that can't go on. */
+const Stuck = Schema.Struct({
+  since: Schema.Number,
+  why: Schema.String,
+  /** Whether T3 Code paused it, rather than that it waits to try its reviewer again. */
+  paused: Schema.Boolean,
+  /** Whether its check says so by now. */
+  shown: Schema.optional(Schema.Boolean),
+});
+
+const At = Schema.Struct({ environmentId: Schema.String, threadId: Schema.String });
+type Where = typeof At.Type;
+/** The threads on linked devices that matter to my open PRs, as T3 Code last listed them. */
+const Linked = Schema.Struct({
+  at: Schema.Number,
+  threads: Schema.Array(
+    Schema.Struct({
+      environment: Schema.String,
+      threadId: Schema.String,
+      model: Schema.String,
+      updatedAt: Schema.String,
+      pullRequests: Schema.Array(Schema.Struct({ url: Schema.String, source: Schema.optional(Schema.String) })),
+      movedTo: Schema.optional(At),
+      delegatedFrom: Schema.optional(At),
+      relationshipToParent: Schema.optional(Schema.String),
+      parentThreadId: Schema.optional(Schema.String),
+      archived: Schema.optional(Schema.Boolean),
+    }),
+  ),
+});
+
+const PRS = "github-review/pr/";
+const REPOS = "github-review/repo/";
+const UNTOLD = "github-review/untold/";
+const STUCK = "github-review/stuck/";
+const stateOf = (url: string) => store.entry(`${PRS}${url}`, State);
+/** What I said to remember about a repo. Unlike what is known of a PR, it stays. */
+const rulesOf = (repo: string) => store.entry(`${REPOS}${repo}`, Schema.Array(Schema.String));
+const untoldOf = (url: string) => store.entry(`${UNTOLD}${url}`, Untold);
+const stuckOf = (runId: string) => store.entry(`${STUCK}${runId}`, Stuck);
+const turnedOn = store.entry("github-review/turned-on", Schema.Number);
+const linkedEntry = store.entry("github-review/linked-threads", Linked);
+/** Since when something has kept failing. */
+const troubleOf = (kind: string) => store.entry(`github-review/trouble/${kind}`, Schema.Number);
+/** Changes what is known of a PR, if anything is. */
+const note = (url: string, change: (state: State) => State) =>
+  stateOf(url).update((last) => (Option.isSome(last) ? change(last.value) : undefined));
+
+/** Whether a list of repos has this one. */
+const has = (list: ReadonlyArray<string>, repo: string) => {
+  let found = false;
+  for (const entry of list) {
+    const pattern = entry.replace(/^!/, "").split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+    if (new RegExp(`^${pattern}$`, "i").test(repo)) found = !entry.startsWith("!");
+  }
+  return found;
+};
+const text = (description: string) => Schema.String.annotate({ description });
+const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
+// ---- Commands ----------------------------------------------------------------------------------
+
+const env = {
+  ...process.env,
+  // The desktop app's PATH may lack these.
+  PATH: [process.env.PATH, join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    .filter(Boolean)
+    .join(":"),
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_LFS_SKIP_SMUDGE: "1",
+};
+
+const sh = (command: string, args: ReadonlyArray<string>, minutes = 1) =>
+  Effect.tryPromise({
+    try: () =>
+      new Promise<string>((resolve, reject) =>
+        execFile(
+          command,
+          [...args],
+          { env, timeout: minutes * MINUTE, maxBuffer: 256 * 1024 * 1024 },
+          (error, stdout, stderr) =>
+            error ? reject(new Error(stderr.trim() || error.message)) : resolve(stdout),
+        ),
+      ),
+    catch: (error) => new Error(`${command} ${args.slice(0, 3).join(" ")}: ${(error as Error).message}`),
+  });
+const shJson = (command: string, args: ReadonlyArray<string>, minutes?: number) =>
+  Effect.map(sh(command, args, minutes), (out) => JSON.parse(out));
+const disk = <A>(work: () => Promise<A>) =>
+  Effect.tryPromise({ try: work, catch: (error) => error as Error });
+/** The names in a folder, or null when there is no such folder. */
+const listing = (folder: string) =>
+  disk(() =>
+    readdir(folder).catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }),
+  );
+const isThere = (file: string) =>
+  disk(() =>
+    stat(file).then(
+      () => true,
+      (error) => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+        throw error;
+      },
+    ),
+  );
+const git = (directory: string, args: ReadonlyArray<string>, minutes = 10) =>
+  sh(
+    "git",
+    // Signs in with gh, and runs no hooks.
+    ["-C", directory, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+      "-c", "core.hooksPath=/dev/null", ...args],
+    minutes,
+  );
+
+// ---- GitHub ------------------------------------------------------------------------------------
+
+/** Asks GitHub something, or tells it to do something. Never leaves out what failed. */
+const graphql = (query: string, variables: Record<string, string | number | null> = {}) =>
+  Effect.flatMap(
+    shJson("gh", [
+      "api", "graphql", "-f", `query=${query}`,
+      ...Object.entries(variables).flatMap(([name, value]) =>
+        value === null ? [] : [typeof value === "number" ? "-F" : "-f", `${name}=${value}`],
+      ),
+    ]),
+    (reply: any) => (reply.errors ? Effect.fail(new Error(`GitHub: ${reply.errors[0].message}`)) : Effect.succeed(reply.data)),
+  );
+
+const OPEN_PRS = `query($after: String) {
+  viewer { pullRequests(states: OPEN, first: 100, after: $after) {
+    totalCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      url number title headRefOid
+      baseRepository { nameWithOwner viewerPermission isPrivate }
+      reviews(last: 1) { nodes { id } }
+    }
+  } }
+}`;
+
+/** Every PR I have open, in any repo. Fails rather than leave one out. */
+const openPrs = Effect.fn(function* () {
+  const nodes: Array<any> = [];
+  let after: string | null = null;
+  let total = 0;
+  do {
+    const page: any = (yield* graphql(OPEN_PRS, { after })).viewer.pullRequests;
+    total = page.totalCount;
+    nodes.push(...page.nodes);
+    after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+  } while (after !== null);
+  // One that opens or closes between two pages can show another twice, and leave one out. One that
+  // GitHub can't show just then is null.
+  const listed = [...new Map(nodes.flatMap((pr) => (pr === null ? [] : [[pr.url, pr] as const]))).values()];
+  if (listed.length !== total) {
+    return yield* Effect.fail(new Error(`GitHub listed ${listed.length} of ${total} open PRs.`));
+  }
+  return listed
+    .filter((pr) => pr.baseRepository !== null)
+    .map((pr) => {
+      const { nameWithOwner: repo, viewerPermission, isPrivate } = pr.baseRepository;
+      const canPush = ["ADMIN", "MAINTAIN", "WRITE"].includes(viewerPermission);
+      const posts = has(viewerPermission === "ADMIN" ? POST_ON_MY_REPOS : canPush ? POST_ON_TEAM_REPOS : POST_ON_OTHER_REPOS, repo);
+      return {
+        pr: {
+          url: pr.url,
+          sha: pr.headRefOid,
+          repo,
+          number: pr.number,
+          title: pr.title,
+          posts,
+          checks: posts && canPush,
+          isPrivate,
+        } as Pr,
+        /** Changes with every review and reply. */
+        latest: (pr.reviews.nodes[0]?.id ?? null) as string | null,
+      };
+    });
+});
+
+const PrNow = Schema.Struct({ sha: Schema.String, base: Schema.String, open: Schema.Boolean });
+const prNow = (url: string) =>
+  Effect.map(shJson("gh", ["pr", "view", url, "--json", "headRefOid,baseRefName,state"]), (pr) => ({
+    sha: pr.headRefOid as string,
+    base: pr.baseRefName as string,
+    open: pr.state === "OPEN",
+  }));
+
+/**
+ * Everything the workflow writes on GitHub ends with a note that nobody sees, as it is all from my account: it tells
+ * its words from the agent's and mine, and what a review has posted already when a step runs again.
+ */
+const mark = (runId: string, what: string) => `\n\n<!-- github-review:${what}:${runId} -->`;
+const MARK = /\n*<!-- github-review:(\w+):(\S+) -->/;
+/** A model's name, from what T3 Code calls it: "GPT-6.3 Astra" for "gpt-6.3-astra", "Claude Opus 5.6" for "claude-opus-5-6". */
+const nameOf = ({ model }: { readonly model: { readonly model: string } }) =>
+  model.model
+    .replace(/(\d)-(?=\d)/g, "$1.")
+    .replace(/(^|-)([a-z])/g, (_, dash, letter) => `${dash && " "}${letter.toUpperCase()}`)
+    .replaceAll("-", " ")
+    .replace(/^Gpt /, "GPT-");
+/** What each comment and message starts with: a bar with its name, and the model's. */
+const signed = (by: string | null) => `> **${NAME}**${by === null ? "" : ` · ${by}`}\n\n`;
+const SIGNATURE = new RegExp(`^> \\*\\*${NAME}\\*\\*.*\\n+`);
+/** What a comment says, without what is only there to tell whose it is. */
+const wordsOf = (body: string) => body.replace(MARK, "").replace(SIGNATURE, "").trim();
+const COMMENT_ROOM = 60_000;
+const cutTo = (words: string, room: number) => (words.length <= room ? words : `${words.slice(0, room)}… (cut short)`);
+
+const Reply = Schema.Struct({ says: Schema.String, at: Schema.String, by: Schema.Literals(["reviewer", "agent"]), run: Schema.String });
+const Comment = Schema.Struct({
+  id: Schema.String,
+  url: Schema.String,
+  where: Schema.String,
+  problem: Schema.String,
+  resolved: Schema.Boolean,
+  /** Whether the reviewer insisted on it already. */
+  insisted: Schema.Boolean,
+  /** Whether it got a reply since then. */
+  refused: Schema.Boolean,
+  /** When it got a reply that no reviewer has read, if it did. */
+  unread: Schema.NullOr(Schema.String),
+  /** Whether that reply may say to remember or forget something. */
+  notes: Schema.Boolean,
+  replies: Schema.Array(Reply),
+});
+type Comment = typeof Comment.Type;
+
+/** What a comment is on: some lines of a file, or all of it. */
+type Place = { readonly path: string; readonly from: number | null; readonly to: number | null };
+const placeName = ({ path, from, to }: Place) => (to === null ? path : `${path}:${from === to ? to : `${from}-${to}`}`);
+
+const COMMENTS = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id isResolved path line startLine originalLine originalStartLine
+        comments(first: 100) { nodes { body url createdAt state author { login } } }
+      }
+    }
+  } }
+}`;
+const inRepo = ({ repo, number }: { readonly repo: string; readonly number: number }) => {
+  const [owner, name] = repo.split("/") as [string, string];
+  return { owner, name, number };
+};
+
+/** The comments that reviews left on a PR, and the replies from my account. What others write there is not for an agent. */
+const commentsOn = Effect.fn(function* (pr: { readonly url: string; readonly repo: string; readonly number: number }) {
+  const { read = {} } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
+  const all: Array<Comment> = [];
+  let after: string | null = null;
+  do {
+    const { viewer, repository }: any = yield* graphql(COMMENTS, { ...inRepo(pr), after });
+    const page = repository.pullRequest.reviewThreads;
+    for (const thread of page.nodes) {
+      const [first, ...rest] = thread.comments.nodes.filter(
+        (one: any) => one.author?.login === viewer.login && one.state !== "PENDING",
+      );
+      if (first === undefined || MARK.exec(first.body)?.[1] !== "comment") continue;
+      const replies = rest.map((one: any) => {
+        const its = MARK.exec(one.body);
+        return { says: wordsOf(one.body), at: one.createdAt, by: its ? "reviewer" : "agent", run: its?.[2] ?? "", kind: its?.[1] };
+      });
+      const [from, to] = thread.line === null ? [thread.originalStartLine, thread.originalLine] : [thread.startLine, thread.line];
+      const insisted = replies.findLastIndex(({ kind }: any) => kind === "insist");
+      const upTo = read[thread.id];
+      const since = upTo === undefined ? replies.findLastIndex(({ by }: any) => by === "reviewer") + 1 : 0;
+      const fresh = replies.slice(since).filter(({ by, at }: any) => by === "agent" && (upTo === undefined || at > upTo));
+      all.push({
+        id: thread.id,
+        url: first.url,
+        where: `${placeName({ path: thread.path, from: from ?? to, to })}`,
+        problem: wordsOf(first.body),
+        resolved: thread.isResolved,
+        insisted: insisted !== -1,
+        refused: insisted !== -1 && replies.slice(insisted).some(({ by }: any) => by === "agent"),
+        unread: fresh.at(-1)?.at ?? null,
+        notes: fresh.some(({ says }: any) => /\b(remember|forget)\b/i.test(says)),
+        replies: replies.map(({ kind: _, ...reply }: any) => reply),
+      });
+    }
+    after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+  } while (after !== null);
+  return all;
+});
+/**
+ * Whether a comment got a reply that the reviewer has to read. It is the agent's or mine: both are from my account.
+ * On a resolved one that is only one about what to remember, as agents say there what they fixed.
+ */
+const hasReply = ({ resolved, unread, notes }: Comment) => unread !== null && (!resolved || notes);
+/** Whether it is up to me: the reviewer insisted, and the agent still wouldn't. */
+const needsMe = ({ resolved, refused }: Comment) => !resolved && refused;
+/** Whether the agent still has to do something about it. */
+const needsAgent = (comment: Comment) => !comment.resolved && !comment.refused && !hasReply(comment);
+
+const replyTo = (thread: string, body: string) =>
+  graphql(
+    `mutation($thread: ID!, $body: String!) {
+      addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $thread, body: $body }) { comment { id } }
+    }`,
+    { thread, body },
+  );
+const resolve = (thread: string) =>
+  graphql(`mutation($thread: ID!) { resolveReviewThread(input: { threadId: $thread }) { thread { id } } }`, { thread });
+
+/** Whether a comment stays, and the reviewer's word on it. */
+type Verdict = { readonly comment: Comment; readonly is: "fixed" | "dropped" | "insisted" | "left open"; readonly reason: string } & Notes;
+/** What it has to remember or forget about the repo, from here on. */
+type Notes = { readonly remember?: string | undefined; readonly forget?: ReadonlyArray<string> | undefined };
+const SAYS = { fixed: "Fixed: ", dropped: "Dropped: ", insisted: "Still needed: ", "left open": "" };
+const KIND = { fixed: "answer", dropped: "drop", insisted: "insist", "left open": "answer" };
+/** Puts what a reviewer said about earlier comments under them. One that got an answer from this review already gets no second. */
+const answerOn = Effect.fn(function* (pr: Pr, runId: string, by: string, verdicts: ReadonlyArray<Verdict>) {
+  if (verdicts.length === 0) return;
+  const now = yield* commentsOn(pr);
+  for (const { comment: { id }, is, reason, remember = "", forget = [] } of verdicts) {
+    const comment = now.find((one) => one.id === id);
+    if (comment === undefined || (comment.resolved && !hasReply(comment))) continue;
+    const rule = remember.trim();
+    if (rule !== "" || forget.length > 0) {
+      yield* rulesOf(pr.repo).update((last) => {
+        const rules = Option.getOrElse(last, (): ReadonlyArray<string> => []).filter((one) => one !== rule && !forget.includes(one));
+        return rule === "" ? rules : [...rules, rule];
+      });
+    }
+    const noted = [...forget.map((one) => `Forgotten for ${pr.repo}: ${one}`), ...(rule === "" ? [] : [`Remembered for ${pr.repo}: ${rule}`])];
+    const isAnswered = comment.replies.some(({ run }) => run === runId);
+    if ((is !== "fixed" || hasReply(comment)) && !isAnswered) {
+      yield* replyTo(id, `${signed(by)}${SAYS[is]}${cutTo(tidy([reason, ...noted].join("\n\n")), COMMENT_ROOM)}${mark(runId, KIND[is])}`);
+    }
+    if (!comment.resolved && (is === "fixed" || is === "dropped")) yield* resolve(id);
+  }
+  const read = verdicts.flatMap(({ comment: { id, replies } }) => replies.filter(({ by }) => by === "agent").slice(-1).map(({ at }) => [id, at]));
+  yield* note(pr.url, (state) => ({ ...state, read: { ...state.read, ...Object.fromEntries(read) } }));
+});
+
+/** The files a diff changes, and the lines of each that a comment can go on. */
+const changedIn = (diff: string) => {
+  const files = new Map<string, Set<number>>();
+  let old = "";
+  let lines = new Set<number>();
+  let at = 0;
+  /** How many lines of the hunk are left on either side, so that a changed line that looks like a header isn't one. */
+  let left = { old: 0, new: 0 };
+  for (const line of diff.split("\n")) {
+    if (left.old > 0 || left.new > 0) {
+      if (line.startsWith("\\")) continue;
+      if (!line.startsWith("-")) {
+        lines.add(at++);
+        left.new--;
+      }
+      if (!line.startsWith("+")) left.old--;
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      at = Number(hunk[2]);
+      left = { old: Number(hunk[1] ?? 1), new: Number(hunk[3] ?? 1) };
+    } else if (line.startsWith("diff --git ")) {
+      // One without hunks, such as a renamed or binary file, has nothing but this to name it.
+      old = / b\/(.+)$/.exec(line)?.[1] ?? "";
+      lines = new Set();
+      if (old !== "") files.set(old, lines);
+    } else if (line.startsWith("+++ b/")) {
+      const path = line.slice(6).replace(/\t$/, "");
+      if (path !== old) files.delete(old);
+      files.set(path, lines);
+    }
+  }
+  return files;
+};
+/** The changed file and lines that a point is about: the first of those it names. Without lines, it goes on the whole file. */
+const placeIn = (files: ReturnType<typeof changedIn>, where: string): Place | null => {
+  const paths = [...files.keys()].sort((a, b) => b.length - a.length);
+  const named = [...where.matchAll(/([^\s,;()`'"]+?)(?::(\d+)(?:\s?[-–]\s?(\d+))?|(?=[\s,;()`'"]|$))/g)];
+  let whole: string | null = null;
+  for (const [, name, from, to] of named) {
+    const path = paths.find((path) => path === name) ?? paths.find((path) => name!.includes(".") && path.endsWith(`/${name}`));
+    if (path === undefined) continue;
+    whole ??= path;
+    if (from === undefined) continue;
+    for (let line = Number(to ?? from); line >= Number(from); line--) {
+      if (!files.get(path)!.has(line)) continue;
+      let start = line;
+      while (start > Number(from) && files.get(path)!.has(start - 1)) start--;
+      return { path, from: start, to: line };
+    }
+  }
+  return whole === null ? null : { path: whole, from: null, to: null };
+};
+
+/** Leaves out where things are on this Mac, which nobody on GitHub needs to know. */
+const tidy = (words: string) =>
+  words
+    .replace(new RegExp(`${CHECKOUTS.replace(/[.\\]/g, "\\$&")}/runs/[^/\\s]+/code/`, "g"), "")
+    .replaceAll(HOME, "~");
+
+const Posted = Schema.Struct({ url: Schema.String });
+/** Posts a review with a comment for each point, from the model that found it. Posts nothing twice, also when it was cut off halfway. */
+const postReview = Effect.fn(function* (pr: Pr, runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
+  const { pullRequest } = (yield* graphql(
+    `query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        id
+        reviews(last: 100) { nodes { id url body state } }
+        drafts: reviews(last: 1, states: PENDING) { nodes { id url body } }
+      } }
+    }`,
+    inRepo(pr),
+  )).repository;
+  const isIts = ({ body }: any) => MARK.exec(body)?.[2] === runId;
+  const done = pullRequest.reviews.nodes.find((one: any) => one.state !== "PENDING" && isIts(one));
+  if (done) return { url: done.url as string };
+  for (const draft of pullRequest.drafts.nodes) {
+    if (!isIts(draft)) return yield* Effect.fail(new Error("You have a review of your own on this PR that isn't submitted yet, and GitHub allows only one."));
+    yield* graphql(
+      `mutation($review: ID!) { deletePullRequestReview(input: { pullRequestReviewId: $review }) { pullRequestReview { id } } }`,
+      { review: draft.id },
+    );
+  }
+  const review = (yield* graphql(
+    `mutation($pr: ID!, $commit: GitObjectID!, $body: String!) {
+      addPullRequestReview(input: { pullRequestId: $pr, commitOID: $commit, body: $body }) { pullRequestReview { id } }
+    }`,
+    { pr: pullRequest.id, commit: pr.sha, body: `${says}${mark(runId, "review")}` },
+  )).addPullRequestReview.pullRequestReview.id as string;
+  /** Returns whether GitHub took it. It says nothing about why not, as when the file isn't in the PR any more. */
+  const add = ({ path, from, to }: Place, body: string) =>
+    Effect.map(
+      graphql(
+        `mutation($review: ID!, $path: String!, $body: String!, $line: Int, $start: Int, $on: PullRequestReviewThreadSubjectType!) {
+          addPullRequestReviewThread(input: { pullRequestReviewId: $review, path: $path, body: $body, line: $line, startLine: $start, side: RIGHT, subjectType: $on }) { thread { id } }
+        }`,
+        { review, path, body, line: to, start: from === to ? null : from, on: to === null ? "FILE" : "LINE" },
+      ),
+      (reply) => reply.addPullRequestReviewThread.thread !== null,
+    );
+  const files = changedIn(diff);
+  const loose: Array<string> = [];
+  for (const point of points) {
+    const where = cutTo(tidy(point.where), 1000);
+    const place = placeIn(files, where);
+    const words = cutTo(tidy(point.problem), COMMENT_ROOM);
+    const named = `**${where}**\n\n${words}`;
+    const start = signed(point.by);
+    const isExact = place !== null && where.replace("–", "-") === placeName(place);
+    const end = mark(runId, "comment");
+    if (place?.to != null && (yield* add(place, `${start}${isExact ? words : named}${end}`))) continue;
+    if (place !== null && (yield* add({ path: place.path, from: null, to: null }, `${start}${isExact && place.to === null ? words : named}${end}`))) continue;
+    // About something else than a changed file. It still needs a comment of its own, to be replied to and resolved.
+    let isOn = false;
+    for (const path of [...files.keys()].slice(0, 5)) if ((isOn = yield* add({ path, from: null, to: null }, `${start}${named}${end}`))) break;
+    if (!isOn) loose.push(named);
+  }
+  const { pullRequestReview } = (yield* graphql(
+    `mutation($review: ID!, $body: String!) {
+      submitPullRequestReview(input: { pullRequestReviewId: $review, event: COMMENT, body: $body }) { pullRequestReview { url } }
+    }`,
+    { review, body: `${cutTo([says, ...loose].join("\n\n"), COMMENT_ROOM)}${mark(runId, "review")}` },
+  )).submitPullRequestReview;
+  return { url: pullRequestReview.url as string };
+});
+
+/** Shows on a commit how its review is going. Nothing depends on it, so a failure is let go. */
+const showCheck = (pr: Pr, state: "pending" | "success" | "error", description: string, link = pr.url) =>
+  pr.checks
+    ? Effect.ignore(
+        Effect.retry(
+          sh("gh", [
+            "api", `repos/${pr.repo}/statuses/${pr.sha}`, "-f", `state=${state}`, "-f", `context=${NAME}`,
+            "-f", `description=${description.slice(0, 140)}`, "-f", `target_url=${link}`,
+          ]),
+          { times: 2 },
+        ),
+      )
+    : Effect.void;
+
+// ---- T3 Code -----------------------------------------------------------------------------------
+
+/** Where this Mac's T3 Code answers. `t3 mcp url` can name its address on the internet, which is slower. */
+const t3Origin = Effect.catch(
+  Effect.map(
+    disk(() => readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8")),
+    (file) => new URL(JSON.parse(file).origin).origin,
+  ),
+  () => Effect.map(sh("t3", ["mcp", "url", "--base-dir", T3_HOME]), (url) => new URL(url.trim()).origin),
+);
+
+const signIn = (ttl: string, flags: ReadonlyArray<string>) =>
+  shJson("t3", ["auth", "session", "issue", "--json", "--base-dir", T3_HOME, "--ttl", ttl, ...flags]) as Effect.Effect<
+    { readonly sessionId: string; readonly token: string },
+    Error
+  >;
+
+const REFUSED = "T3 Code answered ";
+
+/** Opens T3 Code's tools, the ones its agents have. Returns a function that calls one. */
+const openTools = async (origin: string, token: string) => {
+  let session: string | null = null;
+  const send = async (message: object) => {
+    const response = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      signal: AbortSignal.timeout(20_000),
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...(session === null ? {} : { "mcp-session-id": session }),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", ...message }),
+    });
+    session ??= response.headers.get("mcp-session-id");
+    const body = await response.text();
+    if (!response.ok) throw new Error(`${REFUSED}${response.status}: ${body.slice(0, 200)}`);
+    if (body.trim() === "") return undefined;
+    const json = response.headers.get("content-type")?.includes("event-stream")
+      ? body.split("\n").filter((line) => line.startsWith("data:")).at(-1)!.slice(5)
+      : body;
+    return JSON.parse(json);
+  };
+  await send({
+    id: 0,
+    method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "pr-review", version: "1" } },
+  });
+  await send({ method: "notifications/initialized" });
+  let id = 0;
+  return async (name: string, input: object): Promise<any> => {
+    const reply = await send({ id: ++id, method: "tools/call", params: { name, arguments: input } });
+    if (reply?.error || reply?.result?.isError || !reply?.result?.structuredContent) {
+      throw new Error(`${name}: ${JSON.stringify(reply?.error ?? reply?.result?.content ?? reply).slice(0, 300)}`);
+    }
+    return reply.result.structuredContent;
+  };
+};
+
+type Tools = Awaited<ReturnType<typeof openTools>>;
+/** The tools in use, and until when their sign-in is good. T3 Code keeps a record of every one, so each serves for long. */
+let opened: { readonly origin: string; readonly until: number; readonly call: Tools } | null = null;
+
+/** Uses T3 Code's tools, which can only read here. `use` runs again if the sign-in turns out to be over. */
+const withTools = Effect.fn(function* <A>(use: (call: Tools) => Promise<A>) {
+  const origin = yield* t3Origin;
+  if (opened !== null && opened.origin === origin && Date.now() < opened.until) {
+    const { call } = opened;
+    const used = yield* Effect.match(disk(() => use(call)), {
+      onSuccess: (value) => ({ value }),
+      onFailure: (error) => error,
+    });
+    if (!(used instanceof Error)) return used.value;
+    if (!used.message.startsWith(REFUSED)) return yield* Effect.fail(used);
+    opened = null;
+  }
+  // As one of the outside agents T3 Code lets use its tools.
+  const { token } = yield* signIn("1h", [
+    "--subject", "mcp-client", "--scope", "orchestration:read", "--label", "pr-review threads",
+  ]);
+  const call = yield* disk(() => openTools(origin, token));
+  opened = { origin, until: Date.now() + 50 * MINUTE, call };
+  return yield* disk(() => use(call));
+});
+
+/**
+ * Every PR a thread has, closed ones too: T3 Code can go on calling a PR closed long after it was reopened.
+ * GitHub says which are open. `on` names its device, if that isn't this Mac.
+ */
+const prsOf = async (call: Tools, threadId: string, on: object) => {
+  const linked: Array<any> = [];
+  let next: string | null = null;
+  do {
+    const page: any = await call("list_thread_pull_requests", {
+      ...on, threadId, ...(next === null ? {} : { cursor: next }),
+    });
+    linked.push(...page.pullRequests);
+    next = page.nextCursor ?? null;
+  } while (next !== null);
+  return linked;
+};
+const isNotFound = ({ message }: Error, threadId: string) =>
+  message.includes("thread_not_found") || message.includes(`Thread ${threadId} was not found`);
+const isPr = (url: string) => (pr: any) => pr.url.toLowerCase() === url.toLowerCase() && pr.source !== "stack-dismissed";
+
+/** This Mac's id, by which threads that moved or were handed over name it. */
+const homeId = Effect.orElseSucceed(
+  Effect.map(disk(() => readFile(join(T3_HOME, "userdata/environment-id"), "utf8")), (id) => id.trim()),
+  () => "this Mac",
+);
+
+/** Every thread T3 Code lists on one device, either the archived ones or all others. */
+const listThreads = async (call: Tools, on: object, archived: boolean) => {
+  const threads = new Map<string, any>();
+  let cursor: number | null = 0;
+  while (cursor !== null) {
+    const page: any = await call("t3_thread_list", { ...on, allProjects: true, limit: 100, cursor, ...(archived ? { archived } : {}) });
+    for (const thread of page.threads) threads.set(thread.threadId, { ...thread, ...(archived ? { archived } : {}) });
+    cursor = page.nextCursor;
+  }
+  return threads;
+};
+
+/** Every thread on one linked device, or on this Mac, with all of its PRs. */
+const threadsOn = async (call: Tools, environment?: string) => {
+  const on = environment === undefined ? {} : { environmentId: environment };
+  // An archived one gets no messages, but the copy that a move left behind says where the thread went.
+  const threads = [...new Map([...(await listThreads(call, on, true)), ...(await listThreads(call, on, false))]).values()];
+  if (environment !== undefined) for (const thread of threads) thread.environment = environment;
+  // A row names at most 5 of a thread's PRs, and only those that T3 Code takes for open.
+  const toAsk = threads.filter((thread) => (thread.pullRequestCount ?? 0) > (thread.pullRequests ?? []).length);
+  const askNext = async () => {
+    for (let thread = toAsk.pop(); thread !== undefined; thread = toAsk.pop()) {
+      const its = thread;
+      its.pullRequests = await prsOf(call, its.threadId, on).catch((error: Error) => {
+        // Deleted since it was listed.
+        if (isNotFound(error, its.threadId)) return [];
+        throw error;
+      });
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, askNext));
+  return threads;
+};
+
+/** Every device linked to this Mac that can be written to, and whether it answers. */
+const linkedDevices = async (call: Tools) =>
+  ((await call("t3_environment_links", {})).links as ReadonlyArray<{
+    readonly environmentId: string;
+    readonly label: string;
+    readonly status: string;
+    readonly access?: string;
+  }>).filter((device) => device.access !== "read-only");
+
+const later = (a: string, b: string) => (Date.parse(b) > Date.parse(a) ? b : a);
+
+/**
+ * Finds who gets the review of a PR, on this Mac and every linked device. The threads of a device that is off stand in
+ * for it as they were when it last answered. `opened` has the titles of the threads that were just opened for a PR.
+ */
+const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: ReadonlyMap<string, string | undefined>) {
+  const home = yield* homeId;
+  const { here, devices, answered, trouble } = yield* withTools(async (call) => {
+    const trouble: Array<string> = [];
+    const answered = new Map<string, Array<any>>();
+    const ask = async (device: { readonly environmentId: string; readonly label: string; readonly status: string }) => {
+      // One that is off is no trouble. One that is on, or whose link ran out, is.
+      if (device.status === "expired") trouble.push(`${device.label}: its link to this Mac has expired. Link it again.`);
+      if (device.status !== "reachable") return;
+      await threadsOn(call, device.environmentId).then(
+        (threads) => answered.set(device.environmentId, threads),
+        (error: Error) => trouble.push(`${device.label}: ${error.message}`),
+      );
+    };
+    const devices = await linkedDevices(call).catch((error: Error) => {
+      trouble.push(error.message);
+      return null;
+    });
+    const [here] = await Promise.all([threadsOn(call), ...(devices ?? []).map(ask)]);
+    return { here, devices, answered, trouble };
+  });
+  const before = Option.match(yield* linkedEntry.get, { onNone: () => [], onSome: ({ threads }) => threads });
+  const isOff = (id: string) => (devices === null || devices.some((device) => device.environmentId === id)) && !answered.has(id);
+  const everywhere: ReadonlyArray<any> = [
+    ...here,
+    ...[...answered.values()].flat(),
+    ...before.filter((thread) => isOff(thread.environment)),
+  ];
+  const find = (to: Where) =>
+    everywhere.find((one) => one.threadId === to.threadId && (one.environment ?? home) === to.environmentId);
+  /** The threads on linked devices that led to somebody. */
+  const used = new Set<any>();
+  /** Who a thread's PRs are with: itself wherever it moved, or the thread that handed it the work. */
+  const ownerOf = (thread: any) => {
+    let now = thread;
+    let boss: Where | null = null;
+    let updatedAt = new Date(0).toISOString();
+    for (let steps = 0; steps < 20; steps++) {
+      if (now.environment !== undefined) used.add(now);
+      if (!now.movedTo && !now.archived) updatedAt = later(updatedAt, now.updatedAt);
+      boss ??=
+        now.delegatedFrom ??
+        (now.relationshipToParent === "subagent" ? { environmentId: now.environment ?? home, threadId: now.parentThreadId } : null);
+      const next: Where | null = now.movedTo ?? boss;
+      if (!now.movedTo) boss = null;
+      if (next === null) {
+        if (now.archived) return null;
+        return {
+          updatedAt,
+          author: { threadId: now.threadId, model: now.model, ...(now.environment === undefined ? {} : { environment: now.environment }) } as Author,
+        };
+      }
+      now = find(next);
+      if (now === undefined) return null;
+    }
+    return null;
+  };
+  const found = everywhere.flatMap((thread) => {
+    const links = urls.flatMap((url) => {
+      const title = opened.get(url);
+      const link = (thread.pullRequests ?? []).find(isPr(url)) ?? (title !== undefined && thread.title === title ? {} : undefined);
+      return link === undefined ? [] : [{ url, link }];
+    });
+    const owner = links.length === 0 ? null : ownerOf(thread);
+    return owner === null ? [] : links.map(({ url, link }) => ({ ...owner, url, isStacked: link.source === "stack" }));
+  });
+  if (devices !== null) {
+    const at = ({ environmentId, threadId }: Where) => ({ environmentId, threadId });
+    yield* linkedEntry.set({
+      at: Date.now(),
+      threads: [...used].map((thread) => ({
+        environment: thread.environment,
+        threadId: thread.threadId,
+        model: thread.model,
+        updatedAt: thread.updatedAt,
+        pullRequests: (thread.pullRequests ?? [])
+          .filter((pr: any) => urls.some((url) => isPr(url)(pr)))
+          .map((pr: any) => ({ url: pr.url, ...(pr.source ? { source: pr.source } : {}) })),
+        ...(thread.movedTo ? { movedTo: at(thread.movedTo) } : {}),
+        ...(thread.delegatedFrom ? { delegatedFrom: at(thread.delegatedFrom) } : {}),
+        ...(thread.relationshipToParent ? { relationshipToParent: thread.relationshipToParent } : {}),
+        ...(thread.parentThreadId ? { parentThreadId: thread.parentThreadId } : {}),
+        ...(thread.archived ? { archived: true } : {}),
+      })),
+    });
+  }
+  return {
+    /**
+     * The thread that was active last of those that have the PR. One that only has it because it is stacked with its own
+     * comes after those, and then the one that had it before: its helper may be gone by now, and its link with it.
+     */
+    whoHas: (url: string, before: Author | undefined): Author | null => {
+      const [best] = found
+        .filter((one) => one.url === url)
+        .sort((a, b) => Number(a.isStacked) - Number(b.isStacked) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+      const last = before && find({ environmentId: before.environment ?? home, threadId: before.threadId });
+      return (best?.isStacked === false ? best.author : undefined) ?? (last && ownerOf(last)?.author) ?? best?.author ?? null;
+    },
+    /** Whether a thread is on a device that is off. */
+    isOff: ({ environment }: Author) => environment !== undefined && isOff(environment),
+    /** Whether any device is off, which may have a thread that nobody knows of here. */
+    someOff: devices === null || devices.some((device) => !answered.has(device.environmentId)),
+    trouble,
+  };
+});
+
+/**
+ * Opens a thread with a message for a PR that none has, and returns its id. Unlike the reviewers' it shows in the sidebar.
+ * It gets a worktree of the PR's repo, or is in "No project" if T3 Code has no project for that.
+ */
+const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, inProject: boolean) {
+  const project = !inProject
+    ? undefined
+    : yield* withTools(async (call) => {
+        for (let cursor: number | null = 0; cursor !== null; ) {
+          const page: any = await call("t3_project_list", { limit: 100, cursor });
+          const its = page.projects.find((one: any) => one.repositoryIdentity?.canonicalKey?.toLowerCase() === `github.com/${pr.repo}`.toLowerCase());
+          if (its) return its.id as string;
+          cursor = page.nextCursor;
+        }
+        return undefined;
+      });
+  const where = project === undefined ? ["--local"] : ["--worktree", `origin/${(yield* prNow(pr.url)).base}`];
+  const { threadId } = yield* shJson("t3", [
+    "thread", "start", "--json", "--base-dir", T3_HOME, "--title", title, ...where, project ?? REVIEW_PROJECT,
+    `${message}\n\nNo thread had this PR, so this one is new. Check out the PR's branch before you change anything.`,
+  ]);
+  return threadId as string;
+});
+
+/**
+ * Whether something an agent left running is work it waits for. Watching its PR is not, which most do after a push,
+ * and neither is a dev server.
+ */
+const isWork = (task: any) =>
+  !String(task.taskId).startsWith("pull-request-watch:") && (task.awaited || !["command", "monitor"].includes(task.kind));
+/** Whether a thread's agent waits for me, for another thread, or for work it left running. */
+const isWaiting = (thread: any): boolean =>
+  // The first is what a listed thread has, the second one that is read by itself.
+  thread.waitingForInput ||
+  thread.pendingRequestCount > 0 ||
+  thread.blockedOnThreadWait ||
+  // T3 Code lists one whose last turn failed as failed, whatever that left running.
+  (!isRunning(thread) && (thread.pendingBackgroundTasks ?? []).some(isWork));
+const isRunning = (thread: any): boolean => ["preparing", "queued", "starting", "running"].includes(thread.status);
+
+type Thread = { readonly threadId: string; readonly environment?: string | null | undefined };
+/** Whether a thread's agent is done, so that what it left undone won't get done by itself. One that can't be asked is. */
+const isDone = ({ threadId, environment }: Thread) =>
+  Effect.orElseSucceed(
+    withTools(async (call) => {
+      const on = environment == null ? {} : { environmentId: environment };
+      const { thread } = await call("t3_thread_read", { ...on, threadId, limit: 1, runLimit: 1 });
+      return !isRunning(thread) && !isWaiting(thread);
+    }),
+    () => true,
+  );
+
+/** The last thing a thread's agent said, or null if I stopped it. Fails if the thread can't be asked. */
+const answerOf = ({ threadId, environment }: Thread) =>
+  withTools(async (call) => {
+    const on = environment == null ? {} : { environmentId: environment };
+    const { items, recentRuns } = await call("t3_thread_read", { ...on, threadId, limit: 5, runLimit: 1, maxCharsPerItem: 20_000 });
+    if (["interrupted", "cancelled"].includes(recentRuns?.[0]?.status)) return null;
+    return String(items.findLast((item: any) => item.type === "assistant_message")?.text ?? "");
+  });
+/** The same, or nothing if there is none to be had. */
+const lastWords = (thread: Thread) => Effect.orElseSucceed(Effect.map(answerOf(thread), (says) => says ?? ""), () => "");
+
+/** The messages that wait in a thread's queue. */
+const queueOf = async (call: Tools, on: object, threadId: string) => {
+  const queue: Array<any> = [];
+  for (let cursor: number | null = 0; cursor !== null; ) {
+    const page: any = await call("t3_queue", { ...on, action: "list", threadId, limit: 100, cursor });
+    queue.push(...page.items);
+    cursor = page.nextCursor;
+  }
+  return queue;
+};
+
+/** Whether a thread got a message that was written at `since`. Fails if the thread can't be asked. */
+const hasMessage = ({ threadId, environment }: Thread, message: string, since: number) =>
+  withTools(async (call) => {
+    const on = environment == null ? {} : { environmentId: environment };
+    const isIt = ({ text }: any) => !!text?.startsWith(message.slice(0, 500));
+    if ((await queueOf(call, on, threadId)).some(isIt)) return true;
+    const { items } = await call("t3_thread_read", { ...on, threadId, view: "messages", limit: 100, maxCharsPerItem: 1000 });
+    // An earlier review may have said the same. The minute is for a device whose clock is behind.
+    return items.some((item: any) => item.type === "user_message" && isIt(item) && Date.parse(item.updatedAt) >= since - MINUTE) as boolean;
+  });
+
+/**
+ * Whether the message of a run is still in the queue of its thread. Cancelling the run then takes it back, and doesn't
+ * stop an agent at work. If that can't be told, it is left alone.
+ */
+const isQueued = (run: { readonly id: string }) =>
+  Effect.orElseSucceed(
+    Effect.gen(function* () {
+      const found = yield* sh("sqlite3", [
+        "-readonly", "-json", join(T3_HOME, "userdata/statev2.sqlite"),
+        `SELECT thread_id AS threadId, environment_id AS environment, turn_id AS turnId FROM workflow_steps
+         WHERE run_id = '${run.id}' AND status = 'running' AND turn_id IS NOT NULL`,
+      ]);
+      // sqlite3 prints nothing at all for no rows.
+      if (found.trim() === "") return false;
+      const [{ threadId, environment, turnId }] = JSON.parse(found);
+      return yield* withTools(async (call) => {
+        const on = environment === null ? {} : { environmentId: environment };
+        return (await queueOf(call, on, threadId)).some((message) => message.queuedRunId === turnId);
+      });
+    }),
+    () => false,
+  );
+
+// ---- One review --------------------------------------------------------------------------------
+
+/** What a reviewer returns. `earlier` names the open comments of earlier reviews. */
+const Points = Schema.Array(
+  Schema.Struct({
+    where: text("The file and line, like src/app.ts:12, or whatever part of the PR it is about."),
+    title: text("The change you want, in one short line. This is the title of the comment."),
+    problem: text("What is wrong and what to change. This is posted as the comment."),
+    severity: Schema.Literals(["major", "minor"]).annotate({
+      description: "`major` if it breaks something that people will run into, or can lose or leak data. Otherwise `minor`.",
+    }),
+    isSecurity: Schema.Boolean.annotate({ description: "Whether it is a security problem." }),
+  }),
+).annotate({ description: "Each change you want made. Empty when there is nothing to change." });
+type Found = Point & { readonly title: string; readonly severity: "major" | "minor"; readonly isSecurity: boolean };
+/** A finding in a list. */
+const itemOf = ({ where, problem }: Point) => `- ${where}: ${problem.replace(/\n(?=.)/g, "\n  ")}`;
+/** Counts comments by how bad they are, with a link on the count if there is one. */
+const rated = (points: ReadonlyArray<Pick<Found, "severity">>, link?: string) => {
+  const major = points.filter(({ severity }) => severity === "major").length;
+  const minor = points.length - major;
+  const isMixed = major > 0 && minor > 0;
+  const words = count(points.length, isMixed ? "comment" : `${major > 0 ? "major" : "minor"} comment`);
+  return `${link === undefined ? words : `[${words}](${link})`}${isMixed ? `: ${major} major, ${minor} minor` : ""}`;
+};
+const ANSWERED = "`left open` if the reply only asks or remarks something, or if you insisted before and still disagree.";
+const REASON = "What you reply to it, without repeating the choice above. This is posted as it is. Answer every question. Keep it short when there is little to say.";
+/** Never empty where there is a reply, so that none is left without an answer. */
+const answerTo = (comment: Comment | null) => (comment !== null && hasReply(comment) ? Schema.String.check(Schema.isNonEmpty()) : Schema.String).annotate({ description: REASON });
+/** What it can note about the repo, where a reply may ask for that. */
+const NotesOn = (comment: Comment | null, rules: ReadonlyArray<string>) =>
+  comment === null || !hasReply(comment) || !comment.notes
+    ? {}
+    : {
+        remember: text("If the reply asks you to remember something: that, as one short rule for whoever reviews later PRs of this repo, such as what not to raise. Otherwise empty."),
+        ...(rules.length === 0 ? {} : { forget: Schema.Array(Schema.Literals([...rules])).annotate({ description: "What the reply asks you to forget, or replaces." }) }),
+      };
+const Earlier = (open: ReadonlyArray<Open>, rules: ReadonlyArray<string>) =>
+  open.length === 0
+    ? {}
+    : {
+        earlier: Schema.Struct(
+          Object.fromEntries(
+            open.map(({ name, comment }) => [
+              name,
+              Schema.Struct({
+                is: Schema.Literals(comment?.resolved ? ["left open"] : ["fixed", "still needed", "dropped", ...(comment !== null && hasReply(comment) ? ["left open"] : [])]).annotate({
+                  description: `\`dropped\` if it was wrong or isn't worth it, such as when the reply is right.${comment !== null && hasReply(comment) ? ` ${ANSWERED}` : ""}`,
+                }),
+                reason: answerTo(comment),
+                ...NotesOn(comment, rules),
+              }),
+            ]),
+          ),
+        ),
+      };
+const Reviewed = (open: ReadonlyArray<Open>, rules: ReadonlyArray<string>) =>
+  Schema.Struct({
+    points: Points,
+    ...Earlier(open, rules),
+    needsSecurityReview: Schema.Boolean,
+    securityReason: text("Why it does or does not need a security review."),
+  }) as unknown as Schema.Codec<{
+    readonly points: ReadonlyArray<Found>;
+    readonly earlier?: Record<string, { readonly is: "fixed" | "still needed" | "dropped" | "left open"; readonly reason: string } & Notes>;
+    readonly needsSecurityReview: boolean;
+    readonly securityReason: string;
+  }>;
+type Ruling = { readonly is: "still needed" | "dropped" | "left open"; readonly reason: string } & Notes;
+const Rulings = (open: ReadonlyArray<Open>, rules: ReadonlyArray<string>) =>
+  Schema.Struct({
+    rulings: Schema.Struct(
+      Object.fromEntries(
+        open.map(({ name, comment }) => [
+          name,
+          Schema.Struct({
+            is: Schema.Literals(comment?.resolved ? ["left open"] : ["still needed", "dropped", ...(comment === null ? [] : ["left open"])]).annotate({
+              description: `\`still needed\` if the change should be made: the agent is told to make it. \`dropped\` if it shouldn't: the comment is resolved.${comment === null ? "" : ` ${ANSWERED}`}`,
+            }),
+            reason: answerTo(comment),
+            ...NotesOn(comment, rules),
+          }),
+        ]),
+      ),
+    ),
+  }) as unknown as Schema.Codec<{ readonly rulings: Record<string, Ruling> }>;
+
+const MESSAGE_ROOM = 100_000;
+const runFolder = (runId: string) => join(CHECKOUTS, "runs", runId.replace(/[^\w-]/g, "_"));
+const repoFolder = (repo: string) => join(CHECKOUTS, "repos", repo.replace("/", "__"));
+const linkTo = (pr: { readonly number: number; readonly url: string }) => `[PR ${pr.number}](${pr.url})`;
+
+/** Checks out a PR's commit and writes down its diff. `gone` says why that is no use any more, if it isn't. */
+const checkOut = Effect.fn(function* (pr: Pr, runId: string) {
+  const folder = runFolder(runId);
+  const repo = repoFolder(pr.repo);
+  const files = { code: join(folder, "code"), diff: join(folder, "pr.diff"), base: "", gone: "" };
+  const now = yield* prNow(pr.url);
+  if (!now.open) return { ...files, gone: CLOSED };
+  if (now.sha !== pr.sha) return { ...files, gone: REPLACED };
+
+  yield* disk(() => rm(folder, { recursive: true, force: true }));
+  yield* disk(() => mkdir(folder, { recursive: true }));
+  if (!(yield* isThere(join(repo, ".git/HEAD")))) {
+    // Put in place once it is whole, so that a copy that is there is never a broken one.
+    const clone = join(folder, "clone");
+    yield* sh("gh", ["repo", "clone", pr.repo, clone, "--", "--filter=blob:none", "--no-checkout"], 30);
+    yield* git(clone, ["remote", "set-url", "--push", "origin", "reviews-do-not-push"]);
+    yield* disk(() => mkdir(join(CHECKOUTS, "repos"), { recursive: true }));
+    yield* Effect.ignore(disk(() => rename(repo, join(folder, "no copy"))));
+    yield* disk(() => rename(clone, repo));
+  }
+  yield* git(repo, ["worktree", "prune"]);
+  // The base as it is now: a stacked PR gets a new one once the PR below it is merged.
+  yield* git(repo, ["fetch", "--no-tags", "origin", pr.sha, `+refs/heads/${now.base}:refs/reviews/${pr.number}`], 30);
+  yield* git(repo, ["worktree", "add", "--detach", files.code, pr.sha], 30);
+  const diff = yield* git(files.code, ["-c", "core.quotepath=off", "diff", `refs/reviews/${pr.number}...${pr.sha}`], 30);
+  yield* disk(() => writeFile(files.diff, diff));
+  const base = yield* git(repo, ["merge-base", `refs/reviews/${pr.number}`, pr.sha]);
+  return { ...files, base: base.trim() };
+});
+const CheckedOut = Schema.Struct({ code: Schema.String, diff: Schema.String, base: Schema.String, gone: Schema.String });
+const CLOSED = "The PR is no longer open.";
+const REPLACED = "A newer push replaced this one.";
+
+/** Writes the diff the PR had at an earlier review, and returns its file. There is none once git has cleaned up its commits. */
+const diffAt = (runId: string, code: string, name: string, base: string | undefined, sha: string | undefined) => {
+  const file = join(runFolder(runId), name);
+  if (base === undefined || sha === undefined) return Effect.succeed(null);
+  return Effect.orElseSucceed(
+    Effect.flatMap(git(code, ["diff", base, sha], 30), (diff) => Effect.as(disk(() => writeFile(file, diff)), file)),
+    () => null,
+  );
+};
+
+/** An open comment of an earlier review, or a point that only its thread was told, by the name a reviewer knows it by. */
+type Open = { readonly name: string; readonly comment: Comment | null; readonly point: Kept };
+
+const review = workflow(
+  "github-review",
+  {
+    version: 1,
+    payload: Schema.Struct({
+      ...Pr.fields,
+      /** The thread that has the PR, if one was found. */
+      author: Schema.NullOr(Author),
+      /** A push gets a review. Replies alone only get an answer. */
+      of: Schema.Literals(["push", "replies"]),
+    }),
+    // Something can stay down for days, so keep trying for 7.
+    resumeAfter: ["5 minutes", "20 minutes", ...Array.from({ length: 7 * 24 }, () => "1 hour" as const)],
+    onEnd: (pr, end) =>
+      Effect.gen(function* () {
+        yield* stuckOf(end.id).delete;
+        yield* disk(() => rm(runFolder(end.id), { recursive: true, force: true }));
+        yield* Effect.ignore(git(repoFolder(pr.repo), ["worktree", "prune"]));
+        if (end.outcome === "completed") return;
+        // It never got to say how it went. One of a commit that is replaced says so on that one.
+        yield* showCheck(pr, "error", end.reason ?? "The review was cancelled.");
+        // The PR may come back to this commit, or be opened again.
+        if (end.reason === REPLACED || end.reason === CLOSED) {
+          yield* note(pr.url, ({ latest: _, ...state }) => ({ ...state, sha: pr.of === "push" && state.sha === pr.sha ? "" : state.sha }));
+        }
+      }),
+  },
+  Effect.fn(function* (pr, run) {
+    const label = `${pr.repo}#${pr.number}`;
+    yield* title(`${label} ${pr.title}`);
+
+    const files = yield* within("pr-checkout", { limit: 1 }, step("checkout", { returns: CheckedOut }, checkOut(pr, run.id)));
+    if (files.gone !== "") return yield* skip(files.gone);
+    yield* step("show that it started", { returns: Schema.Void }, showCheck(pr, "pending", "Reviewing"));
+
+    /**
+     * Runs a reviewer in its own thread, which T3 Code leaves out of the sidebar. One that fails, for instance on a
+     * usage limit, is tried again every hour for as long as its commit is still the one to review.
+     */
+    const reviewing = Effect.fn(function* <A>(name: string, by: { readonly model: object }, brief: string, returns: A, most: number) {
+      let last = "";
+      for (let tries = 1; tries <= most; tries++) {
+        const nth = tries === 1 ? "" : ` ${tries}`;
+        const got: any = yield* within(
+          "pr-reviewers",
+          { limit: Math.min(REVIEWS_AT_ONCE, Number.MAX_SAFE_INTEGER) },
+          agent.try(`${name}${nth}`, {
+            project: REVIEW_PROJECT,
+            model: by.model,
+            runtimeMode: "auto",
+            title: `${name === "security" ? "Security review" : name === "replies" ? "Replies on" : "Review"} ${label}`,
+            brief,
+            returns,
+            quiet: "10 minutes",
+            timeout: "1 hour",
+          } as any),
+        );
+        if (got.outcome === "done") {
+          if (tries > 1) yield* step(`${name}${nth}: works again`, { returns: Schema.Void }, stuckOf(run.id).delete);
+          return { value: got.value, failed: null };
+        }
+        last = got.reason as string;
+        if (last.includes("turn was stopped")) return yield* stop("You stopped the reviewer.");
+        if (tries === most) break;
+        yield* step(
+          `${name}${nth}: failed`,
+          { returns: Schema.Void },
+          Effect.asVoid(
+            stuckOf(run.id).update((before) => ({
+              since: Option.isSome(before) ? before.value.since : Date.now(),
+              ...(Option.isSome(before) && before.value.shown ? { shown: true } : {}),
+              why: `${label}: ${last}`,
+              paused: false,
+            })),
+          ),
+        );
+        yield* sleep(`${name}${nth}: wait`, tries < 3 ? "5 minutes" : "1 hour");
+        const now = yield* step(`${name}${nth}: still so?`, { returns: PrNow }, prNow(pr.url));
+        if (!now.open) return yield* skip(CLOSED);
+        if (now.sha !== pr.sha) return yield* skip(REPLACED);
+      }
+      return { value: null, failed: last };
+    });
+    const FOREVER = GIVE_UP / (60 * MINUTE);
+
+    const reviewer = reviewerFor(pr.author);
+    const before = yield* step(
+      "earlier reviews",
+      { returns: Schema.Struct({ comments: Schema.Array(Comment), state: State, rules: Schema.Array(Schema.String) }) },
+      Effect.gen(function* () {
+        const state = Option.getOrElse(yield* stateOf(pr.url).get, (): State => ({ sha: pr.sha }));
+        const rules = Option.getOrElse(yield* rulesOf(pr.repo).get, (): ReadonlyArray<string> => []);
+        return { comments: pr.posts ? yield* commentsOn(pr) : [], state, rules };
+      }),
+    );
+    const open: ReadonlyArray<Open> = [
+      ...before.comments
+        .filter((comment) => hasReply(comment) || (pr.of === "push" && !comment.resolved))
+        .map((comment) => ({ comment, point: { where: comment.where, problem: comment.problem } })),
+      ...(before.state.kept ?? [])
+        .filter(({ insisted }) => pr.of === "push" || (before.state.answer !== undefined && !insisted))
+        .map((point) => ({ comment: null, point })),
+    ].map((one, index) => ({ name: `E${index + 1}`, ...one }));
+    const repliesOn = ({ replies }: Comment) =>
+      replies.map(({ by, says }) => `\n  ${by === "agent" ? "The agent or its user" : "The reviewer"} replied: ${says}`).join("");
+    /** Without this, two agents that disagree would go on about it. */
+    const INSISTED = "\n  You insisted on this once, so don't again, unless the last reply asks for the change.";
+    // Each has to be there, as the reviewer has to say something about each.
+    const listed = open
+      .map(({ name, point, comment }) =>
+        cutTo(`${itemOf({ ...point, where: `${name} ${point.where}` })}${comment ? repliesOn(comment) : ""}${comment?.refused ? INSISTED : ""}${comment?.resolved ? "\n  This one is resolved, so only answer the last reply." : ""}`, Math.floor(MESSAGE_ROOM / 2 / open.length)),
+      )
+      .join("\n\n");
+    /** What the thread said to those that were never on GitHub. */
+    const answered =
+      before.state.answer && open.some(({ comment }) => comment === null)
+        ? [`The agent answered this to the ones without a reply:\n\n${cutTo(before.state.answer, MESSAGE_ROOM / 2)}`]
+        : [];
+    const where = [
+      `${pr.url} (${pr.title})`,
+      `The code is checked out in ${files.code} at ${pr.sha}, and the PR's diff is in ${files.diff}.`,
+    ];
+    const { rules } = before;
+    const remembered = rules.length === 0 ? [] : [`The user said to remember this about the repo. Follow what is meant by it, and don't raise in other words what it rules out:\n\n${rules.map((rule) => `- ${rule}`).join("\n")}`];
+    /** Counts what is still open once this review is posted, and shows that on the commit. */
+    const finish = Effect.fn(function* (found: number, link: string, also: string) {
+      return yield* step(
+        "show how it went",
+        { returns: Schema.Struct({ open: Schema.Number, forAgent: Schema.Array(Schema.String), forMe: Schema.Array(Schema.String) }) },
+        Effect.gen(function* () {
+          const comments = pr.posts ? (yield* commentsOn(pr)).filter(({ resolved }) => !resolved) : [];
+          const kept = Option.match(yield* stateOf(pr.url).get, { onNone: () => 0, onSome: ({ kept }) => kept?.length ?? 0 });
+          // One that no file could take is in the review itself.
+          const all = Math.max(comments.length + kept, found);
+          const says = all === 0 ? "Nothing found" : all === found ? count(found, "finding") : `${count(found, "finding")}, ${all} open`;
+          yield* showCheck(pr, "success", `${pr.of === "replies" ? (all === 0 ? "Nothing left open" : `${all} open`) : says}${also}`, link);
+          return {
+            open: all,
+            forAgent: comments.filter(needsAgent).map(({ url }) => url),
+            forMe: comments.filter(needsMe).map(({ url }) => url),
+          };
+        }),
+      );
+    });
+    const tell = (message: string, asks: boolean, finds: number) =>
+      step(
+        "leave a message",
+        { returns: Schema.Void },
+        untoldOf(pr.url).set({ sha: pr.sha, number: pr.number, message, asks, finds, about: run.id, since: Date.now(), tries: 0, notBefore: 0 }),
+      );
+
+    if (pr.of === "replies") {
+      if (open.length === 0) {
+        yield* finish(0, pr.url, "");
+        return { result: "The replies were dealt with already." };
+      }
+      const { value: ruled, failed }: any = yield* reviewing(
+        "replies",
+        reviewer,
+        [ASK_RULING, ...where, ...remembered, listed, ...answered].join("\n\n"),
+        Rulings(open, rules),
+        FOREVER,
+      );
+      if (failed !== null) return yield* stop(failed);
+      const now = yield* step("still so?", { returns: PrNow }, prNow(pr.url));
+      if (!now.open) return yield* skip(CLOSED);
+      // The review of the newer push reads the replies too, and what was fixed by it.
+      if (now.sha !== pr.sha) return yield* skip(REPLACED);
+      const rulings = open.map(({ name, ...one }) => ({ ...one, ...(ruled.rulings[name] as Ruling) }));
+      const insisted = rulings.filter(({ is }) => is === "still needed");
+      const onGitHub = insisted.flatMap(({ comment }) => (comment === null ? [] : [comment]));
+      const inThread = insisted.filter(({ comment }) => comment === null);
+      yield* step(
+        "answer",
+        { returns: Schema.Void },
+        answerOn(
+          pr,
+          run.id,
+          nameOf(reviewer),
+          rulings.flatMap(({ comment, is, reason, remember, forget }) => (comment === null ? [] : [{ comment, is: is === "still needed" ? "insisted" as const : is, reason, remember, forget }])),
+        ),
+      );
+      if (rulings.some(({ comment }) => comment === null)) {
+        yield* step(
+          "remember",
+          { returns: Schema.Void },
+          Effect.asVoid(
+            note(pr.url, ({ answer: _, ...state }) => ({
+              ...state,
+              kept: [...(before.state.kept ?? []).filter(({ insisted }) => insisted), ...inThread.map(({ point }) => ({ ...point, insisted: true }))],
+            })),
+          ),
+        );
+      }
+      yield* finish(0, pr.url, "");
+      if (insisted.length > 0) {
+        const them = (n: number) => (n === 1 ? "it" : "them");
+        const list = inThread.map(({ point, reason }) => `${itemOf(point)}\n\n  Still needed: ${reason}`).join("\n\n");
+        let says = `${signed(nameOf(reviewer))}Read your ${rulings.length === 1 ? "reply" : "replies"} on ${linkTo(pr)}, and `;
+        if (onGitHub.length > 0) {
+          says += `[${count(onGitHub.length, "change")}](${onGitHub[0]!.url}) ${onGitHub.length === 1 ? "is" : "are"} still needed. Make ${them(onGitHub.length)} and push, then resolve ${onGitHub.length === 1 ? "the" : "each"} comment.`;
+          if (inThread.length > 0) says += `\n\n${inThread.length === 1 ? "This one is still needed too. It isn't" : "These are still needed too. They aren't"} on GitHub because the repo is public:\n\n${list}`;
+        } else says += `${inThread.length === 1 ? "this change is" : "these changes are"} still needed. Make ${them(inThread.length)} and push.\n\n${list}`;
+        yield* tell(cutTo(says, MESSAGE_ROOM), onGitHub.length > 0, insisted.length);
+      }
+      return { result: `${nameOf(reviewer)} insists on ${insisted.length} of ${rulings.length}.` };
+    }
+
+    const diffs = yield* step(
+      "what is new",
+      { returns: Schema.Struct({ review: Schema.NullOr(Schema.String), security: Schema.NullOr(Schema.String) }) },
+      Effect.gen(function* () {
+        const { reviewed, secured } = before.state;
+        return {
+          review: yield* diffAt(run.id, files.code, "before.diff", reviewed?.base, reviewed?.sha),
+          security: yield* diffAt(run.id, files.code, "security-before.diff", secured?.base, secured?.sha),
+        };
+      }),
+    );
+    /** One that reviewed this PR before only gets what is new: by diff, as a merge or another base can change it in ways no commit shows. */
+    const since = (sha: string | undefined, diff: string | null) =>
+      sha === undefined || diff === null
+        ? []
+        : [`Earlier reviews covered it up to ${sha}, when its diff was ${diff}. Review only what is new in its diff since then.`];
+    // The newest that fit beside what is still open.
+    let room = MESSAGE_ROOM - [listed, ...answered, ...remembered].join("").length;
+    const over: Array<string> = [];
+    for (const comment of before.comments.filter((comment) => comment.resolved && !hasReply(comment)).reverse()) {
+      const item = `${itemOf(comment)}${repliesOn(comment)}`;
+      room -= item.length + 2;
+      if (room < 0) break;
+      over.unshift(item);
+    }
+    const settled = over.length === 0
+      ? []
+      : [`These earlier comments were resolved. Check that what was fixed really is, and don't raise the others again:\n\n${over.join("\n\n")}`];
+    const { value: first, failed }: any = yield* reviewing(
+      "review",
+      reviewer,
+      [
+        ASK_REVIEW,
+        ...where,
+        ...remembered,
+        ...since(before.state.reviewed?.sha, diffs.review),
+        ...(open.length === 0
+          ? []
+          : [
+              `These earlier comments are still open. Say for each how it stands, and don't raise them again as new ones:\n\n${listed}`,
+              ...answered,
+            ]),
+        ...settled,
+      ].join("\n\n"),
+      Reviewed(open, rules),
+      FOREVER,
+    );
+    if (failed !== null) return yield* stop(failed);
+
+    // Its own findings are worth more now than after a security review that can't run for days.
+    const securityReason: string | undefined = first.needsSecurityReview ? first.securityReason : before.state.unsecured;
+    const security: any = securityReason !== undefined
+      ? yield* reviewing(
+          "security",
+          NEON,
+          [
+            ASK_SECURITY,
+            ...where,
+            ...remembered,
+            ...since(before.state.secured?.sha, diffs.security),
+            `Why it was asked for: ${securityReason}`,
+            ...(first.points.length === 0 ? [] : [`These were found already, so leave them out:\n\n${first.points.map(itemOf).join("\n\n")}`]),
+            ...(open.length === 0 ? [] : [`These earlier comments are still open, so leave them out too:\n\n${listed}`]),
+            ...settled,
+          ].join("\n\n"),
+          Schema.Struct({ points: Points }),
+          3,
+        )
+      : null;
+    const isSecured = security !== null && security.failed === null;
+    const all: ReadonlyArray<Found & { readonly by: string }> = [
+      ...first.points.map((point: Found) => ({ ...point, by: nameOf(reviewer) })),
+      ...(isSecured ? security.value.points.map((point: Found) => ({ ...point, isSecurity: true, by: nameOf(NEON) })) : []),
+    ];
+    const pointOf = ({ where, title, problem, severity, isSecurity }: Found): Point => ({
+      where,
+      problem: `**${severity === "major" ? "Major" : "Minor"}${isSecurity ? " · Security" : ""}: ${title.trim().replace(/\.$/, "")}**\n\n${problem}`,
+    });
+
+    /** What goes on GitHub, and what only its thread is told. */
+    const isPosted = ({ isSecurity }: Found) => pr.posts && (pr.isPrivate || !isSecurity);
+    const posted = all.filter(isPosted).map((one) => ({ ...pointOf(one), severity: one.severity, by: one.by }));
+    const kept = all.filter((one) => !isPosted(one)).map(pointOf);
+    const by = isSecured ? `${nameOf(reviewer)} and ${nameOf(NEON)}` : nameOf(reviewer);
+
+    const now = yield* step("still open?", { returns: PrNow }, prNow(pr.url));
+    if (!now.open) return yield* skip(CLOSED);
+
+    const verdicts = open.map((one) => ({ ...one, ...(first.earlier?.[one.name] ?? { is: "still needed", reason: "" }) }));
+    yield* step(
+      "answer",
+      { returns: Schema.Void },
+      answerOn(
+        pr,
+        run.id,
+        nameOf(reviewer),
+        verdicts.flatMap(({ comment, is, reason, remember, forget }): ReadonlyArray<Verdict> => {
+          if (comment === null) return [];
+          if (is === "fixed" || is === "dropped") return [{ comment, is, reason, remember, forget }];
+          // Without a reply there is nothing to answer: the comment itself still says it.
+          return hasReply(comment) ? [{ comment, is: is === "left open" || comment.refused ? "left open" : "insisted", reason, remember, forget }] : [];
+        }),
+      ),
+    );
+    const link =
+      posted.length === 0
+        ? pr.url
+        : (yield* step(
+            "post",
+            { returns: Posted },
+            Effect.gen(function* () {
+              const diff = yield* disk(() => readFile(files.diff, "utf8"));
+              const says = `${signed(by)}Reviewed ${pr.sha.slice(0, 7)} and left ${rated(posted)}.`;
+              return yield* postReview(pr, run.id, says, posted, diff);
+            }),
+          )).url;
+    const stillKept = verdicts.filter(({ comment, is }) => comment === null && is === "still needed");
+    /** The agent is asked about these again. The others are up to me: it was asked twice, and still wouldn't. */
+    const askAgain = stillKept.filter(({ point }) => !point.insisted);
+    const upToMe = stillKept.filter(({ point }) => point.insisted);
+    yield* step(
+      "remember",
+      { returns: Schema.Void },
+      Effect.asVoid(
+        note(pr.url, ({ answer: _, unread: __, unsecured: ___, ...state }) => ({
+          ...state,
+          reviewed: { sha: pr.sha, base: files.base },
+          ...(isSecured ? { secured: { sha: pr.sha, base: files.base } } : securityReason === undefined ? {} : { unsecured: securityReason }),
+          kept: [...kept, ...stillKept.map(({ point }) => point)],
+        })),
+      ),
+    );
+    const found = posted.length + kept.length;
+    const lacks = security !== null && !isSecured ? ". The security review failed" : "";
+    const { open: left, forAgent, forMe } = yield* finish(found, link, lacks);
+
+    const listOf = (point: Point, reason = "") => `${itemOf(point)}${reason && `\n\n  Still needed: ${reason}`}`;
+    const list = [...kept.map((point) => listOf(point)), ...askAgain.map(({ point, reason }) => listOf(point, reason))].join("\n\n");
+    const inThread = kept.length + askAgain.length;
+    const also = lacks && ` ${nameOf(NEON)}'s security review failed, so the next review tries it again.`;
+    const older = Math.max(0, forAgent.length - posted.length);
+    const asks = posted.length + forAgent.length > 0;
+    let says = `${signed(by)}Reviewed ${linkTo(pr)}`;
+    if (posted.length > 0) says += ` and left ${rated(posted, link)}.${older > 0 ? ` ${older} earlier ${older === 1 ? "one is" : "ones are"} still open.` : ""}`;
+    else if (asks) says += ` and found nothing new, but [${count(older, "earlier comment")}](${forAgent[0]}) ${older === 1 ? "is" : "are"} still open.`;
+    else if (inThread === 0) says += ` and found nothing ${forMe.length + upToMe.length > 0 ? "new" : "to change"}.`;
+    else says += ".";
+    says += also;
+    if (asks) says += ` ${FIX_ON_GITHUB}`;
+    if (inThread > 0) {
+      says += pr.posts
+        ? `${asks ? "\n\n" : " "}${inThread === 1 ? "This security problem isn't" : "These security problems aren't"} on GitHub because the repo is public. ${FIX_HERE}\n\n${list}`
+        : ` ${FIX_HERE}\n\n${list}`;
+    }
+    if (forMe.length > 0) says += `\n\n[${count(forMe.length, "comment")}](${forMe[0]}) that you skipped ${forMe.length === 1 ? "stays" : "stay"} open for the user to decide.`;
+    if (upToMe.length > 0) {
+      says += `\n\nYou skipped ${upToMe.length === 1 ? "this, which stays" : "these, which stay"} open for the user to decide:\n\n${upToMe.map(({ point }) => listOf(point)).join("\n\n")}`;
+    }
+    yield* tell(cutTo(says, MESSAGE_ROOM), asks, Math.max(posted.length, forAgent.length) + inThread);
+    const went = left === 0 ? "nothing found" : left === found ? count(found, "finding") : `${count(found, "finding")}, ${left} open`;
+    yield* title(`${label}: ${went}`);
+    return { result: `${by}: ${went}.`, points: [...posted, ...kept], ...(lacks ? { security: security.failed } : {}) };
+  }),
+);
+
+// ---- Telling the thread ------------------------------------------------------------------------
+
+const MESSAGE = "github-review-message";
+/**
+ * Sends a thread its message. Then it reminds it once of comments that it neither resolved nor replied to, and has the
+ * reviewer read what it said to changes that aren't on GitHub.
+ */
+const tellThread = workflow(
+  MESSAGE,
+  {
+    version: 1,
+    payload: Schema.Struct({
+      ...Untold.fields,
+      url: Schema.String,
+      repo: Schema.String,
+      author: Author,
+      /** Whether it only says that a review has started. */
+      isNews: Schema.Boolean,
+    }),
+  },
+  Effect.fn(function* (told, run) {
+    const { url, author, message } = told;
+    yield* title(`${told.repo}#${told.number}: message to its thread`);
+    const to = { threadId: author.threadId, ...(author.environment === undefined ? {} : { environment: author.environment }) };
+    /** Whether the PR is still at the commit that the message is about. A newer one gets its own review, and message. */
+    const isStill = (name: string) =>
+      step(name, { returns: Schema.Boolean }, Effect.map(prNow(url), ({ open, sha }) => open && sha === told.sha));
+    if (!(yield* isStill("still so?"))) return yield* skip("The PR has moved on.");
+    yield* step(
+      "take back older ones",
+      { returns: Schema.Void },
+      Effect.gen(function* () {
+        for (const older of yield* runs({ workflow: MESSAGE, keyPrefix: `${url}@`, status: "waiting" })) {
+          if (older.id !== run.id && (yield* isQueued(older))) yield* cancel(older.id, "There is a newer message.");
+        }
+      }),
+    );
+    /** Leaves it for another try, unless a review has left a newer one since. */
+    const later = Effect.fn(function* (why: string, sent: Untold["sent"]) {
+      yield* step(
+        "again later",
+        { returns: Schema.Void },
+        Effect.asVoid(
+          untoldOf(url).update((newer) => {
+            if (Option.isSome(newer)) return newer.value;
+            const { url: _, repo: __, author: ___, isNews: ____, sent: _____, ...untold } = told;
+            const notBefore = Date.now() + (told.tries < 2 ? 5 : 60) * MINUTE;
+            return { ...untold, tries: told.tries + 1, notBefore, ...(sent === undefined ? {} : { sent }) };
+          }),
+        ),
+      );
+      return yield* skip(why);
+    });
+    let waited = 0;
+    let looks = 0;
+    /** It may still be at it, have left the changes to a helper, or wait for something. */
+    const untilDone = Effect.fn(function* () {
+      for (; waited < 12; waited++) {
+        if (yield* step(`done with it? ${++looks}`, { returns: Schema.Boolean }, isDone(to))) break;
+        yield* sleep(`wait ${waited + 1}`, "10 minutes");
+      }
+    });
+
+    // Sent twice, it would have the agent do it all again.
+    const before = told.sent?.threadId === to.threadId ? told.sent : undefined;
+    let arrived = false;
+    if (before !== undefined) {
+      const looked = yield* step.try(
+        "did it arrive?",
+        { returns: Schema.Boolean },
+        before.arrived ? Effect.succeed(true) : hasMessage(to, message, told.since),
+      );
+      if (looked.outcome === "failed") return yield* later(looked.reason, before);
+      arrived = looked.value;
+    }
+    let says = "";
+    if (arrived) {
+      yield* untilDone();
+      const read = yield* step.try("what it said", { returns: Schema.NullOr(Schema.String) }, answerOf(to));
+      if (read.outcome === "failed") return yield* later(read.reason, { threadId: to.threadId, arrived });
+      if (read.value === null) return yield* skip("You stopped the agent.");
+      says = read.value;
+    } else {
+      const sent = yield* agent.try("tell", { thread: to, brief: message });
+      if (told.isNews) return yield* skip("Told.");
+      if (sent.outcome === "failed") {
+        if (sent.reason.includes("turn was stopped")) return yield* skip("You stopped the agent.");
+        // T3 Code says the first of a turn it lost sight of. With the second, only the answer may have been lost.
+        const isLost = sent.reason.includes("may still be running");
+        const isUnsure = author.environment !== undefined && sent.reason.includes("could not be started");
+        return yield* later(sent.reason, isLost || isUnsure ? { threadId: to.threadId, arrived: isLost } : undefined);
+      }
+      says = String(sent.value);
+    }
+    const answer = (name: string, says: string) =>
+      step(
+        name,
+        { returns: Schema.Boolean },
+        Effect.gen(function* () {
+          // A newer review may be over by now, whose findings this doesn't answer.
+          const isIts = (state: State) => state.reviewed?.sha === told.sha && !!state.kept?.length;
+          yield* note(url, (state) => (isIts(state) ? { ...state, answer: [state.answer, says].filter(Boolean).join("\n\n") } : state));
+          return Option.match(yield* stateOf(url).get, {
+            onNone: () => false,
+            onSome: (state) => isIts(state) && state.kept!.some(({ insisted }) => !insisted),
+          });
+        }),
+      );
+    const isUnread = yield* answer("remember its answer", says);
+    if (!told.asks && !isUnread) return yield* skip("Told.");
+
+    // The next push makes the rest needless.
+    const waitedBefore = waited;
+    yield* untilDone();
+    if (!(yield* isStill("still so after that?"))) return yield* skip("Told, and there is a newer push.");
+    if (isUnread) {
+      if (waited > waitedBefore) yield* answer("remember what it said since", yield* step("what it said since", { returns: Schema.String }, lastWords(to)));
+      yield* step("have it read", { returns: Schema.Void }, Effect.asVoid(note(url, (state) => ({ ...state, unread: run.id }))));
+    }
+    if (!told.asks) return yield* skip("Told.");
+    const missed = yield* step(
+      "what it missed",
+      { returns: Schema.Array(Schema.String) },
+      Effect.map(commentsOn(told), (comments) => comments.filter(needsAgent).map(({ url }) => url)),
+    );
+    if (missed.length === 0) return yield* skip("Told.");
+    yield* agent.try("remind", {
+      thread: to,
+      brief: `${signed(null)}[${count(missed.length, "comment")}](${missed[0]}) on ${linkTo(told)} still ${missed.length === 1 ? "needs" : "need"} a fix or a reply.`,
+    });
+    return yield* skip("Told, and reminded.");
+  }),
+);
+
+// ---- Watching GitHub ---------------------------------------------------------------------------
+
+/** Asks me to look at something that keeps reviews from working. */
+const warning = workflow(
+  "github-review-warning",
+  { version: 1, payload: Schema.Struct({ problem: Schema.String, details: Schema.Array(Schema.String) }) },
+  Effect.fn(function* ({ problem, details }) {
+    yield* title(problem);
+    yield* ask("look", {
+      title: `${problem}\n\n${details.join("\n")}`,
+      choices: [{ value: "Got it", description: "Asks again tomorrow if it still fails." }],
+      timeout: "1 day",
+    });
+    return { problem, details };
+  }),
+);
+
+/** Warns once a day while something keeps failing, and takes it back once it works. */
+const reportTrouble = Effect.fn(function* (
+  kind: "devices" | "reviews" | "stuck" | "threads",
+  problem: string,
+  details: ReadonlyArray<string>,
+  wait = TROUBLE_WAIT,
+) {
+  const entry = troubleOf(kind);
+  const since = yield* entry.get;
+  if (details.length === 0) {
+    if (Option.isNone(since)) return;
+    yield* entry.delete;
+    for (const run of yield* runs({ workflow: warning, status: "waiting", keyPrefix: `${kind}/` })) {
+      yield* cancel(run.id, "It works again.");
+    }
+    return;
+  }
+  const now = Date.now();
+  if (Option.isNone(since)) yield* entry.set(now);
+  const began = Option.getOrElse(since, () => now);
+  const lasted = now - began;
+  if (lasted < wait) return;
+  yield* start(
+    warning,
+    { problem, details },
+    { key: `${kind}/${began}/${Math.floor(lasted / (DAY))}` },
+  );
+});
+
+type Listed = Effect.Success<ReturnType<typeof runs>>[number];
+/** The review of a PR that isn't over. There is one at a time. */
+const reviewOf = (url: string) =>
+  Effect.map(runs({ workflow: review, keyPrefix: `${url}@`, limit: 10 }), (all: ReadonlyArray<Listed>) => all.find(({ endedAt }) => endedAt === null));
+
+/** Tells me about reviews that can't go on, here and on the PR. They are tried again until they can. */
+const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
+  const now = Date.now();
+  const paused: ReadonlyArray<Listed> = [
+    ...(yield* runs({ workflow: review, status: "paused" })),
+    ...(yield* runs({ workflow: MESSAGE, status: "paused" })),
+  ];
+  for (const run of paused) {
+    const why = `${run.title}: ${run.detail ?? "paused"}`;
+    yield* stuckOf(run.id).update((before) => ({ ...(Option.isSome(before) ? before.value : { since: now }), why, paused: true }));
+  }
+  const details: Array<string> = [];
+  for (const { key, value } of yield* store.entries(STUCK, Stuck)) {
+    const id = key.slice(STUCK.length);
+    if (value.paused && !paused.some((run) => run.id === id)) {
+      yield* stuckOf(id).delete;
+      continue;
+    }
+    if (now - value.since < TROUBLE_WAIT) continue;
+    details.push(value.why);
+    if (value.shown) continue;
+    for (const pr of open.values()) {
+      const run = yield* reviewOf(pr.url);
+      if (run?.id === id) yield* showCheck(pr, "error", "The review can't run just now. It is tried again.");
+    }
+    yield* stuckOf(id).update((last) => (Option.isSome(last) ? { ...last.value, shown: true } : undefined));
+  }
+  yield* reportTrouble("stuck", "PR reviews are stuck. You can resume or cancel them on the Workflows page.", details, 0);
+});
+
+/** Ends what is going on for a PR that isn't open any more. Returns false when it turns out to be. */
+const close = Effect.fn(function* (url: string) {
+  const isOpen = yield* Effect.match(prNow(url), {
+    onSuccess: ({ open }) => open,
+    // GitHub leaves out PRs that it can't show just then. One that is gone for good has nothing to show.
+    onFailure: ({ message }) => !message.includes("Could not resolve"),
+  });
+  if (isOpen) return false;
+  const run = yield* reviewOf(url);
+  if (run) yield* cancel(run.id, CLOSED);
+  for (const message of yield* runs({ workflow: MESSAGE, keyPrefix: `${url}@`, status: "waiting" })) {
+    if (yield* isQueued(message)) yield* cancel(message.id, CLOSED);
+  }
+  yield* untoldOf(url).delete;
+  return true;
+});
+
+/** Looks at GitHub once: starts the reviews that are due, and sends what earlier ones left for their threads. */
+const look = Effect.fn(function* () {
+  const prs = yield* openPrs();
+  const now = Date.now();
+  // The first look only notes what is there, so turning this on reviews no old PRs.
+  if (Option.isNone(yield* turnedOn.get)) {
+    for (const { pr, latest } of prs) yield* stateOf(pr.url).set({ sha: pr.sha, latest });
+    yield* turnedOn.set(now);
+    return 0;
+  }
+
+  const states = new Map((yield* store.entries(PRS, State)).map(({ key, value }) => [key.slice(PRS.length), value]));
+  const open = new Map(prs.map(({ pr }) => [pr.url, pr]));
+  for (const [url, state] of states) {
+    if (open.has(url)) {
+      if (state.closed !== undefined) yield* note(url, ({ closed: _, ...rest }) => rest);
+    } else if (state.closed === undefined) {
+      if (yield* close(url)) yield* note(url, (last) => ({ ...last, closed: now }));
+    } else if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* stateOf(url).delete;
+  }
+
+  /** Also while a review notes something of its own. */
+  const change = (url: string, to: Partial<State>) =>
+    stateOf(url).update((last) => ({ ...Option.getOrElse(last, (): State => ({ sha: "" })), ...to }));
+  /** The pushes that no review is in the way of. */
+  const pushed: Array<{ readonly pr: Pr; readonly latest: string | null; readonly since: number }> = [];
+  let started = 0;
+  for (const { pr, latest } of prs) {
+    const state = states.get(pr.url);
+    if (!has(REVIEW, pr.repo)) {
+      // Once it is on the list, its next push counts.
+      if (state?.sha !== pr.sha) yield* change(pr.url, { sha: pr.sha, latest });
+      continue;
+    }
+    if (state?.sha !== pr.sha) {
+      const since = state?.next?.sha === pr.sha ? state.next.since : now;
+      const run = yield* reviewOf(pr.url);
+      if (state?.next?.sha !== pr.sha) {
+        yield* change(pr.url, { next: { sha: pr.sha, since } });
+        yield* showCheck(pr, "pending", run ? "Waits for the review before it" : "About to start");
+      }
+      if (!run) pushed.push({ pr, latest, since });
+    } else if (state.unread !== undefined || (pr.posts && state.latest !== latest)) {
+      if (yield* reviewOf(pr.url)) continue;
+      const comments = pr.posts ? yield* Effect.option(commentsOn(pr)) : Option.some([]);
+      // The next look tries again. Other PRs don't wait for this one.
+      if (Option.isNone(comments)) continue;
+      const replies = comments.value.filter(hasReply).map(({ unread }) => unread!).sort();
+      // It may still be writing the next one.
+      if (replies.length > 0 && now - Date.parse(replies.at(-1)!) < REPLY_WAIT) continue;
+      if (replies.length > 0 || state.unread !== undefined) {
+        yield* start(
+          review,
+          { ...pr, author: state.author ?? null, of: "replies" },
+          { key: `${pr.url}@${pr.sha}#replies ${replies.at(-1) ?? ""} ${state.unread ?? ""}`, subject: pr.url },
+        );
+        started++;
+      }
+      yield* note(pr.url, ({ unread, ...last }) => ({ ...last, latest, ...(unread === undefined || unread === state.unread ? {} : { unread }) }));
+    }
+  }
+
+  const untold = (yield* store.entries(UNTOLD, Untold)).map(({ key, value }) => ({ url: key.slice(UNTOLD.length), message: value }));
+  const lastAsked = Option.match(yield* linkedEntry.get, { onNone: () => 0, onSome: ({ at }) => at });
+  if (pushed.length === 0 && untold.every(({ message }) => message.notBefore > now) && now - lastAsked < ASK_DEVICES_EVERY) return started;
+  const all = yield* allThreads([...open.keys()], new Map(untold.map(({ url, message }) => [url, message.opened])));
+  yield* reportTrouble(
+    "devices",
+    "PR reviews can't find threads on your linked devices. This Mac's own threads still get theirs.",
+    all.trouble,
+  );
+
+  for (const { pr, latest, since } of pushed) {
+    const author = all.whoHas(pr.url, states.get(pr.url)?.author);
+    // The one that made it may still have to be linked.
+    if (author === null && now - since < LINK_WAIT) continue;
+    const key = `${pr.url}@${pr.sha}#${since}`;
+    const { runId: id } = yield* start(review, { ...pr, author, of: "push" }, { key, subject: pr.url });
+    // Without a check, nothing else shows that one is going on.
+    if (!pr.checks && author !== null && !all.isOff(author)) {
+      const message = `${signed(nameOf(reviewerFor(author)))}Started reviewing ${linkTo(pr)}.`;
+      yield* start(
+        tellThread,
+        { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, about: id, since: now, tries: 0, notBefore: 0, url: pr.url, repo: pr.repo, author, isNews: true },
+        { key: `${key}/started`, subject: pr.url },
+      );
+    }
+    yield* note(pr.url, ({ next: _, ...last }) => ({ ...last, sha: pr.sha, latest, ...(author === null ? {} : { author }) }));
+    started++;
+  }
+
+  const failed: Array<string> = [];
+  for (const { url, message } of untold) {
+    const pr = open.get(url);
+    /** Unless a review has left a newer one since. */
+    const forget = untoldOf(url).update((last) =>
+      Option.isSome(last) && (last.value.about !== message.about || last.value.tries !== message.tries) ? last.value : undefined,
+    );
+    const age = now - message.since;
+    if (pr === undefined || pr.sha !== message.sha || age > GIVE_UP) {
+      yield* forget;
+      continue;
+    }
+    if (message.notBefore > now) {
+      if (message.failed !== undefined) failed.push(message.failed);
+      continue;
+    }
+    const author = all.whoHas(url, states.get(url)?.author);
+    if (author === null) {
+      if (message.sent?.arrived) {
+        // The thread that got it is archived or gone.
+        yield* forget;
+      } else if (message.finds === 0) {
+        if (age > THREAD_WAIT && !all.someOff) yield* forget;
+      } else if (age > (all.someOff ? THREAD_WAIT_OFF : THREAD_WAIT)) {
+        // Noted first: the thread may be there even if this never hears of it. The next look then finds it by its title.
+        const change = (to: Partial<Untold>) =>
+          untoldOf(url).update((last) => (Option.isSome(last) && last.value.about === message.about ? { ...last.value, ...to } : Option.getOrUndefined(last)));
+        const { failed: _, ...rest } = message;
+        const title = `Fix ${count(message.finds, "finding")}: ${pr.title} (${pr.repo.split("/")[1]}#${pr.number})`;
+        yield* untoldOf(url).update((last) =>
+          Option.isSome(last) && last.value.about !== message.about
+            ? last.value
+            : { ...rest, opened: title, tries: message.tries + 1, notBefore: now + (message.tries < 2 ? 5 : 60) * MINUTE },
+        );
+        // If the project is why it failed, the next try does without.
+        yield* Effect.matchEffect(openThread(pr, title, message.message, message.opened === undefined), {
+          onSuccess: (threadId) =>
+            // Its model is read from the thread itself.
+            Effect.andThen(note(url, (last) => ({ ...last, author: { threadId, model: "" } })), change({ sent: { threadId, arrived: true } })),
+          onFailure: (error) => {
+            const why = `${pr.repo}#${pr.number}: ${error.message}`;
+            failed.push(why);
+            return change({ failed: why });
+          },
+        });
+      }
+      continue;
+    }
+    if (all.isOff(author)) continue;
+    const { failed: _, ...rest } = message;
+    const sent = message.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
+    yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key: `${url}@${message.about}/${message.tries}`, subject: url });
+    yield* forget;
+    yield* note(url, (last) => ({ ...last, author }));
+  }
+  yield* reportTrouble("threads", "T3Rabbit found something, but can't open a thread for it.", failed);
+  return started;
+});
+
+/**
+ * T3 Code starts this once a minute, so each run looks several times. It stops when another look, as long as the last
+ * one, wouldn't be over before the next run.
+ */
+const keepLooking = Effect.fn(function* () {
+  const every = Number(process.env.PR_REVIEW_LOOK_EVERY_MS ?? CHECK_EVERY_SECONDS * 1000);
+  const end = Date.now() + 58_000;
+  for (let started = 0; ; ) {
+    const began = Date.now();
+    started += yield* look();
+    const now = Date.now();
+    const next = Math.max(began + every, now);
+    if (next + (now - began) > end) return started;
+    yield* Effect.sleep(next - now);
+  }
+});
+
+const watch = workflow(
+  "github-review-watch",
+  { version: 1, payload: Tick, triggers: [every("1 minute")], concurrency: 1 },
+  Effect.fn(function* ({ scheduledAt }) {
+    // Runs that had to wait for a slow one would each make the next wait too. The one after it is due by now.
+    const late = yield* step("late?", { returns: Schema.Boolean }, Effect.sync(() => Date.now() - Date.parse(scheduledAt) >= MINUTE));
+    if (late) return yield* skip("The next one is due already.");
+    const looked = yield* step.try("look at GitHub", { returns: Schema.Number }, keepLooking());
+    yield* step.try(
+      "report trouble",
+      { returns: Schema.Void },
+      Effect.gen(function* () {
+        yield* reportTrouble(
+          "reviews",
+          "PR reviews have stopped. Pushes made meanwhile get theirs once this works again.",
+          looked.outcome === "failed" ? [looked.reason] : [],
+        );
+        if (looked.outcome === "done") yield* reportStuck(new Map((yield* openPrs()).map(({ pr }) => [pr.url, pr])));
+      }),
+    );
+    // The next minute tries again.
+    if (looked.outcome === "failed") return yield* skip(looked.reason);
+    // Hidden from the list: each review it starts is listed itself.
+    return yield* skip(looked.value === 0 ? "Nothing new." : `Started ${count(looked.value, "review")}.`);
+  }),
+);
+
+// ---- Deleting old review threads ---------------------------------------------------------------
+
+/**
+ * Threads that reviews made, also those of the pr-review workflow before this one, once the run has been over and the thread idle for 30 days.
+ * Only a thread a run made names that run, so the threads that wrote the PRs never match.
+ * T3 Code deletes a thread's side chats and subagents with it, so one stays while any of those was active since.
+ * One whose agent is still at it, waits for an answer, or left something running is in use however long ago that began.
+ * With `only`, finds just that one, if it is still among them.
+ */
+const oldReviewThreads = Effect.fn(function* (only?: string) {
+  const before = new Date(Date.now() - KEEP_REVIEWS_DAYS * DAY).toISOString();
+  const found = yield* sh("sqlite3", [
+    "-readonly", "-json", join(T3_HOME, "userdata/statev2.sqlite"),
+    `WITH RECURSIVE
+       child(id, parent, at) AS (
+         SELECT thread_id, json_extract(payload_json, '$.lineage.parentThreadId'), updated_at
+         FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+       ),
+       inUse(id) AS (
+         SELECT id FROM child WHERE at >= '${before}'
+         UNION SELECT thread_id FROM orchestration_v2_projection_runs
+           WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+         UNION SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending'
+         UNION SELECT thread_id FROM orchestration_v2_projection_provider_threads
+           WHERE thread_id IS NOT NULL AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+         UNION SELECT thread_id FROM orchestration_v2_projection_turn_items
+           WHERE type IN ('command_execution', 'dynamic_tool', 'subagent') AND status IN ('pending', 'running', 'waiting')
+         UNION SELECT child.parent FROM child JOIN inUse ON child.id = inUse.id WHERE child.parent IS NOT NULL
+       )
+     SELECT thread.thread_id AS id
+     FROM orchestration_v2_projection_threads AS thread
+     JOIN workflow_runs AS run ON run.run_id = json_extract(thread.payload_json, '$.workflowRun.runId')
+     WHERE json_extract(thread.payload_json, '$.workflowRun.workflow') IN ('github-review', 'pr-review')
+       AND json_extract(thread.payload_json, '$.lineage.workflowStep') = 1
+       AND run.workflow IN ('github-review', 'pr-review') AND run.ended_at < '${before}'
+       AND thread.deleted_at IS NULL
+       AND thread.thread_id NOT IN (SELECT id FROM inUse)${only === undefined ? "" : ` AND thread.thread_id = '${only.replaceAll("'", "''")}'`}
+     ORDER BY thread.updated_at LIMIT 200`,
+  ]);
+  // sqlite3 prints nothing at all for no rows.
+  return (found.trim() === "" ? [] : JSON.parse(found)).map((row: any) => row.id as string) as ReadonlyArray<string>;
+});
+
+/** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
+const deleteOldRepos = Effect.fn(function* () {
+  const folder = join(CHECKOUTS, "repos");
+  for (const name of (yield* listing(folder)) ?? []) {
+    // Every review fetches first.
+    const used = yield* Effect.orElseSucceed(disk(() => stat(join(folder, name, ".git/FETCH_HEAD"))), () => null);
+    if (used === null || Date.now() - used.mtimeMs < KEEP_REVIEWS_DAYS * DAY) continue;
+    // The checkouts of reviews that are still going, once git has forgotten those that are gone.
+    yield* Effect.ignore(git(join(folder, name), ["worktree", "prune"]));
+    if (((yield* listing(join(folder, name, ".git/worktrees"))) ?? []).length > 0) continue;
+    // Moved away first, so that one that is only half deleted is never taken for a copy.
+    const old = join(CHECKOUTS, "old copy");
+    yield* disk(() => rm(old, { recursive: true, force: true }));
+    yield* disk(() => rename(join(folder, name), old));
+    yield* disk(() => rm(old, { recursive: true, force: true }));
+  }
+});
+
+/** Deletes a thread as the app does, over T3 Code's own connection. Its `t3` command can't. */
+const deleteThread = (origin: string, token: string, threadId: string) =>
+  disk(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const socket = new (WebSocket as any)(
+          `${origin.replace(/^http/, "ws")}/ws?orchestrationProtocol=${T3_PROTOCOL}`,
+          { headers: { authorization: `Bearer ${token}` } },
+        );
+        const end = (error?: Error) => {
+          clearTimeout(timer);
+          socket.close();
+          if (error) reject(error);
+          else resolve();
+        };
+        const timer = setTimeout(() => end(new Error("T3 Code didn't answer.")), 2 * MINUTE);
+        socket.onopen = () =>
+          socket.send(
+            JSON.stringify({
+              _tag: "Request",
+              id: "0",
+              tag: "orchestration.dispatchCommand",
+              payload: { type: "thread.delete", commandId: `pr-review-cleanup:${threadId}`, threadId },
+              headers: [],
+            }),
+          );
+        socket.onerror = () => end(new Error("T3 Code refused the connection."));
+        socket.onclose = () => end(new Error("T3 Code closed the connection."));
+        socket.onmessage = (event: { data: unknown }) => {
+          for (const message of [JSON.parse(String(event.data))].flat()) {
+            if (message._tag === "Defect") return end(new Error(JSON.stringify(message.defect)));
+            if (message._tag !== "Exit" || message.requestId !== "0") continue;
+            return end(message.exit._tag === "Success" ? undefined : new Error(JSON.stringify(message.exit.cause)));
+          }
+        };
+      }),
+  );
+
+const cleanup = workflow(
+  "github-review-cleanup",
+  { version: 1, payload: Tick, triggers: [every("1 day")], concurrency: 1 },
+  Effect.fn(function* () {
+    const cleaned = yield* within(
+      "pr-checkout",
+      { limit: 1 },
+      step.try("delete old copies of repos", { returns: Schema.Void }, deleteOldRepos()),
+    );
+    const deleted = yield* step.try(
+      "delete old review threads",
+      { returns: Schema.Number },
+      Effect.gen(function* () {
+        const old = yield* oldReviewThreads();
+        if (old.length === 0) return 0;
+        const origin = yield* t3Origin;
+        // T3 Code's app may delete threads, so the sign-in for it ends right after.
+        const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "pr-review cleanup"]);
+        let count = 0;
+        yield* Effect.gen(function* () {
+          for (const threadId of old) {
+            // I may have gone back to it, or to one under it, while others were deleted.
+            if ((yield* oldReviewThreads(threadId)).length === 0) continue;
+            yield* deleteThread(origin, token, threadId);
+            count++;
+          }
+        }).pipe(Effect.ensuring(Effect.ignore(sh("t3", ["auth", "session", "revoke", "--base-dir", T3_HOME, sessionId]))));
+        return count;
+      }),
+    );
+    if (deleted.outcome === "failed") {
+      yield* title("Can't delete old review threads");
+      return yield* stop(deleted.reason);
+    }
+    if (cleaned.outcome === "failed") {
+      yield* title("Can't delete old copies of repos");
+      return yield* stop(cleaned.reason);
+    }
+    return yield* skip(`Deleted ${deleted.value} old review thread${deleted.value === 1 ? "" : "s"}.`);
+  }),
+);
+
+export default [review, tellThread, watch, cleanup, warning];

@@ -1,0 +1,7 @@
+.DS_Store
+tests/.t3code
+tests/node_modules
+tests/check.ts
+tests/fake-*
+tests/*-changed-*.ts
+tests/gitconfig

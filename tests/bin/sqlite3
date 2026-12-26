@@ -1,0 +1,4 @@
+#!/bin/sh
+# The steps of the engine under test, which is not where T3 Code keeps its own.
+case "$*" in *"turn_id AS turnId"*) [ -f "$FAKE/steps-down" ] && { echo "database is locked" >&2; exit 1; }; [ -f "$FAKE/sqlite-slow" ] && { mv "$FAKE/sqlite-slow" "$FAKE/sqlite-asked"; sleep 2.5; }; exec /usr/bin/sqlite3 -readonly -json "$STEPS_DB" "$4";; *cluster_messages*) [ -f "$FAKE/steps-down" ] && { echo "database is locked" >&2; exit 1; }; exec /usr/bin/sqlite3 -readonly -json "$STEPS_DB" "$4";; *"AS notice"*) exec /usr/bin/sqlite3 -readonly -json "$STEPS_DB" "$4";; *workflow_runs*) exec /usr/bin/sqlite3 "$@";; esac
+echo '[{"id":"p1"},{"id":"p2"}]'
