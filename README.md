@@ -34,6 +34,16 @@ Copy `t3rabbit.ts` into `~/.t3/workflows/`. T3 Code turns it on as soon as the f
 
 To stop it, remove the file.
 
+## Usage limits
+
+Reviews count toward the usage of your AI subscriptions. So do security reviews, answers to replies, and the fixes your agents make. By default there is no limit on how many reviews run at once, and all of them run at high effort. On a small plan, a few busy agents that push often could use up your limit, and then your own work stops too.
+
+These [settings](#settings) and habits help:
+
+- **Fewer at once:** With `REVIEWS_AT_ONCE = 2`, the others wait their turn. No PR is skipped. This spreads the usage out, but hardly lowers the total.
+- **Fewer repos:** List only some repos in `REVIEW`, such as `["owner/repo"]`. The others get no reviews.
+- **Fewer pushes:** Have your agents push once they are done, not after each commit. Commits that are pushed together get one review.
+
 ## Settings
 
 They are at the top of `t3rabbit.ts`.
@@ -57,3 +67,7 @@ They run against T3 Code's real workflow engine, with GitHub and the agents fake
 tests/run.sh              # everything
 tests/run.sh "a new PR"   # tests with this in their name
 ```
+
+## License
+
+[MIT](LICENSE). `tests/grade.ts` is adapted from T3 Code, and [`tests/grade.LICENSE`](tests/grade.LICENSE) is T3 Code's license for it.
