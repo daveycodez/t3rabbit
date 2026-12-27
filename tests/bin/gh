@@ -21,7 +21,7 @@ const written = ({ by: author = "me", edited = false, email = false, ...c }) => 
 const shown = (body) => { const safe = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); return body.split(/\r\n|\n|\r/).map((x) => /^\s*>/.test(x) ? `\0${safe(x.replace(/^\s*>/, ""))}\0` : x).join("\n").replace(/<!--[^]*?-->/g, "").replace(/(^|\n)<!--[^]*$/, "").split(/(\0[^]*?\0)/).map((x) => x[0] === "\0" ? `<blockquote>\n<p>${x.slice(1, -1)}</p>\n</blockquote>` : safe(x).replace(/\n/g, "<br>\n")).join(""); };
 const now = () => new Date(Date.now() + (s.ahead ?? 0)).toISOString(), id = (p) => `${p}_${s.n = (s.n ?? 0) + 1}`;
 const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origin"), ...x], { encoding: "utf8" });
-const has = (p, file, line) => { const d = git("diff", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
+const has = (p, file, line) => { const d = git("diff", "--no-ext-diff", "--no-textconv", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
 /** The branch a PR comes from, on a repo of its own if it has a `fork`. */
 const head = (p) => ({ headRefName: p.branch ?? `pr/${p.number}`, headRepository: p.fork === null ? null : { nameWithOwner: p.fork ?? p.repo } });
 if (v.query?.includes("state headRefOid baseRefName")) {

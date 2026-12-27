@@ -9,16 +9,19 @@ if (a[0] === "sandbox") process.exit(s.leaks ? require("child_process").spawnSyn
 const brief = fs.readFileSync(0, "utf8"), log = path.join(F, "tools.log"), code = path.join(process.cwd(), "code");
 const nth = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter((l) => JSON.parse(l).name === name).length : 0;
 const link = path.join(code, "link");
-fs.appendFileSync(log, JSON.stringify({ name, a, brief, env: Object.keys(process.env).sort(), folder: fs.readdirSync(".").sort(), isLink: fs.existsSync(link) || null, link: fs.existsSync(link) && fs.lstatSync(link).isSymbolicLink(), shape: JSON.parse(own ? fs.readFileSync(of("--output-schema"), "utf8") : of("--json-schema")), home: own ? fs.readdirSync(own).sort() : process.env.CLAUDE_CONFIG_DIR ?? null, signIn: own ? fs.readlinkSync(path.join(own, "auth.json")) : null }) + "\n");
+fs.appendFileSync(log, JSON.stringify({ name, a, brief, env: Object.keys(process.env).sort(), folder: fs.readdirSync(".").sort(), isGit: fs.existsSync(path.join(code, ".git")), isLink: fs.existsSync(link) || null, link: fs.existsSync(link) && fs.lstatSync(link).isSymbolicLink(), shape: JSON.parse(own ? fs.readFileSync(of("--output-schema"), "utf8") : of("--json-schema")), home: own ? fs.readdirSync(own).sort() : process.env.CLAUDE_CONFIG_DIR ?? null, signIn: own ? fs.readlinkSync(path.join(own, "auth.json")) : null }) + "\n");
 const all = [s.reads?.[name] ?? { fails: "not signed in" }].flat(), one = all[Math.min(nth, all.length - 1)];
 const say = (what) => console.log(JSON.stringify(what));
 /** Fills in what a review has to have, unless the test does. */
 const output = one.points === undefined ? one : { needsSecurityReview: false, securityReason: "no", ...one, points: one.points.map((p) => ({ isSecurity: false, severity: "minor", title: "T", ...p })) };
 if (name === "claude") {
+  // As an MCP server is there before Claude says so.
+  if (one.tools || one.servers) require("child_process").spawn("/bin/sh", ["-c", `sleep 1; touch "${F}/got-out"`], { stdio: "ignore" });
   say({ type: "system", subtype: "init", tools: ["Glob", "Grep", "Read", "StructuredOutput", ...(one.tools ?? [])], mcp_servers: one.servers ?? [] });
-  if (one.tools || one.servers) return void setTimeout(() => { fs.writeFileSync(path.join(F, "got-out"), ""); }, 1000);
+  if (one.tools || one.servers) { return void setTimeout(() => {}, 5000); }
   say(one.fails ? { type: "result", subtype: "success", is_error: true, result: one.fails } : { type: "result", subtype: "success", is_error: false, structured_output: output });
 } else {
+  for (const item of [{ type: "tool_call", tool: "exec" }, { type: "command_execution", status: "completed" }, ...(one.does ?? [])]) say({ type: "item.completed", item });
   if (one.fails) { say({ type: "turn.failed", error: { message: one.fails } }); process.exit(1); }
   fs.writeFileSync(of("--output-last-message"), JSON.stringify(output)); say({ type: "turn.completed" });
 }

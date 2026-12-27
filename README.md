@@ -109,9 +109,9 @@ Anyone can write something in a PR that tells the reviewer to do things. So on t
 
 - It can read and search the files of the PR. It can't run commands that change anything, go online, use your sign-ins, or open any other file on your computer. The tools it runs with don't let it, whatever the PR says.
 - It doesn't go by the PR's own `CLAUDE.md`, `AGENTS.md` or `.claude/`, nor by yours.
-- Tokens, email addresses and your computer's name are taken out of what it says before that goes anywhere, unless the PR itself has them. So are orders to bots, such as `@dependabot merge`. This finds the usual kinds of tokens, not every secret there is. What keeps your files safe is that it can't open them.
+- Tokens, email addresses, and the names of you and your computer are taken out of what it says before that goes anywhere, unless the PR itself has them. So are orders to bots, such as `@dependabot merge`. This finds the usual kinds of tokens, not every secret there is. What keeps your files safe is that it can't open them.
 
-**When a PR gets it.** When the person who opened it is only in `readOnly`, or when someone who isn't in `full` has pushed to it since the last full review. That goes for your own PRs too, and for all later pushes to that PR, as what they pushed is still in there. T3Rabbit goes by who GitHub says pushed, not by the names on the commits. If GitHub can't say, the PR gets this reviewer. That is so for some old branches, and for forks that are private or gone. A bot that pushes to your PRs, such as one that formats code, counts too, so put it in `full` if you trust it.
+**When a PR gets it.** When the person who opened it is only in `readOnly`, or when someone who isn't in `full` has pushed to it since the last full review. That goes for your own PRs too, and for all later pushes to that PR, as what they pushed is still in there. That stays so if you trust them later. T3Rabbit goes by who GitHub says pushed, not by the names on the commits. If GitHub can't say, the PR gets this reviewer. That is so for some old branches, and for forks that are private or gone. A bot that pushes to your PRs, such as one that formats code, counts too, so put it in `full` if you trust it.
 
 **Which models.**
 
@@ -127,7 +127,8 @@ The order in `REVIEWERS` stays, and those that can't be used are left out. If no
 
 - It waits until nobody has pushed for 5 minutes. One PR gets at most `READ_ONLY_A_DAY` reviews and answers in 24 hours, and then waits.
 - It has no thread in T3 Code. You see it under Workflows, and what it found where you always do.
-- Your agent gets the findings as always, and is told not to run what is in the PR.
+- Nothing is remembered or forgotten from these PRs, as those rules count for all later reviews of the repo.
+- Your agent gets the findings as always, and is told not to run what is in the PR. Only the reviewer is limited. Your agent can do what you let it do in T3 Code, so don't list people in `readOnly` if that is too much for you.
 
 > [!IMPORTANT]
 > A review is never an approval, and the check only says that a review is done. Don't let anything merge PRs just because the check is green. A PR can talk a reviewer into finding nothing.
