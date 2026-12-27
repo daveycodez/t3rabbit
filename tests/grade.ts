@@ -46,6 +46,8 @@ export interface World {
   readonly definitions: ReadonlyArray<WorkflowDefinition>;
   /** Every agent turn the workflows asked for, in order. */
   readonly turns: ReadonlyArray<AgentTurnInput>;
+  /** The short questions among them, which `turns` leaves out: whether a security review is needed, and which findings are the same. */
+  readonly asides: ReadonlyArray<AgentTurnInput>;
   readonly server: <A>(
     use: (workflows: Workflows.Workflows["Service"]) => Effect.Effect<A, Workflows.WorkflowError>,
   ) => Effect.Effect<A, Workflows.WorkflowError>;
@@ -111,19 +113,26 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
     database,
   );
   const turns: Array<AgentTurnInput> = [];
+  const asides: Array<AgentTurnInput> = [];
   const asked = new Map<string, AgentTurnInput>();
+  /** The first turn of each thread that a run made. */
+  const made = new Map<string, AgentTurnInput>();
   const agents = WorkflowAgents.of({
-    start: Effect.fn("gradeWorkflow.agents.start")(function* (input) {
+    start: Effect.fn("gradeWorkflow.agents.start")(function* (its) {
+      // A later turn there has what the thread was made with, and `own` instead of a thread that was there before.
+      const first = its.thread === undefined ? undefined : made.get(its.thread);
+      const input = first === undefined ? its : ({ ...first, ...Object.fromEntries(Object.entries(its).filter(([, value]) => value !== undefined)), model: first.model, thread: undefined, own: its.thread } as unknown as AgentTurnInput);
       const refused = (agent as any).unreachable?.(input);
       if (refused) {
         return yield* new WorkflowAgentError({ reason: typeof refused === "string" ? refused : "The device did not answer." });
       }
       if (!asked.has(input.key)) {
         asked.set(input.key, input);
-        turns.push(input);
+        (/: needs security\?\/|\/which are the same\//.test(input.key) ? asides : turns).push(input);
+        if (its.thread === undefined) made.set(`thread-${input.key}`, input);
       }
       return yield* Effect.succeed({
-        threadId: input.thread ?? `thread-${input.key}`,
+        threadId: its.thread ?? `thread-${input.key}`,
         turnId: input.key,
         ...(input.environment === undefined ? {} : { environment: input.environment }),
       });
@@ -164,6 +173,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   return {
     definitions,
     turns,
+    asides,
     server: (use) =>
       loadDefinitions(file, ++lifetimes).pipe(
         Effect.orDie,
