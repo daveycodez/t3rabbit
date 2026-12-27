@@ -33,7 +33,8 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   const q = v.query ?? ""; if (s.down) die("could not connect");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("before: $before") ? "older" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
   const at = s.failOn?.findIndex((f) => q.includes(f.on) && --f.left < 0) ?? -1; let after = false;
-  if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (!f.after) { save(); die("HTTP 502"); } after = true; } else if (s.failOn) save();
+  // One with `sets` or `pr` doesn't fail: something else changes while GitHub answers.
+  if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (f.sets || f.pr) { Object.assign(s, f.sets); Object.assign(s.prs[0], f.pr); save(); } else { if (!f.after) { save(); die("HTTP 502"); } after = true; } } else if (s.failOn) save();
   const mine = s.prs.find((p) => p.repo === `${v.owner}/${v.name}` && p.number === v.number);
   const byThread = (t) => s.prs.find((p) => p.threads?.some((x) => x.id === t));
   // A PR is the user's own unless it says who opened it with `by`: null is a deleted account, and one with [bot] is a bot.
@@ -97,6 +98,6 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   const p = s.prs.find((p) => a[1] === `repos/${p.repo}/pulls/${p.number}/comments`); if (v.subject_type !== "file" || s.noFiles?.includes(v.path) || !has(p, v.path) || p.reviews?.some((r) => r.state === "PENDING")) die("gh: Validation Failed (HTTP 422)");
   const t = id("T"); (p.threads ??= []).push({ id: t, path: v.path, resolved: false, comments: [{ body: v.body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); if (s.whilePosting) { Object.assign(p, s.whilePosting); delete s.whilePosting; save(); } if (after) die("HTTP 502"); console.log(JSON.stringify({ node_id: `C ${t} 0` }));
 } else if (a[0] === "api") {
-  if (s.noStatus) die("HTTP 403"); (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context }); save(); console.log("{}");
+  if (s.noStatus) die("HTTP 403"); (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context, repo: a[1].split("/").slice(1, 3).join("/") }); save(); console.log("{}");
 } else if (a[0] === "repo" && a[1] === "clone") { free(); cp.execFileSync("/usr/bin/git", ["clone", "-q", "--no-checkout", path.join(F, "origin"), a[3]], { stdio: "inherit" });
 } else die("unexpected gh " + a.join(" "));
