@@ -375,9 +375,18 @@ const NOBODY = String.raw`(?:runner|node|vscode|codespace|circleci|vagrant|jovya
 const literally = (words: string) => words.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 /** This computer's own home folder, which can be anywhere. */
 const MY_HOME = HOME;
-const inMyHome = String.raw`${literally(MY_HOME)}(?:[\\/]+|(?![\w.-]))`;
+const isWindows = /^[a-z]:/i.test(MY_HOME);
 /** Between two folders. JSON can have it as "\/" and "\\". */
 const SLASH = String.raw`(?:\\?/)+`;
+/** That folder however it is written. On Windows the kind of slash and the case of letters make no difference. */
+const HOME_HERE = (() => {
+  const names = MY_HOME.split(/[\\/]+/).filter(Boolean).map(literally);
+  if (isWindows) return String.raw`[\\/?.]*${names.join(String.raw`[\\/]+`).replace(/\p{L}/gu, (one) => `[${one.toUpperCase()}${one.toLowerCase()}]`)}(?![\w.-])`;
+  // With none, it matches nothing.
+  return MY_HOME.startsWith("/") && names.length > 0 ? String.raw`${SLASH}${names.join(SLASH)}(?![\w.-])` : "(?!)";
+})();
+/** The checkout that a reviewer reads, from the folder that it runs in. */
+const CHECKOUT_HERE = String.raw`(?:(?:\.\.?[\\/]+)+(?:\.t3[\\/]+)?|\.t3[\\/]+)t3rabbit[\\/]+runs[\\/]+[^\\/\s]+[\\/]+code[\\/]+`;
 /** An address on the web, which can look like it has a path of a computer. It ends where it really has one. */
 const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]))[^\s<>"'\x60),;|\]])*`;
 /** How a path of a Mac or Linux computer starts, up to the first name that can be anybody's. */
@@ -385,7 +394,8 @@ const UNIX = [
   // Someone's home folder. With `<name>` or `$USER` it is nobody's.
   String.raw`${SLASH}(?:(?:private|usr|var|export|nfs|data|mnt)${SLASH})?(?:Users|home)${SLASH}(?![<$%{*[.\s])(?=\S)`,
   String.raw`${SLASH}[a-z]${SLASH}[Uu]sers${SLASH}(?=\S)`,
-  ...(/^\/./.test(MY_HOME) ? [inMyHome] : []),
+  ...(isWindows ? [] : [String.raw`${HOME_HERE}(?:${SLASH})?`]),
+  String.raw`(?![^\s\\]*\\)${CHECKOUT_HERE}`,
   // A folder that another computer shares.
   String.raw`file://[\w.-]+/(?=\S)`,
   String.raw`(?:~|\$HOME\b|\$\{HOME\}|\$TMPDIR\b|\$\{TMPDIR\})${SLASH}(?=[^\s"'\x60)])`,
@@ -395,7 +405,8 @@ const UNIX = [
 ].join("|");
 /** The same for Windows: a drive, a computer in the network, or a variable. */
 const WINDOWS = [
-  ...(/^[a-z]:/i.test(MY_HOME) ? [inMyHome] : []),
+  ...(isWindows ? [String.raw`${HOME_HERE}[\\/]*`] : []),
+  CHECKOUT_HERE,
   String.raw`(?:\\{2,4}[?.]\\{1,2})?/?(?:[A-Z]:(?:\\{1,2}(?=\w[\w .\\-])|/(?=[\w.]))|[a-z]:\\{1,2}(?=\w[\w .\\-])|[a-z]:/(?=[Uu]sers/))`,
   String.raw`\\\\[\w.$-]{2,}\\(?!\\)(?=\w\w)|\\{4}[\w.$-]{2,}\\\\(?=\w\w)`,
   String.raw`(?:%(?:USERPROFILE|HOMEPATH|APPDATA|LOCALAPPDATA|TEMP|TMP)%|\$env:(?:USERPROFILE|APPDATA|LOCALAPPDATA|TEMP))[\\/]{1,2}`,
@@ -425,11 +436,11 @@ const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" 
  * it is where a program has its files on any computer.
  */
 const SOMEONES = new RegExp(
-  String.raw`^(?:file://[\w.-]*(?=/)|[a-z][\w+.-]{0,30}:/{0,3}(?:file(?=/))?)?(?:${literally(MY_HOME)}(?![\w.-])|~[\w.-]+|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)(?=[\\/]+[^.\\/])|(?:[\\/]+(?:private|usr|var|export|nfs|data|(?:(?:mnt|cygdrive)[\\/]+)?[a-z]|mnt)|[\\/?.]*[A-Za-z]:|\\{2,}[\w.$-]+\\+[\w.$-]+)?[\\/]+(?:Users|users|home)[\\/]+(?!${NOBODY})[^\\/]+)[\\/]*(.*)$`,
+  String.raw`^(?:file://[\w.-]*(?=/)|[a-z][\w+.-]{0,30}:/{0,3}(?:file(?=/))?)?(?:${HOME_HERE}|~[\w.-]+|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)(?=[\\/]+[^.\\/])|(?:[\\/]+(?:private|usr|var|export|nfs|data|(?:(?:mnt|cygdrive)[\\/]+)?[a-z]|mnt)|[\\/?.]*[A-Za-z]:|\\{2,}[\w.$-]+\\+[\w.$-]+)?[\\/]+(?:Users|users|home)[\\/]+(?!${NOBODY})[^\\/]+)[\\/]*(.*)$`,
   "s",
 );
 /** One in a checkout that a reviewer reads, on any computer. */
-const IN_CHECKOUT = /[\\/]\.t3[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+code(?:[\\/]+(.*))?$/s;
+const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]\.t3[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+code(?:[\\/]+|$)|^${CHECKOUT_HERE})(.*)$`, "s");
 /** A file's name, as opposed to a folder's. "acme.com" is more likely the folder of a client. */
 const isFile = (name: string, folder: string) =>
   /^s?bin$/.test(folder) ||
@@ -478,7 +489,7 @@ const nameIn = (path: string, isLine = false) => {
   return name !== "" && names.length > 1 && (isLine || isFile(name.replace(/#L?\d.*$/, ""), names.at(-2)!)) ? name : A_FOLDER;
 };
 /** Whether one of a PR's `own` paths is that of a file in the repo, and not one of a computer. */
-const isInRepo = (path: string) => !/^(?:[\\/~$%]|[a-z][\w+.-]*:)/i.test(path);
+const isInRepo = (path: string) => !/^(?:[\\/~$%]|\.\.?[\\/]|[a-z][\w+.-]*:)/i.test(path);
 /**
  * Leaves out where things are on anyone's computer: a path has their username, and folders with names of clients. One in
  * the checkout becomes the one in the repo, and of any other only the file's name stays. `own` are those in the PR's code,
@@ -488,21 +499,19 @@ const tidy = (words: string, own: ReadonlyArray<string> = []): string => {
   const files = own.filter(isInRepo);
   if (files.length > 0) {
     const others = own.filter((one) => !isInRepo(one));
-    const isOne = new RegExp(`(?<![\\w./\\\\~-])(${files.toSorted((a, b) => b.length - a.length).map(literally).join("|")})(?![\\w/\\\\-])`);
+    const isOne = new RegExp(`(?<![\\w./\\\\~-])((?:\\./)?(?:${files.toSorted((a, b) => b.length - a.length).map(literally).join("|")}))(?![\\w/\\\\-])`);
     // Every second part is one of them.
     if (isOne.test(words)) return words.split(isOne).map((part, at) => (at % 2 === 1 ? part : tidy(part, others))).join("");
   }
   return eachPath(words, (path, isLine) => {
     const inRepo = IN_CHECKOUT.exec(path);
     // In quotes, another path can follow it.
-    if (inRepo && !goesUp(inRepo[1] ?? "")) return inRepo[1] ? tidy(inRepo[1], own) : A_FOLDER;
+    if (inRepo && !goesUp(inRepo[1]!)) return inRepo[1] ? tidy(inRepo[1], own) : A_FOLDER;
     const someones = SOMEONES.exec(path);
     if (!someones && own.some((one) => one === path || one.startsWith(`${path.replace(/\/$/, "")}/`))) return path;
     // The home folder itself has the person's name.
     return someones?.[1] === "" ? A_FOLDER : nameIn(path, isLine);
   })
-    // The same checkout from the folder that reviewers run in.
-    .replace(/(?<![\w/])(?:(?:\.\.\/)+(?:\.t3\/)?|\.t3\/)t3rabbit\/runs\/[^/\s]+\/code\/([^\s"'`<>():]*)/g, (_, rest: string) => (goesUp(rest) ? nameIn(rest) : rest))
     // Paths as addresses have them, and as a folder's name does.
     .replace(/(?:(?:%2F|%5C)(?:Users|home|private|var|tmp|Volumes)|(?:~|%7E)[\w.-]*)(?:%2F|%5C)[^\s&#"'`<>)]+/gi, (path) => (/(?:Users|home)(?:%2F|%5C)[^%]+$/i.test(path) ? A_FOLDER : nameIn(path)))
     .replace(/(?<![\w-])-Users-[\w.-]+/g, A_FOLDER);
@@ -847,21 +856,56 @@ const signed = (by: string | null) => `> **${NAME}**${by === null ? "" : ` · ${
 const SIGNATURE = new RegExp(`^> \\*\\*${NAME}\\*\\*.*\\n+`);
 /** What a comment says, without what is only there to tell whose it is. */
 const wordsOf = (body: string) => body.replace(MARK, "").replace(SIGNATURE, "").trim();
+/** Whether something in a comment may not show on GitHub, or be a quote. */
+const mayHide = (body: string) => /[<>\]]/.test(body);
+const TAG = /<(\/?)([a-z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>/gi;
+/** What is left of a tag, as without it the words can mean something else. */
+const tagIn = (name: string, isEnd: boolean, about: string) =>
+  /^(?:br|p|div|ul|ol|pre|tr|table|hr|h\d|details|summary|blockquote)$/.test(name) ? "\n"
+  : /^(?:del|s|strike)$/.test(name) ? "~~"
+  : name === "code" ? "`"
+  : isEnd ? ""
+  : name === "li" ? "- "
+  : name === "input" ? (/ checked\b/.test(about) ? "[x]" : "[ ]")
+  // The lines of a suggested change.
+  : name === "td" && about.includes("blob-code-deletion") ? "\n- "
+  : name === "td" && about.includes("blob-code-addition") ? "\n+ "
+  : "";
 /**
- * What a reply says in its author's own words. GitHub's "Quote reply" copies what others wrote, with comments in it that
- * nobody sees, so quotes and hidden comments are left out. Only what GitHub takes for the end of a line is one here.
+ * What a reply says in its author's own words, from the HTML that GitHub shows. So what nobody sees there isn't in it.
+ * "Quote reply" copies what others wrote, so quotes are left out, also those in an email.
  */
-const ownWords = (body: string) =>
-  body
-    .split(/\r\n|\n|\r/)
+const ownWords = (html: string) => {
+  let out = "";
+  let at = 0;
+  /** The tag of the quote it is in, and how many of that name are open. */
+  let quote = { name: "", open: 0 };
+  for (const found of html.matchAll(TAG)) {
+    const [tag, slash, name = "", about = ""] = found;
+    if (quote.open === 0) out += html.slice(at, found.index);
+    at = found.index + tag.length;
+    // GitHub puts the end of the line after it.
+    if (name === "br" && html[at] === "\n") at++;
+    const isEnd = slash !== "";
+    if (quote.open > 0) {
+      if (name === quote.name) quote.open += isEnd ? -1 : 1;
+    } else if (!isEnd && (name === "blockquote" || /\bclass="[^"]*(?:markdown-alert|email-(?!fragment))/.test(about))) {
+      quote = { name, open: 1 };
+    } else out += tagIn(name, isEnd, about);
+  }
+  if (quote.open === 0) out += html.slice(at);
+  const signs: Record<string, string> = { lt: "<", gt: ">", quot: '"', "#39": "'", nbsp: " ", amp: "&" };
+  return out
+    .replace(/&(lt|gt|quot|#39|nbsp|amp);/g, (_, sign: string) => signs[sign]!)
+    .split("\n")
     .filter((line) => !/^\s*>/.test(line))
     .join("\n")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    // One that isn't closed hides all that follows, also in a list.
-    .replace(/(?<=^|\n)[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*<!--[\s\S]*$/, "")
-    // Nor does anybody see what a link goes by, as in "[1]: https://example.com 'Title'".
-    .replace(/(?<=^|\n)[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*\[(?:[^\]\\\n]|\\.)+\]:[ \t]*\n?[ \t]*[^\s]+(?:[ \t]*\n?[ \t]*(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*(?=\n|$)/g, "")
+    // An item's text can be below its dash, and one with only a quote has none.
+    .replace(/(?<=(?:^|\n)[ \t]*- )\n+(?=[^\s-])/g, "")
+    .replace(/(?<=^|\n)[ \t]*- (?=\n|$)/g, "")
+    .replace(/\n(?:[ \t]*\n){2,}/g, "\n\n")
     .trim();
+};
 const COMMENT_ROOM = 60_000;
 const cutTo = (words: string, room: number) => (words.length <= room ? words : `${words.slice(0, room)}… (cut short)`);
 
@@ -904,6 +948,20 @@ const COMMENTS = `query($owner: String!, $name: String!, $number: Int!, $after: 
     }
   } }
 }`;
+/** What GitHub shows of some comments. It takes long for many, so only those are asked for that need it. */
+const shownOf = Effect.fn(function* (comments: ReadonlyArray<{ readonly id: string; readonly body: string; readonly lastEditedAt: string | null }>) {
+  const shown = new Map<string, string>();
+  for (let from = 0; from < comments.length; from += 50) {
+    const some = comments.slice(from, from + 50);
+    const { nodes }: any = yield* graphql("query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequestReviewComment { id bodyHTML lastEditedAt } } }", { ids: some.map(({ id }) => id) });
+    for (const [nth, { id, lastEditedAt }] of some.entries()) {
+      // Who edited it since then isn't known.
+      if (nodes[nth]?.id !== id || nodes[nth].lastEditedAt !== lastEditedAt) return yield* Effect.fail(new Error("A comment changed while it was read."));
+      shown.set(id, ownWords(nodes[nth].bodyHTML));
+    }
+  }
+  return shown;
+});
 const inRepo = ({ repo, number }: { readonly repo: string; readonly number: number }) => {
   const [owner, name] = repo.split("/") as [string, string];
   return { owner, name, number };
@@ -956,6 +1014,8 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
     // T3Rabbit never edits what it has posted.
     const isAsPosted = (one: any) => isFromMe(one) && one.lastEditedAt === null;
     written.push(...[...reviews.nodes, ...page.nodes.flatMap((thread: any) => thread.comments.nodes)].filter(isAsPosted));
+    const isReply = (one: any) => (isMine(one) && !MARK.test(one.body)) || (!isMine(one) && isOpeners(one));
+    const shown = yield* shownOf(page.nodes.flatMap((thread: any) => thread.comments.nodes.slice(1)).filter((one: any) => isReply(one) && mayHide(one.body)));
     for (const thread of page.nodes) {
       const [first, ...rest] = thread.comments.nodes.filter((one: any, index: number) => index === 0 || isMine(one) || isOpeners(one));
       // One that isn't submitted yet may never be.
@@ -967,7 +1027,7 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
       if (problem === undefined) continue;
       const replies = rest.map((one: any) => {
         const its = isMine(one) ? MARK.exec(one.body) : null;
-        return { says: tidy(its ? wordsOf(one.body) : ownWords(one.body), paths), at: one.createdAt, by: its ? "reviewer" : isMine(one) ? "agent" : "opener", run: its?.[2] ?? "", kind: its?.[1] };
+        return { says: tidy(its ? wordsOf(one.body) : (shown.get(one.id) ?? one.body.trim()), paths), at: one.createdAt, by: its ? "reviewer" : isMine(one) ? "agent" : "opener", run: its?.[2] ?? "", kind: its?.[1] };
       });
       const [from, to] = thread.line === null ? [thread.originalStartLine, thread.originalLine] : [thread.startLine, thread.line];
       const insisted = replies.findLastIndex(({ kind }: any) => kind === "insist");
@@ -1102,11 +1162,12 @@ const changedIn = (diff: string) => {
 const placeIn = (files: ReturnType<typeof changedIn>, where: string): Place | null => {
   const paths = [...files.keys()].sort((a, b) => b.length - a.length);
   // One such as "app/(main)/page.tsx" is only known to be one name from the diff.
-  const odd = paths.filter((path) => /[\s,;()`'"]/.test(path)).map((path) => `(?<![\\w./-])${literally(path)}|`).join("");
+  const odd = paths.filter((path) => /[\s,;()`'"]/.test(path)).map((path) => `(?<![\\w./-])(?:\\./)?${literally(path)}|`).join("");
   const named = [...where.matchAll(new RegExp(`(${odd}[^\\s,;()\`'"]+?)(?::(\\d+)(?:\\s?[-–]\\s?(\\d+))?|(?=[\\s,;()\`'"]|$))`, "g"))];
   let whole: string | null = null;
-  for (const [, name, from, to] of named) {
-    const path = paths.find((path) => path === name) ?? paths.find((path) => name!.includes(".") && path.endsWith(`/${name}`));
+  for (const [, said, from, to] of named) {
+    const name = said!.replace(/^(?:\.\/)+/, "");
+    const path = paths.find((path) => path === name) ?? paths.find((path) => name.includes(".") && path.endsWith(`/${name}`));
     if (path === undefined) continue;
     whole ??= path;
     if (from === undefined) continue;
@@ -1146,13 +1207,20 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
       const computer = yield* computerIn(repository, viewer);
       // Others can copy a note, and edit what it is on.
       const own = [...reviews.nodes, ...reviewThreads.nodes.map((thread: any) => thread.comments.nodes[0])].filter((one: any) => one?.author?.id === viewer.id && one.lastEditedAt === null);
-      return { id, computer, hasDraft: drafts.nodes.length > 0, find: (note: string) => own.find(({ body }: any) => body.trim().endsWith(note.trim())) };
+      return { id, computer, own, hasDraft: drafts.nodes.length > 0, find: (note: string) => own.find(({ body }: any) => body.trim().endsWith(note.trim())) };
     }),
   );
-  const { id, computer, hasDraft, find } = yield* look;
+  const { id, computer, own: posts, hasDraft, find } = yield* look;
+  /** The note of the review itself. It also says which points got no comment, as their comments can't be told apart later. */
+  const reviewNote = (nths: ReadonlyArray<number>) => mark(`${runId}#${nths.join(",")}`, "review", computer);
   const noteOf = (nth: number) => mark(`${runId}#${nth}`, "comment", computer);
-  const done = find(mark(runId, "review", computer));
-  if (done) return { url: done.url as string, gone: "", loose: points.flatMap((_, nth) => (find(noteOf(nth)) ? [] : [nth])) };
+  for (const { url, body } of posts) {
+    const [, kind, run = ""] = MARK.exec(body) ?? [];
+    // It is posted already.
+    if (kind === "review" && run.startsWith(`${runId}#`) && COMPUTER.exec(body)?.[1] === computer) {
+      return { url: url as string, gone: "", loose: run.slice(runId.length + 1).split(",").filter(Boolean).map(Number) };
+    }
+  }
   let gone = yield* mayNotWrite(pr);
   if (gone !== "") return { url: "", gone, loose: [] };
   const inTheWay = Effect.fail(new Error("You have a review of your own on this PR that isn't submitted yet, and GitHub allows only one."));
@@ -1195,13 +1263,13 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
       continue;
     }
     const { path, from, to } = place;
-    const body = where.replace("–", "-") === placeName(place) ? bodyOf(words) : named;
+    const body = where.replace(/^(?:\.\/)+/, "").replace("–", "-") === placeName(place) ? bodyOf(words) : named;
     onLines.push({ nth, path, named, thread: { path, body, line: to, ...(from === to ? {} : { startLine: from }) } });
   }
   const post = Effect.fn(function* (threads: ReadonlyArray<object>) {
     gone ||= yield* mayNotWrite(pr);
     if (gone !== "") return { url: "", gone, loose: [] };
-    const body = `${cutTo([says, ...loose.map((one) => one.says)].join("\n\n"), COMMENT_ROOM)}${mark(runId, "review", computer)}`;
+    const body = `${cutTo([says, ...loose.map((one) => one.says)].join("\n\n"), COMMENT_ROOM)}${reviewNote(loose.map(({ nth }) => nth))}`;
     const { url, comments } = (yield* graphql(
       `mutation($pr: ID!, $commit: GitObjectID!, $body: String!, $threads: [DraftPullRequestReviewThread!]) {
         addPullRequestReview(input: { pullRequestId: $pr, commitOID: $commit, event: COMMENT, body: $body, threads: $threads }) {

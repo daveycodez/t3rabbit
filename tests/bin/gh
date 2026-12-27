@@ -16,7 +16,9 @@ const v = {}; a.forEach((x, i) => { if (a[i - 1] === "-f" || a[i - 1] === "-F") 
 if (a.includes("--input")) { const { variables, ...body } = JSON.parse(a[a.indexOf("--input") + 1]); Object.assign(v, variables, body); for (const x in v) if (v[x] === null) delete v[x]; }
 /** As GitHub gives it: only a user has an id here. */
 const by = (login) => login === null ? null : login.endsWith("[bot]") ? {} : { login, id: login === "me" ? s.account ?? "U1" : `U ${login}` };
-const written = ({ by: author = "me", edited = false, ...c }) => ({ ...c, createdAt: c.createdAt ?? now(), lastEditedAt: edited ? now() : null, editor: edited ? by(edited === true ? "mallory" : edited) : null, author: by(author) });
+const written = ({ by: author = "me", edited = false, ...c }) => ({ ...c, createdAt: c.createdAt ?? now(), lastEditedAt: edited ? c.createdAt ?? now() : null, editor: edited ? by(edited === true ? "mallory" : edited) : null, author: by(author) });
+/** What GitHub shows of a comment, if the test has no better: its quotes, and what isn't in a hidden comment. */
+const shown = (body) => { const safe = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); return body.split(/\r\n|\n|\r/).map((x) => /^\s*>/.test(x) ? `\0${safe(x.replace(/^\s*>/, ""))}\0` : x).join("\n").replace(/<!--[^]*?-->/g, "").replace(/(^|\n)<!--[^]*$/, "").split(/(\0[^]*?\0)/).map((x) => x[0] === "\0" ? `<blockquote>\n<p>${x.slice(1, -1)}</p>\n</blockquote>` : safe(x).replace(/\n/g, "<br>\n")).join(""); };
 const now = () => new Date(Date.now() + (s.ahead ?? 0)).toISOString(), id = (p) => `${p}_${s.n = (s.n ?? 0) + 1}`;
 const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origin"), ...x], { encoding: "utf8" });
 const has = (p, file, line) => { const d = git("diff", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
@@ -37,6 +39,9 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   if (q.includes("viewer { pullRequests")) say({ viewer: { pullRequests: list(open.filter(isMine)) } });
   else if (q.includes("viewer { repositories(")) { const from = v.after ? +v.after : 0; say({ viewer: { repositories: { totalCount: repos.length, pageInfo: { hasNextPage: from + 100 < repos.length, endCursor: String(from + 100) }, nodes: repos.slice(from, from + 100).filter((r) => !s.foreign?.includes(r)).map((r) => ({ id: `ID:${r}`, nameWithOwner: r })) } } });
   } else if (q.includes("{ id nameWithOwner } }")) { const r = repos.find((r) => r.toLowerCase() === `${v.owner}/${v.name}`.toLowerCase()); if (!r) die("Could not resolve to a Repository"); say({ repository: { id: `ID:${r}`, nameWithOwner: r } });
+  } else if (q.includes("bodyHTML")) {
+    const all = s.prs.flatMap((p) => p.threads ?? []).flatMap((t) => t.comments.map((c, i) => ({ ...written(c), id: `C ${t.id} ${i}` }))); if (v.ids.length > 100) die("Too many"); const late = s.editedLate; if (late) { delete s.editedLate; save(); }
+    say({ nodes: v.ids.map((x) => { const c = all.find((c) => c.id === x); return c ? { id: x, bodyHTML: late ? "<p>Forged word</p>" : c.html ?? shown(c.body), lastEditedAt: late ? now() : c.lastEditedAt } : null; }) });
   } else if (q.includes("nodes(ids:")) {
     // Keeps when each repo's PRs were last seen to change, as GitHub does.
     const U = path.join(F, "updated.json"), was = fs.existsSync(U) ? JSON.parse(fs.readFileSync(U, "utf8")) : {}, ids = JSON.parse(/ids: (\[.*?\])\)/.exec(q)[1]).map((i) => i.slice(3)); if (ids.length > 100) die("at most 100");
