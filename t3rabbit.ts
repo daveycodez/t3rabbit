@@ -2227,14 +2227,18 @@ const setUpOneOf = (list: ReadonlyArray<string>) => {
 const OTHERS = "all other repos";
 /**
  * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
- * To find those, this tries every owner in the settings with every name there, and with some that aren't.
+ * To find those, this tries all that the settings name on them, and what a "*" can stand for: a name there, or one that isn't.
  */
 const reviewerLists = () => {
   const keys = Object.keys(REVIEWERS);
-  const parts = [...REVIEW, ...keys, "*/*"].map((entry) => entry.replace(/^!/, "").replaceAll("*", "any-other").split("/"));
-  const owners = [...new Set(parts.map(([owner]) => owner))];
-  const names = [...new Set(parts.map(([, name = "any-other"]) => name))];
-  const repos = owners.flatMap((owner) => names.map((name) => `${owner}/${name}`)).filter((repo) => has(REVIEW, repo));
+  // No name on GitHub has a "~".
+  const entries = [...REVIEW, ...keys, "*"].map((entry) => {
+    const [owner = "", name = "*"] = entry.replace(/^!/, "").split("/");
+    return { owner: owner.replaceAll("*", "~"), name: name.replaceAll("*", "~"), isAnyOwner: owner.includes("*") };
+  });
+  const names = new Set(entries.flatMap(({ name, isAnyOwner }) => (isAnyOwner ? [name] : [])));
+  const tried = new Set(entries.flatMap(({ owner, name }) => [name, ...names].map((one) => `${owner}/${one}`)));
+  const repos = [...tried].filter((repo) => has(REVIEW, repo));
   const used = new Set(repos.map((repo) => entryFor(keys, repo)));
   return [
     ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (used.has(repos) ? [{ repos, from }] : [])),
@@ -2242,10 +2246,10 @@ const reviewerLists = () => {
   ];
 };
 /** Says that a list has no model that can review, or takes that back. Each list has its own message, as T3 Code may not be able to tell about another. */
-const reportNoModel = (repos: string, details: ReadonlyArray<string>) =>
+const reportNoModel = (repos: string, details: ReadonlyArray<string>, lists = reviewerLists()) =>
   reportTrouble(
     `models/${encodeURIComponent(repos)}`,
-    reviewerLists().length === 1 ? NO_MODEL : `No model that can review PRs of ${repos} is set up in T3 Code.`,
+    lists.length === 1 ? NO_MODEL : `No model that can review PRs of ${repos} is set up in T3 Code.`,
     details,
     0,
   );
@@ -3679,7 +3683,7 @@ const checkT3 = Effect.fn(function* () {
         onFailure: ({ message }) => message,
       });
       if (typeof able === "string") unsure.push(able);
-      else if (able.models.length > 0 || (able.defaults.length > 0 && !able.none)) yield* reportNoModel(repos, []);
+      else if (able.models.length > 0 || (able.defaults.length > 0 && !able.none)) yield* reportNoModel(repos, [], lists);
       else if (able.unsure !== null) unsure.push(able.unsure);
       else {
         missing.push(repos);
@@ -3687,13 +3691,13 @@ const checkT3 = Effect.fn(function* () {
           setUpOneOf(from),
           ...(first !== undefined && from.some(isDefault) ? [`The default model now is ${nameOf(first.model)}, whose provider is off, signed out or not installed.`] : []),
           ...able.off.map(({ provider, project }) => `${provider} is off for the project ${project}.`),
-        ]);
+        ], lists);
       }
     }),
     { concurrency: "unbounded", discard: true },
   );
   // A list can be gone from the settings.
-  for (const repos of yield* listsWithoutModel) if (!lists.some((one) => one.repos === repos)) yield* reportNoModel(repos, []);
+  for (const repos of yield* listsWithoutModel) if (!lists.some((one) => one.repos === repos)) yield* reportNoModel(repos, [], lists);
   return { needs: { ...needs, ...(missing.length === 0 && unsure.length > 0 ? {} : { models: missing }) }, unsure: [...new Set(unsure)] };
 });
 

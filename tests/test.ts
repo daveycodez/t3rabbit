@@ -1145,10 +1145,17 @@ const scenarios: any[] = [
     ["nor one whose only repo is left out once more", '["*", "!other/*", "*/api", "!other/api"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', []],
     ["nor one whose only repo has a list of its own", '["*", "!other/*", "*/api"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] }, "other/api": { from: ["astra"] } }', []],
     ["but it does without that", '["*", "!other/*", "*/api"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', ["other/*"]],
+    ["and one beside a list for a repo with an odd name", '["me/*"]', '{ "me/*": { from: ["opus"] }, "me/any-other": { from: ["astra"] } }', ["me/*"]],
+    ["and one beside a list for an owner with an odd name", '["*"]', '{ "*": { from: ["opus"] }, "any-other/*": { from: ["astra"] } }', ["*"]],
     ["and one of a repo that is reviewed after all", '["*", "!other/*", "other/app"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', ["other/*"]],
   ] as const).map(([name, review, reviewers, lacks]) => test(`setup: ${name}`, { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), lacks.map((one) => `waiting: ${NO_MODEL.replace("PRs", `PRs of ${one}`)}`)), ...eq("on", welcomes().length, lacks.length === 0 ? 1 : 0)];
   }), both(setting("REVIEWERS", reviewers), (s) => s.replace('const REVIEW = ["*"];', `const REVIEW = ${review};`)))),
+  world("setup: many lists of reviewers are gone through fast", none, Effect.fn(function* () {
+    const at = Array.from({ length: 1000 }, (_, i) => `"o${i}/r${i}": { from: ["astra"] }`), source = fs.readFileSync(FILE, "utf8"), part = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to));
+    const lists = new Function(`const REVIEW = ["*"], REVIEWERS = { "*": { from: ["astra"] }, ${at.join()} }; ${stripTypeScriptTypes(part("const matches = ", "/** Whatever a reader") + part("const OTHERS = ", "/** Says that a list has no model"))}; return reviewerLists();`), began = performance.now(), found = lists().length, took = performance.now() - began;
+    yield* Effect.void; return [...eq("found", found, 1001), ...(took < 10_000 ? [] : [`took ${took} ms`])];
+  })),
   test("setup: the default model's provider is signed out, and another that no list needs can't be reached: it says so right away", { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, { ...OPENCODE, constraints: ["Timed out while checking OpenCode."] }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), [`waiting: ${NO_MODEL}`]), ...eq("nothing else", stored("t3rabbit/trouble/").length, 1)];
   }), setting("REVIEWERS", "{}")),
