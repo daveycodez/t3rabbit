@@ -1785,8 +1785,8 @@ const showPending = Effect.fn(function* (pr: Pr, says: string) {
 });
 /**
  * Shows how it went on a commit that has no status, if its check is pending. The watcher tries until that is there. If a
- * security review is still to come, it stays pending, and that one ends it. One that waits to be shown again isn't there, so
- * there is nothing to end.
+ * security review is still to come, it stays pending, and that one ends it. Where no check is pending, it only says why if
+ * the PR is open and something may be posted there.
  */
 const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "success" | "error" = "error") {
   const state = Option.getOrUndefined(yield* stateOf(pr.url).get);
@@ -1794,7 +1794,10 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
   if (its === undefined) return;
   // That review still goes on, and ends it later.
   if (says === CANT_RUN) return yield* showCheck(pr, is, says);
-  const isUp = (its.check === "" && is === "error") || (yield* isChecked(pr, is, says));
+  const isThere = is !== "error" || its.check.startsWith("pending");
+  const now = isThere ? undefined : Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
+  const isOff = now !== undefined && (!now.open || whyOff(pr, now) !== "");
+  const isUp = isOff || ((isThere || now !== undefined) && (yield* isChecked(pr, is, says)));
   // Until the next try, comments can be resolved and the repo can become public. So that one doesn't have the counts.
   const next = { is, says: is === "error" ? says : `Reviewed${is === "pending" ? `. ${STILL_OWED}` : ""}` };
   yield* note(pr.url, ({ pending = [], ...state }) => ({
@@ -1804,7 +1807,7 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
     pending: pending.flatMap((one) =>
       one.sha !== pr.sha ? [one]
       : !isUp ? [{ ...one, next, tries: one.tries + 1, notBefore: retryAt(one.tries + 1) }]
-      : is === "pending" || (says === CLOSED && state.owed?.sha === one.sha) ? [{ sha: one.sha, check: checkOf(is, says, pr.url), tries: 0, notBefore: 0 }]
+      : is === "pending" || (says === CLOSED && state.owed?.sha === one.sha) ? [{ sha: one.sha, check: isOff ? one.check : checkOf(is, says, pr.url), tries: 0, notBefore: 0 }]
       : [],
     ),
   }));
@@ -2054,7 +2057,9 @@ const showOwed = Effect.fn(function* (pr: Pr) {
   const next = state?.pending?.find(({ sha }) => sha === pr.sha)?.next;
   if (next?.is !== "pending") return;
   const now = Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
-  if (now?.open && now.sha === pr.sha && whyOff(pr, now) === "") yield* endCheck(pr, next.says, "pending");
+  if (!now?.open || now.sha !== pr.sha || whyOff(pr, now) !== "") return;
+  const by = Option.getOrUndefined(yield* Effect.option(askWhoGets(pr, now)));
+  if (by !== undefined && by.gets !== "none") yield* endCheck(pr, next.says, "pending");
 });
 /**
  * Says why a commit gets no review, or no more of it: on the commit, and in the PR's comment if that goes by this commit or
