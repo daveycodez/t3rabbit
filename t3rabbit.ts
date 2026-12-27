@@ -5007,6 +5007,11 @@ const look = Effect.fn(function* () {
         started++;
         going++;
       } else if (owed !== undefined) {
+        // What still has to get to GitHub is shown first, as nothing else shows it while this one goes on.
+        const left = Option.getOrUndefined(yield* stateOf(pr.url).get);
+        const waits = left?.pending?.find(({ sha, next }) => sha === pr.sha && next?.is === "pending")?.next;
+        if (pr.posts && left?.status?.failed !== undefined) yield* showStatus(pr);
+        if (pr.posts && waits !== undefined) yield* endCheck(pr, waits.says, waits.is);
         const key = `${pr.url}@${pr.sha}${ONLY_SECURITY}${owed.since}/${owed.tries} ${state.again ?? ""}`;
         yield* start(review, { ...pr, reviewer, shows: pr.posts, author: state.author ?? null, of: "security" }, { key, subject: pr.url });
         yield* noteStart({ ...pr, reviewer });
