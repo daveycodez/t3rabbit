@@ -5012,13 +5012,14 @@ const look = Effect.fn(function* () {
     const to = author?.threadId ?? null;
     const noted = Effect.map(stateOf(url).get, (state) => (Option.getOrUndefined(state)?.told ?? []).filter(({ about }) => about === message.about));
     const isIts = (one: typeof Told.Type) => one.for === (message.to ?? null);
-    // T3 Code may have opened a new thread and never said so. That can be archived by now, or have moved.
+    // T3 Code may have opened a new thread and never said so. That can be archived by now, or have moved, or have another
+    // title. Then it can still be the one that has the PR.
     let mayBeOpen = false;
     for (const one of yield* noted) {
       const { unsure } = one;
       if (one.threadId !== null || unsure === undefined) continue;
       const its = { ...message, to: one.for ?? undefined };
-      const looked = yield* Effect.forEach(all.called(one.title ?? ""), (places) =>
+      const looked = yield* Effect.forEach([...all.called(one.title ?? ""), ...(author === null ? [] : [[author]])], (places) =>
         Effect.map(
           Effect.forEach(places, (place) =>
             Effect.match(hasMessage(place, unsure, message.since), {
@@ -5038,7 +5039,7 @@ const look = Effect.fn(function* () {
         // It can take T3 Code a while. The message it was for comes back when that is over.
         if (looked.some(({ has }) => has.includes(null)) || (!isIts(one) && now - one.at < 5 * MINUTE)) mayBeOpen = true;
         else yield* noteTold(url, its, one, null);
-      }
+      } else if (looked.some(({ places, has }) => places.some((place, at) => isAt(place, author) && has[at] === null))) mayBeOpen = true;
     }
     if (mayBeOpen) continue;
     if (author === null && (yield* noted).some((one) => isIts(one) && isAt(one, author) && one.unsure === undefined && !one.isRefused)) {
@@ -5062,18 +5063,14 @@ const look = Effect.fn(function* () {
       const here = told.filter((one) => isAt(one, author));
       let isToo = here.some((one) => (one.isRefused ? isBarred : one.unsure === undefined));
       let waits = here.some(isActive);
-      // A new one can have another title by now. They are only opened on this computer.
-      for (const one of author === null ? [] : told.filter((one) => isAt(one, author) || (one.threadId === null && author.environment === undefined))) {
+      for (const one of author === null ? [] : here) {
         if (isToo || one.unsure === undefined || isActive(one)) continue;
         const has = yield* Effect.option(hasMessage(author!, one.unsure, message.since));
         const its = { ...message, to: one.for ?? undefined };
         // If its device doesn't say so now, a later look asks again.
         if (Option.isNone(has)) waits = true;
-        else if (has.value) {
-          isToo = true;
-          yield* noteTold(url, its, author!);
-          if (one.threadId === null) yield* noteTold(url, its, one);
-        } else if (one.threadId !== null) yield* noteTold(url, its, one, null);
+        else yield* noteTold(url, its, one, has.value ? {} : null);
+        isToo ||= Option.isSome(has) && has.value;
       }
       if (isToo) {
         yield* forget;
@@ -5160,8 +5157,8 @@ const look = Effect.fn(function* () {
     }
     const { failed: _, ...rest } = its;
     const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
-    // With the space, it isn't how the keys of later tries start.
-    const key = `${url}@${message.about}/${message.tries}${suffixOf(message) || " "}`;
+    // With the slash, it isn't how the keys of later tries start, or those of reports.
+    const key = `${url}@${message.about}/${message.tries}${suffixOf(message) || "/"}`;
     yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key, unsure: message.message.slice(0, 500) });
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key, subject: url });
     yield* forget;
