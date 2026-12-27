@@ -420,7 +420,7 @@ const START = new RegExp(
   "gu",
 );
 /** A sign of a name in a path. Brackets are part of it if they close in it. No text fits in two ways, as that takes forever. */
-const IN_NAME = String.raw`(?!&(?:quot|apos|[lg]t|#\w+);)[^\s\\/"'\x60<>|?:;,()[\]{}…]|(?<=\w)'(?=\w)|[[({][^\s()[\]{}]*(?:[\])}]|[^\S\n][^()[\]{}\n]*[\])}](?=[\\/]))`;
+const IN_NAME = String.raw`(?!&(?:quot|apos|[lg]t|#\w+);)[^\s\\/"'\x60<>|?:;,()[\]{}…]|(?<=\w)'(?=\w)|\([^\s()]*(?:\)|[^\S\n][^()\n]*\)(?=[\\/]))|[[{][^\s[\]{}]*(?:[\]}]|[^\S\n][^[\]{}\n]*[\]}](?=[\\/]))`;
 /** The rest of a path from there. */
 const restOf = (slash: string, escaped: string, first = "") => {
   const word = `(?:${IN_NAME}${escaped})+`;
@@ -431,12 +431,13 @@ const restOf = (slash: string, escaped: string, first = "") => {
   return new RegExp(`${first}(?:${spaced}${slash})*(?:${word})?`, "uy");
 };
 /** Any slash. A backslash before what no name starts with, such as a quote, isn't one. */
-const EITHER = String.raw`(?:\\?/|\\+(?=${IN_NAME}))+`;
+const EITHER = String.raw`(?:\\*/|\\+(?=${IN_NAME}))+`;
 const REST = {
   // A backslash there makes a sign part of a name, such as a space.
   unix: restOf(SLASH, String.raw`|\\[ ()&'[\]]`),
   windows: restOf(String.raw`[\\/]{1,2}`, ""),
-  both: restOf(EITHER, String.raw`|\\ `, `(?:${EITHER})?`),
+  // It only does that here where it can't be a slash.
+  both: restOf(EITHER, String.raw`|\\(?!${IN_NAME})[ ()&'[\]]`, `(?:${EITHER})?`),
 };
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
 /**
@@ -2196,7 +2197,7 @@ type Open = { readonly name: string; readonly comment: Comment | null; readonly 
 const review = workflow(
   "t3rabbit",
   {
-    version: 4,
+    version: 5,
     payload: Schema.Struct({
       ...Pr.fields,
       /** The thread that has the PR, if one was found. */
