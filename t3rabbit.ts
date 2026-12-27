@@ -298,6 +298,8 @@ const State = Schema.Struct({
   /** What the last review covered, and where the PR branched off then. */
   reviewed: Schema.optional(Schema.Struct({ sha: Schema.String, base: Schema.String })),
   secured: Schema.optional(Schema.Struct({ sha: Schema.String, base: Schema.String })),
+  /** The commits whose review got to its end, so that a request on GitHub gets none of them another one. */
+  finished: Schema.optional(Schema.Array(Schema.String)),
   /** The last commit that the full reviewer reviewed. All that was pushed up to there was by people who are trusted. */
   full: Schema.optional(Schema.String),
   /** Whether someone who wasn't trusted then has pushed to it, or GitHub couldn't say who did. That is still in there, so this stays. */
@@ -4184,6 +4186,10 @@ const review = workflow(
     }
     const went = left === 0 ? "nothing found" : left === found ? count(found, "finding") : `${count(found, "finding")}, ${left} open`;
     yield* title(`${label}: ${went}`);
+    // Last, as a review that breaks off before this has to be there for the next request.
+    if (pr.of === "push") {
+      yield* step("note that it is done", { returns: Schema.Void }, Effect.asVoid(note(pr.url, (state) => ({ ...state, finished: [...(state.finished ?? []).filter((sha) => sha !== pr.sha), pr.sha].slice(-100) }))));
+    }
     return { result: `${by}: ${went}.`, points: [...posted, ...kept], ...(noSecurity === null ? {} : { security: noSecurity }) };
   }),
 );
@@ -4597,7 +4603,10 @@ const askFor = Effect.fn(function* (link: string, ask: Pick<Ask, "id" | "from" |
     const { closed: _, ...state }: State = Option.getOrElse(last, () => ({ sha: "", ...(isUser ? {} : { isOthers: true, onlyAsked: Date.now() }) }));
     // Anyone can have GitHub ask as often as they like, so one of those is enough for each review.
     const isSame = (one: Ask) => one.id === ask.id || (ask.from === "request" && one.from === "request" && (one.run === undefined || one.sha === now.sha));
-    if (state.asks?.some(isSame)) return state;
+    if (state.asks?.some(isSame)) {
+      // One that still waits is for the newest commit then.
+      return { ...state, asks: state.asks.map((one) => (isSame(one) && one.run === undefined && one.sha !== now.sha ? { ...one, sha: now.sha, at: Date.now() } : one)) };
+    }
     return {
       ...state,
       ...(state.onlyAsked === undefined ? {} : { onlyAsked: Date.now() }),
@@ -4886,8 +4895,13 @@ const look = Effect.fn(function* () {
     // Read again now that it is known what goes on: a review can have been for some of them, and be over since.
     const latestState = state?.asks?.length ? Option.getOrUndefined(yield* stateOf(pr.url).get) : undefined;
     let asks = latestState?.asks ?? [];
+    // One of the two commits is older. If it is the one from the list, someone pushed since, and the next look knows more.
+    if (asks.some((ask) => ask.run === undefined && ask.sha !== pr.sha)) {
+      const head = yield* Effect.option(prNow(pr.url));
+      if (Option.isNone(head) || head.value.sha !== pr.sha) continue;
+    }
     // Anyone who can have GitHub ask can do so over and over. The commit doesn't get another review for that.
-    const isNeedless = (ask: Ask) => ask.run === undefined && ask.from === "request" && latestState?.reviewed?.sha === pr.sha;
+    const isNeedless = (ask: Ask) => ask.run === undefined && ask.from === "request" && latestState?.finished?.includes(pr.sha) === true;
     if (asks.some(isNeedless)) asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.filter((ask) => !isNeedless(ask))))?.asks ?? [];
     /** Whether it waits until nobody has pushed for a while. */
     const isPatient = ({ from, isRetry }: Ask) => from === "request" || isRetry === true;
