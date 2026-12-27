@@ -2017,11 +2017,14 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
  */
 const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, why: string, run?: string) {
   let isIts = false;
-  yield* setStatus(pr.url, (last, { owed }) => {
+  yield* setStatus(pr.url, (last, { owed, reviewed }) => {
     isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && (owed?.sha === pr.sha || isPending(last))))));
     // What it said first is why. That it can't run just now is no end yet.
     const isSaid = last?.is === "ended" && run !== undefined && last.endedBy === run && last.why !== CANT_RUN;
-    return isIts && !isSaid ? { ...last!, sha: pr.sha, is: "ended", why, endedBy: run } : last;
+    if (!isIts || isSaid) return last;
+    // A closed PR can be opened again, and only the security review is still to come. So that goes by how the PR is then.
+    const isOpenEnd = why === CLOSED && owed?.sha === pr.sha && reviewed?.sha === pr.sha;
+    return { ...last!, sha: pr.sha, ...(isOpenEnd ? { is: "reviewed", why: undefined, endedBy: undefined } : { is: "ended", why, endedBy: run }) };
   });
   yield* isIts ? showStatus(pr) : endCheck(pr, why);
 });
