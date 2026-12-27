@@ -219,6 +219,8 @@ const State = Schema.Struct({
   isOthers: Schema.optional(Schema.Boolean),
   /** A newer commit that waits for its review. */
   next: Schema.optional(Schema.Struct({ sha: Schema.String, since: Schema.Number })),
+  /** The last commit that got a check before its review began, which has to change even if the user can't put one for a while. */
+  checked: Schema.optional(Schema.String),
   /** The thread that had the PR last. */
   author: Schema.optional(Author),
   /** When the PR closed. Kept for a while, so that reopening it is not taken for a push. */
@@ -1526,10 +1528,10 @@ const TALK = `query($owner: String!, $name: String!, $number: Int!, $after: Stri
   } }
 }`;
 /**
- * Puts this in the PR's one comment, and returns its id if there is one. It looks for that first, so a try that was cut off halfway doesn't
- * add a second: by the id, or by the note at its end that the review which was posting it gave it. Any note of T3Rabbit does
- * if nothing is known of one, as after its repo got another name. Nothing else that it says is read. If there is none and
- * it may not post one, it does nothing.
+ * Puts this in the PR's one comment, and returns its id if there is one. It looks for that first, so a try that was cut off
+ * halfway doesn't add a second: by the id, or by the note at its end that the review which was posting it gave it. Any note
+ * of T3Rabbit does if nothing is known of one, as after its repo got another name. Nothing else that it says is read. If
+ * there is none and it may not post one, it does nothing.
  */
 const putComment = Effect.fn(function* (pr: Pr, { id, posting, run }: Status, says: string, mayPost: boolean) {
   const own = yield* pathsOf(pr.url);
@@ -1557,6 +1559,8 @@ const putComment = Effect.fn(function* (pr: Pr, { id, posting, run }: Status, sa
   } while (after !== null);
   const last = known ?? noted;
   if (last !== undefined) {
+    // The change gives it another note, so it is known by its id before that.
+    if (known === undefined) yield* note(pr.url, ({ status, ...state }) => (status === undefined ? state : { ...state, status: { ...status, id: last.id, posting: undefined } }));
     if (last.body.replace(MARK, "") !== words) yield* graphql("mutation($id: ID!, $body: String!) { updateIssueComment(input: { id: $id, body: $body }) { issueComment { id } } }", { id: last.id, body }, own);
     return last.id as string;
   }
@@ -1608,7 +1612,9 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found }: { r
       const { check, says, comment } = statusSays({ ...pr, isPrivate: now.isPrivate }, state, status, onPr, changed);
       const isSame = (now: Status) => contentOf(now) === contentOf(status);
       const last = `${check}: ${says}`;
-      const put = Effect.map(Effect.option(putCheck({ ...pr, sha: status.sha }, check, says, status.link)), (went) => pr.checks && Option.isSome(went));
+      // A review from before can have more in it than may be told now.
+      const link = changed ? pr.url : status.link;
+      const put = Effect.map(Effect.option(putCheck({ ...pr, sha: status.sha }, check, says, link)), (went) => pr.checks && Option.isSome(went));
       const lacksCheck = Effect.fail(new Error("GitHub didn't take the check."));
       if (!isAllowed) {
         // Nothing is posted there any more. Only a check from before doesn't stay pending, and tells nothing of the review.
@@ -3103,8 +3109,9 @@ const review = workflow(
           if (pr.shows) {
             yield* setStatus(pr.url, (last) => {
               if (last === undefined && pr.of === "replies") return undefined;
-              const { why: _, ...rest } = last ?? { by: [], securedBy: [], link: pr.url, loose: [] };
-              return { ...rest, loose: looseOf(pr, last), ...went, run: run.id, sha: pr.sha, is: "reviewed", isPrivate: pr.isPrivate };
+              const { why: _, ...rest } = last ?? { by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate };
+              const link = rest.isPrivate && !pr.isPrivate ? pr.url : rest.link;
+              return { ...rest, link, loose: looseOf(pr, last), ...went, run: run.id, sha: pr.sha, is: "reviewed", isPrivate: pr.isPrivate };
             });
           }
           const state = Option.getOrElse(yield* stateOf(pr.url).get, (): State => ({ sha: pr.sha }));
@@ -3303,7 +3310,7 @@ const review = workflow(
           "say who reviews",
           { returns: Schema.Void },
           Effect.gen(function* () {
-            yield* setStatus(pr.url, (last) => ({ id: last?.id, posting: last?.posting, run: run.id, sha: pr.sha, is: "reviewing", ...(pr.checks ? { check: STARTED } : {}), by: expected.map(nameOf), securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate }));
+            yield* setStatus(pr.url, (last, { checked }) => ({ id: last?.id, posting: last?.posting, run: run.id, sha: pr.sha, is: "reviewing", ...(pr.checks || checked === pr.sha ? { check: STARTED } : {}), by: expected.map(nameOf), securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate }));
             yield* showStatus(pr, { isReview: true, found: NOTHING_ON_PR });
           }),
         );
@@ -3821,7 +3828,7 @@ const refreshStatuses = Effect.fn(function* (open: ReadonlyMap<string, Effect.Su
   for (const { url, status } of its) {
     const seen = resolved.get(url) ?? status!.seen ?? "";
     if (status!.seen === seen || (yield* reviewOf(url))) continue;
-    const isEnd = status!.is === "ended";
+    const isEnd = status!.is === "ended" && status!.seen === undefined;
     const listed = open.get(url);
     if (listed !== undefined) {
       if (!listed.pr.posts) continue;
@@ -4007,7 +4014,8 @@ const look = Effect.fn(function* () {
       const run = yield* reviewOf(pr.url);
       if (state?.next?.sha !== pr.sha) {
         yield* change(pr.url, { next: { sha: pr.sha, since }, isOthers });
-        yield* showCheck(pr, "pending", run ? "Waits for the review before it" : "About to start");
+        const isUp = pr.checks && Option.isSome(yield* Effect.option(Effect.retry(putCheck(pr, "pending", run ? "Waits for the review before it" : "About to start"), { times: 2 })));
+        if (isUp) yield* change(pr.url, { checked: pr.sha });
       }
       if (run || !hasRoom(isOthers)) continue;
       pushed.push({ pr, latest, since });
