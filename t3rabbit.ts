@@ -2990,21 +2990,54 @@ const setUpOneOf = (list: ReadonlyArray<string>) => {
   return named.length === 0 ? "Choose a default model there." : `Set up one of these there: ${named.join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""}`;
 };
 const OTHERS = "all other repos";
-/** All that both of these entries can stand for, as entries: "*a*" and "*b*" have "*a*b*" and "*b*a*". */
-const inBoth = (a: string, b: string): ReadonlyArray<string> => {
-  // If one has all that the other can stand for, only the other matters.
-  if (matches(a, b)) return [b];
-  if (matches(b, a)) return [a];
-  if (a[0] !== "*" && b[0] === "*") return inBoth(b, a);
-  const without = () => [...inBoth(a.slice(1), b), ...(b === "" ? [] : inBoth(a, b.slice(1)).map((rest) => (b[0] === "*" ? rest : b[0] + rest)))];
-  // Where both have a "*", one of them ends first.
-  if (a[0] === "*") return [...new Set(b[0] === "*" ? without().map((rest) => `*${rest}`.replace(/^\*+/, "*")) : without())];
-  return a[0] === b[0] ? inBoth(a.slice(1), b.slice(1)).map((rest) => a[0] + rest) : [];
-};
-/** The same for repos, without what another one has too. */
-const reposInBoth = (a: string, b: string) => {
-  const all = inBoth(a, b).filter((one) => one.split("/").length === 2);
-  return all.filter((one) => !all.some((other) => other !== one && matches(other, one)));
+/**
+ * Every way that a repo can go by some settings: the last entry in each that matches it, if any does. All of `needed` have
+ * to have one without a "!". This goes through the names of repos sign by sign, and only keeps which entries still fit, and
+ * how far each is. So all names after which the same can follow are one, in whatever order they have what an entry asks for.
+ */
+const waysToMatch = (settings: ReadonlyArray<ReadonlyArray<string>>, needed: ReadonlyArray<number>) => {
+  const entries = settings.flatMap((list, setting) =>
+    list.map((entry) => ({ entry, setting, says: `${entry.replace(/^!/, "").replace(/\*+/g, "*").toLowerCase()}\n` })),
+  );
+  // A place is an entry and how far a name has come in it, as one number.
+  const size = Math.max(0, ...entries.map(({ says }) => says.length));
+  const entryAt = (place: number) => entries[Math.floor(place / size)]!;
+  const signAt = (place: number) => entryAt(place).says[place % size]!;
+  const settle = (places: ReadonlyArray<number>) => {
+    const all = [...new Set(places.flatMap((place) => (signAt(place) === "*" ? [place, place + 1] : [place])))].sort((a, b) => a - b);
+    // At a "*", what came before it no longer matters. If that is the last sign, neither do the entries before this one.
+    const from = new Map<unknown, number>();
+    for (const place of all) {
+      if (signAt(place) !== "*") continue;
+      from.set(entryAt(place), place);
+      if (signAt(place + 1) === "\n") from.set(entryAt(place).setting, place);
+    }
+    return all.filter((place) => place >= (from.get(entryAt(place)) ?? 0) && place >= (from.get(entryAt(place).setting) ?? 0));
+  };
+  const ways = new Map<string, ReadonlyArray<string | undefined>>();
+  const seen = new Set<string>();
+  // Nothing of the owner yet, some of it, nothing of the repo's name yet, and some of that.
+  const names = [{ places: settle(entries.map((_, which) => which * size)), part: 0 }];
+  for (const { places, part } of names) {
+    // Only many entries with several words each take that long. T3 Code stands still meanwhile, so what is left isn't looked at.
+    if (names.length > 50_000) break;
+    if (part === 3) {
+      const way = settings.map((_, setting) => places.map((place) => (signAt(place) === "\n" && entryAt(place).setting === setting ? entryAt(place).entry : undefined)).findLast((entry) => entry !== undefined));
+      if (needed.every((setting) => way[setting]?.startsWith("!") === false)) ways.set(JSON.stringify(way), way);
+    }
+    // No name on GitHub has a "~", so that is any sign that no entry has there.
+    const signs = new Set(["~", "/", ...places.map(signAt)]);
+    for (const sign of signs) {
+      if (sign === "*" || sign === "\n" || (sign === "/" && part !== 1)) continue;
+      const next = settle(places.flatMap((place) => (signAt(place) === "*" ? [place] : signAt(place) === sign ? [place + 1] : [])));
+      if (!needed.every((setting) => next.some((place) => entryAt(place).setting === setting && !entryAt(place).entry.startsWith("!")))) continue;
+      const nextPart = sign === "/" ? 2 : part % 2 === 0 ? part + 1 : part;
+      const key = `${nextPart} ${next.join()}`;
+      if (!seen.has(key)) names.push({ places: next, part: nextPart });
+      seen.add(key);
+    }
+  }
+  return [...ways.values()];
 };
 /** Whether a list of people has any that no later entry leaves out. "!t*" leaves out names, and not the team. */
 const hasAnyone = (list: ReadonlyArray<string>) =>
@@ -3014,21 +3047,14 @@ const hasAnyone = (list: ReadonlyArray<string>) =>
   });
 /**
  * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
- * To find those, this tries a repo for all entries of the settings that can share one. With `readers`, only those of repos
- * where `ALSO_REVIEW` has someone in `readOnly`.
+ * With `readers`, only those of repos where `ALSO_REVIEW` has someone in `readOnly`.
  */
 const reviewerLists = (role: "models" | "readers" = "models") => {
-  const keys = Object.keys(REVIEWERS);
-  let shared = ["*/*"];
-  for (const setting of [REVIEW, [...keys, "*"], ...(role === "readers" ? [Object.keys(ALSO_REVIEW)] : [])]) {
-    const entries = [...new Set(setting.map((entry) => entry.replace(/^!/, "").replace(/\*+/g, "*").toLowerCase()))];
-    shared = [...new Set(shared.flatMap((one) => entries.flatMap((other) => reposInBoth(one, other))))];
-  }
-  // No name on GitHub has a "~", so a later entry that has this repo has all that its "*" can stand for.
-  const repos = shared
-    .map((one) => one.replaceAll("*", "~"))
-    .filter((repo) => has(REVIEW, repo) && (role === "models" || hasAnyone(listsFor(repo).readOnly)));
-  const used = new Set(repos.map((repo) => entryFor(keys, repo)));
+  const settings = [REVIEW, Object.keys(REVIEWERS)];
+  const ways =
+    role === "models" ? waysToMatch(settings, [0])
+    : waysToMatch([...settings, Object.keys(ALSO_REVIEW)], [0, 2]).filter(([, , also]) => hasAnyone(ALSO_REVIEW[also!]!.readOnly ?? []));
+  const used = new Set(ways.map(([, list]) => (list?.startsWith("!") ? undefined : list)));
   return [
     ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (used.has(repos) ? [{ repos, from }] : [])),
     ...(used.has(undefined) ? [{ repos: OTHERS, from: ["default"] }] : []),

@@ -1451,11 +1451,16 @@ const scenarios: any[] = [
   ] as const).map(([name, review, reviewers, lacks]) => test(`setup: ${name}`, { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), lacks.map((one) => `waiting: ${NO_MODEL.replace("PRs", `PRs of ${one}`)}`)), ...eq("on", welcomes().length, lacks.length === 0 ? 1 : 0)];
   }), both(setting("REVIEWERS", reviewers), (s) => s.replace('const REVIEW = ["*"];', `const REVIEW = ${review};`)))),
-  world("setup: many lists of reviewers are gone through fast", none, Effect.fn(function* () {
-    const at = Array.from({ length: 1000 }, (_, i) => `"o${i}/r${i}": { from: ["astra"] }`), source = fs.readFileSync(FILE, "utf8"), part = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to));
-    const lists = new Function(`const REVIEW = ["*"], ALSO_REVIEW = {}, REVIEWERS = { "*": { from: ["astra"] }, ${at.join()} }; ${stripTypeScriptTypes(part("const matches = ", "/** Whatever a reader") + part("const OTHERS = ", "/** Says that a list has no model"))}; return reviewerLists();`), began = performance.now(), found = lists().length, took = performance.now() - began;
-    yield* Effect.void; return [...eq("found", found, 1001), ...(took < 10_000 ? [] : [`took ${took} ms`])];
-  })),
+  ...([
+    ["many", '["*"]', { "*": 0, ...Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`o${i}/r${i}`, 0])) }, "{}", "models", 1001],
+    // Each word can be before or in between the others.
+    ["with many words", '["acme/*-api-*-test-*-dev-*"]', { "acme/*-public-*-web-*-app-*": 0 }, '{ "acme/*-team-*-ts-*-qa-*": { readOnly: ["*"] } }', "readers", 2],
+    ["more than it can go through", '["*"]', { "*": 0, ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`*/*-a${i}-*-b${i}-*-c${i}-*`, 0])) }, "{}", "models", undefined],
+  ] as [string, string, object, string, string, number | undefined][]).map(([what, review, lists, others, role, count]) => world(`setup: lists of reviewers don't hold T3 Code up: ${what}`, none, Effect.fn(function* () {
+    const source = fs.readFileSync(FILE, "utf8"), part = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to)), its = Object.fromEntries(Object.keys(lists).map((key) => [key, { from: ["astra"] }]));
+    const find = new Function(`const REVIEW = ${review}, ALSO_REVIEW = ${others}, REVIEWERS = ${JSON.stringify(its)}; ${stripTypeScriptTypes(part("const matches = ", "/** Whatever a reader") + part("const isTeam = ", "/** Whether an entry of a list of people") + part("const OTHERS = ", "const listOfRepo = "))}; return reviewerLists("${role}");`), began = performance.now(), found = find().length, took = performance.now() - began;
+    yield* Effect.void; return [...(count === undefined ? [] : eq("found", found, count)), ...(took < 10_000 ? [] : [`took ${took} ms`])];
+  }))),
   test("setup: the default model's provider is signed out, and another that no list needs can't be reached: it says so right away", { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, { ...OPENCODE, constraints: ["Timed out while checking OpenCode."] }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), [`waiting: ${NO_MODEL}`]), ...eq("nothing else", stored("t3rabbit/trouble/").length, 1)];
   }), setting("REVIEWERS", "{}")),
