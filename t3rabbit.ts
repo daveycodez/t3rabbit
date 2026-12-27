@@ -2227,8 +2227,9 @@ const setUpOneOf = (list: ReadonlyArray<string>) => {
 const OTHERS = "all other repos";
 /** An owner or a repo's name that both of these can stand for, if there is one. No name on GitHub has a "~", so that is none in the settings. */
 const nameOfBoth = (a: string, b: string) => {
-  if (!a.includes("*")) return a;
-  if (!b.includes("*")) return b;
+  // If one has all that the other can stand for, only the other matters.
+  if (matches(a, b)) return b.replaceAll("*", "~");
+  if (matches(b, a)) return a.replaceAll("*", "~");
   const [one, other] = [a.split("*"), b.split("*")];
   const longer = (x = "", y = "") => (x.length > y.length ? x : y);
   return [longer(one[0], other[0]), ...one.slice(1, -1), ...other.slice(1, -1), longer(one.at(-1), other.at(-1))].join("~");
