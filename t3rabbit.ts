@@ -2295,12 +2295,17 @@ const queueOf = async (call: Tools, on: object, threadId: string) => {
 const messageIn = ({ threadId, environment }: Thread, messages: ReadonlyArray<string>, since: number) =>
   withTools(async (call) => {
     const on = environment == null ? {} : { environmentId: environment };
-    const queue = await queueOf(call, on, threadId);
-    const { items } = await call("t3_thread_read", { ...on, threadId, view: "messages", limit: 100, maxCharsPerItem: 1000 });
-    // An earlier review may have said the same. The minute is for a device whose clock is behind.
-    const got = [...queue, ...items.filter((item: any) => item.type === "user_message" && Date.parse(item.updatedAt) >= since - MINUTE)];
     // All are looked for in what was read once, as the next message can push one of them out.
-    return messages.find((message) => got.some(({ text }: any) => !!text?.startsWith(message.slice(0, 500)))) ?? null;
+    const firstIn = (got: ReadonlyArray<any>) => messages.find((message) => got.some(({ text }) => !!text?.startsWith(message.slice(0, 500)))) ?? null;
+    const queue = await queueOf(call, on, threadId);
+    const queued = firstIn(queue);
+    if (queued === messages[0]) return queued;
+    const read = await call("t3_thread_read", { ...on, threadId, view: "messages", limit: 100, maxCharsPerItem: 1000 }).catch((error: Error) => {
+      if (queued === null) throw error;
+      return { items: [] };
+    });
+    // An earlier review may have said the same. The minute is for a device whose clock is behind.
+    return firstIn([...queue, ...read.items.filter((item: any) => item.type === "user_message" && Date.parse(item.updatedAt) >= since - MINUTE)]);
   });
 const hasMessage = (thread: Thread, message: string, since: number) => Effect.map(messageIn(thread, [message], since), (it) => it !== null);
 
@@ -5041,17 +5046,18 @@ const look = Effect.fn(function* () {
     for (const one of yield* noted) {
       const { unsure } = one;
       if (one.threadId !== null || unsure === undefined) continue;
-      // The message to a thread that may have it already asks that itself, for both ways that it can have got there.
-      if (isIts(one) && author !== null && message.sent?.threadId === author.threadId) continue;
       const its = { ...message, to: one.for ?? undefined };
       const looked = yield* Effect.forEach(all.canBeNew(one.title, url, author), (places) =>
         Effect.map(
           Effect.forEach(places, (place) =>
-            Effect.match(hasMessage(place, unsure, message.since), {
-              onSuccess: (has): boolean | null => has,
-              // Null if its device doesn't say so now.
-              onFailure: (error) => (isNotFound(error, place.threadId) ? false : null),
-            }),
+            // The message to a thread that may have it already asks that itself, for both ways that it can have got there.
+            isIts(one) && isAt(place, author) && message.sent?.threadId === place.threadId
+              ? Effect.succeed(false)
+              : Effect.match(hasMessage(place, unsure, message.since), {
+                  onSuccess: (has): boolean | null => has,
+                  // Null if its device doesn't say so now.
+                  onFailure: (error) => (isNotFound(error, place.threadId) ? false : null),
+                }),
           ),
           (has) => ({ places, has }),
         ),
