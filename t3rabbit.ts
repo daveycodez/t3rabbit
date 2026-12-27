@@ -3709,12 +3709,14 @@ const needsOfGitHub = Effect.fn(function* (why: string) {
     onSuccess: (out) => ({ out, error: "" }),
     onFailure: ({ message }) => ({ out: "", error: message }),
   });
+  const lessAccess = `To allow less, make a fine-grained token at ${TOKENS} and give it to \`gh auth login --with-token\`. ${TOKEN_NEEDS}`;
+  const forSignIn = `Signing in with the browser lets \`gh\`, and every agent that uses it, read and change all your private repos. ${lessAccess}`;
   if (error.includes("spawn gh ENOENT")) {
-    return { gh: ["Get it from https://cli.github.com, then run `gh auth login`."] } as Needs;
+    return { gh: ["Get it from https://cli.github.com, then run `gh auth login`.", forSignIn] } as Needs;
   }
   if (/gh auth login|HTTP 401/.test(error)) {
     const fix = own === undefined ? "Run `gh auth login`." : `GitHub doesn't take the token in \`${own}\`. Put a new one there, or take it out and run \`gh auth login\`. Then restart T3 Code.`;
-    return { gh: [], "sign-in": [fix] } as Needs;
+    return { gh: [], "sign-in": [fix, forSignIn] } as Needs;
   }
   if (error !== "") return {} as Needs;
   const scopes = /^x-oauth-scopes:(.*)$/im.exec(out.split(/\r?\n\r?\n/)[0]!)?.[1]?.split(",").map((one) => one.trim());
@@ -3725,13 +3727,13 @@ const needsOfGitHub = Effect.fn(function* (why: string) {
   const forPrivate =
     own !== undefined ? `Put a fine-grained token in \`${own}\` that has access to them, from ${TOKENS}. ${TOKEN_NEEDS} Then restart T3 Code.`
     : scopes === undefined ? `Give the token that \`gh\` is signed in with access to them, or make a fine-grained one at ${TOKENS} and give it to \`gh auth login --with-token\`. ${TOKEN_NEEDS}`
-    : `Run \`gh auth refresh -h github.com -s repo\`. Then \`gh\`, and every agent that uses it, can read and change all your private repos. To allow less, make a fine-grained token at ${TOKENS} and give it to \`gh auth login --with-token\`. ${TOKEN_NEEDS}`;
+    : `Run \`gh auth refresh -h github.com -s repo\`. Then \`gh\`, and every agent that uses it, can read and change all your private repos. ${lessAccess}`;
   const isLockedOut = LOCKED_OUT.test(why);
   const forCompany = [
     own !== undefined
       ? `If you want reviews there, authorize the token in \`${own}\` for the organization, at https://github.com/settings/tokens. Or put one there that has nothing to do with it, and restart T3 Code.`
       : "If you want reviews there, run `gh auth login`, sign in with the browser, and authorize the organization.",
-    "Then `gh` can read and change its repos, and the models in `REVIEWERS` get to see the code of PRs there. To keep them from that, first add \"!its-name/*\" to `REVIEW`.",
+    "Then `gh`, and every agent that uses it, can read and change its repos, and the models in `REVIEWERS` and `SECURITY_REVIEWERS` get to see the code of PRs there. To keep them from that, first add \"!its-name/*\" to `REVIEW`.",
   ];
   return {
     gh: [],
