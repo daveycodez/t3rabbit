@@ -392,9 +392,9 @@ const prNow = (url: string) =>
  * tells its words from the agent's and the user's, and what a review has posted already when a step runs again. It also has the id of the computer it is from. Older ones don't.
  */
 const mark = (runId: string, what: string, computer: string) => `\n\n<!-- t3rabbit:${what}:${runId}:${computer} -->`;
-const MARK = /\n*<!-- t3rabbit:(\w+):([^\s:]+)(?::([\w-]+))? -->/;
-/** Only the note a comment ends with, on a line of its own, and not one it quotes. */
-const LAST_MARK = new RegExp(`\\n${MARK.source}\\s*$`);
+const MARK = /\n*<!-- t3rabbit:(\w+):([^\s:]+)(?::[\w-]+)? -->/;
+/** The computer in the note a comment ends with, on a line of its own. Not one it quotes. */
+const COMPUTER = /\n<!-- t3rabbit:\w+:[^\s:]+:([\w-]+) -->\s*$/;
 /** A model's name, from what T3 Code calls it: "GPT-6.3 Astra" for "gpt-6.3-astra", "Claude Opus 5.6" for "claude-opus-5-6". */
 const nameOf = ({ model }: { readonly model: { readonly model: string } }) =>
   model.model
@@ -436,12 +436,12 @@ const placeName = ({ path, from, to }: Place) => (to === null ? path : `${path}:
 const COMMENTS = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   viewer { id login }
   repository(owner: $owner, name: $name) { id pullRequest(number: $number) {
-    reviews(last: 100) { nodes { body createdAt state author { login } } }
+    reviews(last: 100) { nodes { body createdAt state author { login } lastEditedAt editor { login } } }
     reviewThreads(first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
         id isResolved path line startLine originalLine originalStartLine
-        comments(first: 100) { nodes { body url createdAt state author { login } } }
+        comments(first: 100) { nodes { body url createdAt state author { login } lastEditedAt editor { login } } }
       }
     }
   } }
@@ -456,7 +456,7 @@ const noticeOthers = Effect.fn(function* (repo: string, own: string, written: Re
   const reviewed = Option.getOrUndefined(yield* reviewedRepoOf(repo).get);
   if (reviewed === undefined || reviewed.warned) return;
   const isOther = ({ body, createdAt }: (typeof written)[number]) => {
-    const computer = LAST_MARK.exec(body)?.[3];
+    const computer = COMPUTER.exec(body)?.[1];
     return computer !== undefined && computer !== own && Date.parse(createdAt) > reviewed.since;
   };
   if (!written.some(isOther)) return;
@@ -487,10 +487,11 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
     const { reviews, reviewThreads: page } = repository.pullRequest;
     const isMine = (one: any) => one.author?.login === viewer.login && one.state !== "PENDING";
     computer = yield* computerIn(repository, viewer);
-    written.push(...reviews.nodes.filter(isMine));
+    // GitHub also counts it as an edit when a draft is submitted.
+    const isUnchanged = (one: any) => isMine(one) && (one.lastEditedAt === null || one.editor?.login === viewer.login);
+    written.push(...[...reviews.nodes, ...page.nodes.flatMap((thread: any) => thread.comments.nodes)].filter(isUnchanged));
     for (const thread of page.nodes) {
       const [first, ...rest] = thread.comments.nodes.filter(isMine);
-      written.push(...(first === undefined ? [] : [first, ...rest]));
       if (first === undefined || MARK.exec(first.body)?.[1] !== "comment") continue;
       const replies = rest.map((one: any) => {
         const its = MARK.exec(one.body);
