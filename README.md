@@ -103,8 +103,10 @@ Models are named without a version: `"opus"` is the newest Opus you have. T3Rabb
 These lists also decide who gets to see your code:
 
 - A plain name only runs on the provider that makes the model: Codex, Claude, or Antigravity for Gemini. So Opus runs on Claude, on any account you have there. For one account, or for any other provider, add its id in T3 Code: `"opus@claude-work"`, `"omlx/qwen4@opencode"`.
-- `"default"` is T3 Code's default model. It reviews when none of the others is set up. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. Take it out, and nothing that isn't on the list ever reviews.
+- `"default"` is T3 Code's default model. It reviews when none of the others is set up, or all of them are turned off for the project. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. If it fails, T3 Code's fallback model takes over, if you chose one. Take it out, and nothing that isn't on the list ever reviews.
 - With just one model on the list, no other takes over.
+- A provider that is turned off for a project (**Settings → Providers** in T3 Code, with the project selected) never reviews PRs of that project's repo, whoever opened them. If several projects have the repo, one that turns it off is enough. The next model on the list takes over. If none is left, there is no review, and T3 Code says so.
+- T3Rabbit goes by the projects on its own computer, and finds a project's repo by its git remotes. If you rename a repo on GitHub, change the remote too. What is turned off on a linked computer doesn't count.
 
 A reviewer reads code that others may have written, so it shouldn't run just anything. Most providers check that themselves. For those that don't, such as ones from the ACP Registry, T3 Code asks you first, and the review waits for your answer.
 
