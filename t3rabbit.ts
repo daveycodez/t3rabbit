@@ -59,7 +59,7 @@ const REVIEW_ON_COMMENT = ["*"];
 
 /**
  * Repos where a PR gets one review when someone asks you on GitHub to review it. A busy project can send many. A commit
- * that was reviewed already doesn't get another one this way, unless the PR has another base branch since.
+ * that was reviewed already doesn't get another one this way, whatever its base branch is by then.
  */
 const REVIEW_ON_REQUEST: Array<string> = [];
 
@@ -207,8 +207,6 @@ type Author = typeof Author.Type;
 const Pr = Schema.Struct({
   url: Schema.String,
   sha: Schema.String,
-  /** The branch it is to be merged into. */
-  base: Schema.String,
   repo: Schema.String,
   number: Schema.Number,
   title: Schema.String,
@@ -244,9 +242,8 @@ const Ask = Schema.Struct({
   to: Schema.optional(Schema.String),
   /** Since when it waits. */
   at: Schema.Number,
-  /** The commit that the PR was at then, and its base branch. A review of it that is going on already is for this too. */
+  /** The commit that the PR was at then. A review of it that is going on already is for this too. */
   sha: Schema.optional(Schema.String),
-  base: Schema.optional(Schema.String),
   /** The review that is for it, once that has started. */
   run: Schema.optional(Schema.String),
   /** Whether that has left its result. */
@@ -255,8 +252,6 @@ const Ask = Schema.Struct({
   isRetry: Schema.optional(Schema.Boolean),
 });
 type Ask = typeof Ask.Type;
-/** Whether someone asked for a review of just what the PR is now. */
-const isFor = (ask: Ask, { sha, base }: { readonly sha: string; readonly base: string }) => ask.sha === sha && ask.base === base;
 /** Whether it still waits as it did when these were read. */
 const isStill = (read: ReadonlyArray<Ask>, ask: Ask) => ask.run === undefined && read.some(({ id, at }) => id === ask.id && at === ask.at);
 
@@ -305,7 +300,7 @@ const State = Schema.Struct({
   /** What the last review covered, and where the PR branched off then. */
   reviewed: Schema.optional(Schema.Struct({ sha: Schema.String, base: Schema.String })),
   secured: Schema.optional(Schema.Struct({ sha: Schema.String, base: Schema.String })),
-  /** The commits whose review got to its end, each with the base branch then, so that a request on GitHub gets none of them another one. */
+  /** The commits whose review got to its end, so that a request on GitHub gets none of them another one. */
   finished: Schema.optional(Schema.Array(Schema.String)),
   /** The last commit that the full reviewer reviewed. All that was pushed up to there was by people who are trusted. */
   full: Schema.optional(Schema.String),
@@ -869,7 +864,7 @@ const postingFor = (permission: string) => (permission === "ADMIN" ? "POST_ON_MY
 const postsOn = (permission: string, repo: string) => has(POSTING[postingFor(permission)], repo);
 
 /** A draft review is left out until it is submitted, as it keeps its id then and would not show as new. */
-const PR_FIELDS = `url number title headRefOid baseRefName headRefName createdAt viewerDidAuthor
+const PR_FIELDS = `url number title headRefOid headRefName createdAt viewerDidAuthor
       headRepository { nameWithOwner }
       author { __typename login }
       baseRepository { nameWithOwner viewerPermission isPrivate }
@@ -914,7 +909,6 @@ const listedPr = (pr: any) => {
     pr: {
       url: pr.url,
       sha: pr.headRefOid,
-      base: pr.baseRefName,
       repo,
       number: pr.number,
       title: tidy(pr.title),
@@ -3179,12 +3173,8 @@ const linkTo = (pr: { readonly number: number; readonly url: string }) => `[PR $
 const checkOut = Effect.fn(function* (pr: Reviewing, runId: string) {
   const folder = runFolder(runId);
   const repo = repoFolder(pr.repo);
-  const files = { code: join(folder, "code"), diff: join(folder, "pr.diff"), base: "", into: "", gone: "", paths: [] as ReadonlyArray<string> };
-  // The PR can have got another base branch since someone asked for this. So those who ask while GitHub is asked aren't taken for the same.
-  const isIts = (ask: Ask) => ask.sha === pr.sha && (ask.run === runId || ask.run === undefined);
-  yield* changeAsks(pr.url, (asks) => asks.map((ask) => (isIts(ask) ? { ...ask, base: undefined } : ask)));
+  const files = { code: join(folder, "code"), diff: join(folder, "pr.diff"), base: "", gone: "", paths: [] as ReadonlyArray<string> };
   const now = yield* prNow(pr.url);
-  yield* changeAsks(pr.url, (asks) => asks.map((ask) => (isIts(ask) && ask.base === undefined ? { ...ask, base: now.base } : ask)));
   const gone = yield* whyNot(pr, now);
   if (gone !== "") return { ...files, gone };
 
@@ -3212,9 +3202,9 @@ const checkOut = Effect.fn(function* (pr: Reviewing, runId: string) {
   const base = yield* git(repo, ["merge-base", `refs/reviews/${pr.number}`, pr.sha]);
   const paths = [...pathsIn(diff), ...[...changedIn(diff).keys()].filter((path) => isInRepo(path) && tidy(path) !== path).slice(0, 1000)];
   yield* note(pr.url, (state) => ({ ...state, paths }));
-  return { ...files, base: base.trim(), into: now.base, paths };
+  return { ...files, base: base.trim(), paths };
 });
-const CheckedOut = Schema.Struct({ code: Schema.String, diff: Schema.String, base: Schema.String, into: Schema.String, gone: Schema.String, paths: Schema.Array(Schema.String) });
+const CheckedOut = Schema.Struct({ code: Schema.String, diff: Schema.String, base: Schema.String, gone: Schema.String, paths: Schema.Array(Schema.String) });
 const CLOSED = "The PR is no longer open.";
 const NOT_FOUND = "GitHub can't find it, or doesn't let your account see it.";
 const REPLACED = "A newer push replaced this one.";
@@ -4138,14 +4128,12 @@ const review = workflow(
     // For someone else's PR, a thread only hears of what isn't on GitHub, until that is dealt with. That a security review
     // failed isn't there either on a public repo.
     const isHidden = lacks !== "" && !pr.isPrivate;
-    /** Whether it did what someone asked for. If the PR changed while it went on, whoever asked since gets another one. */
-    const isDoneFor = (ask: Ask) => (ask.run === run.id || (ask.run === undefined && pr.of === "push")) && isFor(ask, { sha: pr.sha, base: files.into });
     const asked = yield* step(
       "who asked",
       { returns: Schema.Struct({ threads: Schema.Array(Schema.String), onGitHub: Schema.Boolean }) },
       // The watcher may not have seen those of the last seconds yet.
-      Effect.map(changeAsks(pr.url, (asks) => asks.map((ask) => (isDoneFor(ask) ? { ...ask, run: run.id, isTold: true } : ask))), (state) => {
-        const its = Option.match(state, { onNone: () => [], onSome: ({ asks = [] }) => asks.filter((ask) => ask.run === run.id && ask.isTold) });
+      Effect.map(changeAsks(pr.url, (asks) => asks.map((ask) => (ask.run === run.id || (ask.run === undefined && ask.sha === pr.sha && pr.of === "push") ? { ...ask, run: run.id, isTold: true } : ask))), (state) => {
+        const its = Option.match(state, { onNone: () => [], onSome: ({ asks = [] }) => asks.filter((ask) => ask.run === run.id) });
         return { threads: [...new Set(its.flatMap(({ to }) => (to === undefined ? [] : [to])))], onGitHub: its.some(({ from }) => from !== "command") };
       }),
     );
@@ -4202,7 +4190,7 @@ const review = workflow(
     yield* title(`${label}: ${went}`);
     // Last, as a review that breaks off before this has to be there for the next request.
     if (pr.of === "push") {
-      yield* step("note that it is done", { returns: Schema.Void }, Effect.asVoid(note(pr.url, (state) => ({ ...state, finished: [...new Set([...(state.finished ?? []), `${pr.sha} ${files.into}`])] }))));
+      yield* step("note that it is done", { returns: Schema.Void }, Effect.asVoid(note(pr.url, (state) => ({ ...state, finished: [...new Set([...(state.finished ?? []), pr.sha])] }))));
     }
     return { result: `${by}: ${went}.`, points: [...posted, ...kept], ...(noSecurity === null ? {} : { security: noSecurity }) };
   }),
@@ -4616,16 +4604,16 @@ const askFor = Effect.fn(function* (link: string, ask: Pick<Ask, "id" | "from" |
   yield* stateOf(`https://github.com/${now.repo}/pull/${link.split("/")[6]}`).update((last) => {
     const { closed: _, ...state }: State = Option.getOrElse(last, () => ({ sha: "", ...(isUser ? {} : { isOthers: true, onlyAsked: Date.now() }) }));
     // Anyone can have GitHub ask as often as they like, so one of those is enough for each review.
-    const isSame = (one: Ask) => one.id === ask.id || (ask.from === "request" && one.from === "request" && (one.run === undefined || isFor(one, now)));
+    const isSame = (one: Ask) => one.id === ask.id || (ask.from === "request" && one.from === "request" && (one.run === undefined || one.sha === now.sha));
     if (state.asks?.some(isSame)) {
-      // One that still waits is for what the PR is by now.
-      return { ...state, asks: state.asks.map((one) => (isSame(one) && one.run === undefined && !isFor(one, now) ? { ...one, sha: now.sha, base: now.base, at: Date.now() } : one)) };
+      // One that still waits is for the newest commit then.
+      return { ...state, asks: state.asks.map((one) => (isSame(one) && one.run === undefined && one.sha !== now.sha ? { ...one, sha: now.sha, at: Date.now() } : one)) };
     }
     return {
       ...state,
       ...(state.onlyAsked === undefined ? {} : { onlyAsked: Date.now() }),
       ...(isUser && !has(REVIEW, now.repo) ? { isFollowed: true } : {}),
-      asks: [...(state.asks ?? []), { ...ask, at: Date.now(), sha: now.sha, base: now.base }],
+      asks: [...(state.asks ?? []), { ...ask, at: Date.now(), sha: now.sha }],
     };
   });
   return "";
@@ -4911,16 +4899,16 @@ const look = Effect.fn(function* () {
     let asks = latestState?.asks ?? [];
     /** Whether it waits until nobody has pushed for a while. */
     const isPatient = ({ from, isRetry }: Ask) => from === "request" || isRetry === true;
-    const moved = asks.filter((ask) => ask.run === undefined && !isFor(ask, pr));
+    const moved = asks.filter((ask) => ask.run === undefined && ask.sha !== pr.sha);
     if (moved.length > 0) {
-      // Either the ask or the list is older. If it is the list, the PR changed since, and the next look knows more.
+      // Either the ask or the list is older. If it is the list, someone pushed since, and the next look knows more.
       const head = yield* Effect.option(prNow(pr.url));
-      if (Option.isNone(head) || head.value.sha !== pr.sha || head.value.base !== pr.base) continue;
+      if (Option.isNone(head) || head.value.sha !== pr.sha) continue;
       // One that came in the meantime can be for something newer.
-      asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.map((ask) => (isStill(moved, ask) ? { ...ask, sha: pr.sha, base: pr.base, ...(isPatient(ask) ? { at: now } : {}) } : ask))))?.asks ?? [];
+      asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.map((ask) => (isStill(moved, ask) ? { ...ask, sha: pr.sha, ...(isPatient(ask) ? { at: now } : {}) } : ask))))?.asks ?? [];
     }
     // Anyone who can have GitHub ask can do so over and over. The commit doesn't get another review for that.
-    const isNeedless = (ask: Ask) => ask.run === undefined && ask.from === "request" && isFor(ask, pr) && latestState?.finished?.includes(`${pr.sha} ${pr.base}`) === true;
+    const isNeedless = (ask: Ask) => ask.run === undefined && ask.from === "request" && ask.sha === pr.sha && latestState?.finished?.includes(pr.sha) === true;
     if (asks.some(isNeedless)) asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.filter((ask) => !isNeedless(ask))))?.asks ?? [];
     if (asks.some((ask) => ask.run !== undefined && ask.run !== run?.id)) {
       // Their review is over. It says so itself, but for one that came just too late for it, or if that was cut off.
@@ -4931,11 +4919,11 @@ const look = Effect.fn(function* () {
     }
     if (run !== undefined && isWhole(run.key, pr) && asks.some((ask) => ask.run === undefined)) {
       // A second one of the same commit would find the same.
-      yield* changeAsks(pr.url, (last) => last.map((ask) => (ask.run === undefined && isFor(ask, pr) ? { ...ask, run: run.id } : ask)));
+      yield* changeAsks(pr.url, (last) => last.map((ask) => (ask.run === undefined && ask.sha === pr.sha ? { ...ask, run: run.id } : ask)));
       asks = [];
     }
     const waiting = asks.filter((ask) => ask.run === undefined);
-    asks = waiting.filter((ask) => isFor(ask, pr));
+    asks = waiting.filter((ask) => ask.sha === pr.sha);
     /** Whether a review that someone asked for can start. */
     const isAsked = asks.length > 0 && run === undefined;
     /** Whether the settings don't matter to what goes on for it, as someone asked for that. */
