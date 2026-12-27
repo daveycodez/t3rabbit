@@ -1199,7 +1199,7 @@ const prNow = (url: string) =>
 /** What became of its repo that decides what may go on GitHub, or nothing. */
 const whatChanged = (pr: Pr, now: PrNow) =>
   // GitHub still finds it by its old name, but the lists may say something else of the new one.
-  now.repo.toLowerCase() !== repoOf(pr.url).toLowerCase() ? MOVED
+  now.repo !== repoOf(pr.url) ? MOVED
   : now.isPrivate !== pr.isPrivate || postsOn(now.permission, now.repo) !== pr.posts ? CHANGED
   : "";
 /** Why nothing is posted on a PR any more, in words that can be on its check, or nothing. */
@@ -1745,7 +1745,7 @@ const othersWithCheck = Effect.fn(function* ({ url, number, sha }: Pr) {
     const hasIt = [value.status, ...(value.pending ?? [])].some((one) => one?.sha === sha && one.check !== undefined);
     if (!hasIt || other === url || !other.endsWith(`/${number}`)) continue;
     const repo = yield* Effect.catch(Effect.map(prNow(other), (now) => now.repo), (error) => (error.message.includes("Could not resolve") ? Effect.succeed("") : Effect.fail(error)));
-    if (repo.toLowerCase() === repoOf(url).toLowerCase()) others.push(other);
+    if (repo === repoOf(url)) others.push(other);
   }
   return others;
 });
@@ -1758,9 +1758,10 @@ const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "er
   const others = yield* othersWithCheck(pr);
   yield* gh(`repos/${pr.repo}/statuses/${pr.sha}`, { state, context: NAME, description: description.slice(0, 140), target_url: link });
   for (const other of others) {
-    yield* note(other, ({ status, pending, ...last }) => ({
+    yield* note(other, ({ status, pending, next, ...last }) => ({
       ...last,
       stale: true,
+      next: next?.sha === pr.sha ? { ...next, failed: { tries: 0, notBefore: 0 } } : next,
       status: status?.sha === pr.sha ? { ...status, check: undefined } : status,
       pending: pending?.filter(({ sha }) => sha !== pr.sha),
     }));
@@ -3548,7 +3549,10 @@ const review = workflow(
           // The comment only changes once this is done, but it goes by this one now. The one of a push says who reviews first.
           if (pr.of !== "push") yield* setStatus(pr.url, (last) => last && { ...last, run: run.id });
           // The check of one that comes after the rest says already that it is to come.
-          if (pr.of !== "security") yield* showPending(pr, "Reviewing");
+          if (pr.of === "security") return;
+          // The checkout can take a while. If GitHub can't tell just now, it goes on saying that this one waits.
+          const now = Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
+          if (now !== undefined && whyOff(pr, now) === "") yield* showPending(pr, "Reviewing");
         }),
       );
     }
@@ -4694,7 +4698,7 @@ const resolvedOn = Effect.fn(function* (prs: ReadonlyArray<Pr>) {
 const unlisted = Effect.fn(function* (url: string) {
   const now = yield* prNow(url);
   const { repo, permission, isPrivate, sha, opener } = now;
-  const posts = repo.toLowerCase() === repoOf(url).toLowerCase() && postsOn(permission, repo);
+  const posts = repo === repoOf(url) && postsOn(permission, repo);
   const by = opener.isUser || opener.isBot ? {} : { by: opener.name };
   const pr: Pr = { url, sha, repo, number: Number(url.split("/")[6]), title: "", ...by, posts, checks: isPusher(permission), isPrivate };
   return { pr, now };
@@ -4815,7 +4819,7 @@ const end = Effect.fn(function* (url: string) {
 const close = Effect.fn(function* (url: string) {
   const is = yield* Effect.match(prNow(url), {
     // GitHub still finds one by the old name of its repo. It goes on under the new one.
-    onSuccess: ({ open, repo }) => (open && repo.toLowerCase() === repoOf(url).toLowerCase() ? "open" : "closed"),
+    onSuccess: ({ open, repo }) => (open && repo === repoOf(url) ? "open" : "closed"),
     // GitHub leaves out PRs that it can't show just then. One that is gone for good has nothing to show.
     onFailure: ({ message }) => (message.includes("Could not resolve") ? "gone" : "open"),
   });
@@ -4827,13 +4831,17 @@ const close = Effect.fn(function* (url: string) {
  * PR is open. If the check has no status, it only has to change here once the PR is opened again. So does one that was taken
  * over while the repo had another name.
  */
-const showsOwed = ({ status, pending, ...state }: State): State => {
+const showsOwed = ({ status, pending = [], stale, ...state }: State): State => {
   const { owed, closed } = state;
+  const isOpen = closed === undefined;
   const next = { is: "pending" as const, says: `Reviewed. ${STILL_OWED}` };
+  const wasTaken = isOpen && stale && owed !== undefined && status?.sha !== owed.sha && !pending.some(({ sha }) => sha === owed.sha);
+  const all = wasTaken ? [...pending, { sha: owed.sha, check: "", tries: 0, notBefore: 0 }] : pending;
   return {
     ...state,
-    status: status && (owed?.sha === status.sha || (closed === undefined && status.check === undefined)) ? { ...status, failed: { tries: 0, notBefore: 0 } } : status,
-    pending: closed === undefined ? pending?.map((one) => (one.sha === owed?.sha ? { ...one, next, tries: 0, notBefore: 0 } : one)) : pending,
+    stale: isOpen ? undefined : stale,
+    status: status && (owed?.sha === status.sha || (isOpen && status.check === undefined)) ? { ...status, failed: { tries: 0, notBefore: 0 } } : status,
+    pending: isOpen ? all.map((one) => (one.sha === owed?.sha ? { ...one, next, tries: 0, notBefore: 0 } : one)) : all,
   };
 };
 
@@ -4871,7 +4879,7 @@ const look = Effect.fn(function* () {
   const open = new Map(prs.map(({ pr }) => [pr.url, pr]));
   for (const [url, state] of states) {
     if (open.has(url)) {
-      if (state.closed !== undefined || state.stale) yield* note(url, ({ closed: _, stale: __, ...rest }) => showsOwed(rest));
+      if (state.closed !== undefined || state.stale) yield* note(url, ({ closed: _, ...rest }) => showsOwed(rest));
     } else if (state.closed === undefined) {
       // GitHub said that there is no such repo, or that the user can't see it any more. Or it has another name now: then a
       // check that is pending still has to end.

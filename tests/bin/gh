@@ -103,5 +103,5 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   const t = id("T"); (p.threads ??= []).push({ id: t, path: v.path, resolved: false, comments: [{ body: v.body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); if (s.whilePosting) { Object.assign(p, s.whilePosting); delete s.whilePosting; save(); } if (after) die("HTTP 502"); console.log(JSON.stringify({ node_id: `C ${t} 0` }));
 } else if (a[0] === "api") {
   if (s.noStatus) die("HTTP 403"); (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context, repo: a[1].split("/").slice(1, 3).join("/") }); save(); console.log("{}");
-} else if (a[0] === "repo" && a[1] === "clone") { free(); cp.execFileSync("/usr/bin/git", ["clone", "-q", "--no-checkout", path.join(F, "origin"), a[3]], { stdio: "inherit" });
+} else if (a[0] === "repo" && a[1] === "clone") { if (s.onClone) { Object.assign(s.prs[0], s.onClone); delete s.onClone; save(); } free(); cp.execFileSync("/usr/bin/git", ["clone", "-q", "--no-checkout", path.join(F, "origin"), a[3]], { stdio: "inherit" });
 } else die("unexpected gh " + a.join(" "));
