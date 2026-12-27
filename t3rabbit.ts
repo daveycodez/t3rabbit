@@ -3177,10 +3177,13 @@ const linkTo = (pr: { readonly number: number; readonly url: string }) => `[PR $
 const checkOut = Effect.fn(function* (pr: Reviewing, runId: string) {
   const folder = runFolder(runId);
   const repo = repoFolder(pr.repo);
-  const files = { code: join(folder, "code"), diff: join(folder, "pr.diff"), base: "", into: "", at: Date.now(), gone: "", paths: [] as ReadonlyArray<string> };
+  const files = { code: join(folder, "code"), diff: join(folder, "pr.diff"), base: "", into: "", gone: "", paths: [] as ReadonlyArray<string> };
+  const at = Date.now();
   const now = yield* prNow(pr.url);
   const gone = yield* whyNot(pr, now);
   if (gone !== "") return { ...files, gone };
+  // The PR can have got another base branch since someone asked for this. Whoever asks from here on goes by what it is then.
+  yield* changeAsks(pr.url, (asks) => asks.map((ask) => (ask.sha === pr.sha && (ask.run === runId || (ask.run === undefined && ask.at < at)) ? { ...ask, base: now.base } : ask)));
 
   yield* disk(() => rm(folder, { recursive: true, force: true }));
   yield* disk(() => mkdir(folder, { recursive: true }));
@@ -3208,7 +3211,7 @@ const checkOut = Effect.fn(function* (pr: Reviewing, runId: string) {
   yield* note(pr.url, (state) => ({ ...state, paths }));
   return { ...files, base: base.trim(), into: now.base, paths };
 });
-const CheckedOut = Schema.Struct({ code: Schema.String, diff: Schema.String, base: Schema.String, into: Schema.String, at: Schema.Number, gone: Schema.String, paths: Schema.Array(Schema.String) });
+const CheckedOut = Schema.Struct({ code: Schema.String, diff: Schema.String, base: Schema.String, into: Schema.String, gone: Schema.String, paths: Schema.Array(Schema.String) });
 const CLOSED = "The PR is no longer open.";
 const NOT_FOUND = "GitHub can't find it, or doesn't let your account see it.";
 const REPLACED = "A newer push replaced this one.";
@@ -4132,8 +4135,8 @@ const review = workflow(
     // For someone else's PR, a thread only hears of what isn't on GitHub, until that is dealt with. That a security review
     // failed isn't there either on a public repo.
     const isHidden = lacks !== "" && !pr.isPrivate;
-    /** Whether it did what someone asked for. If the PR got another base branch while it went on, whoever asked since gets another one. */
-    const isDoneFor = (ask: Ask) => (ask.run === run.id || (ask.run === undefined && ask.sha === pr.sha && pr.of === "push")) && (ask.base === files.into || ask.at < files.at);
+    /** Whether it did what someone asked for. If the PR changed while it went on, whoever asked since gets another one. */
+    const isDoneFor = (ask: Ask) => (ask.run === run.id || (ask.run === undefined && pr.of === "push")) && isFor(ask, { sha: pr.sha, base: files.into });
     const asked = yield* step(
       "who asked",
       { returns: Schema.Struct({ threads: Schema.Array(Schema.String), onGitHub: Schema.Boolean }) },
@@ -4903,20 +4906,20 @@ const look = Effect.fn(function* () {
     // Read again now that it is known what goes on: a review can have been for some of them, and be over since.
     const latestState = state?.asks?.length ? Option.getOrUndefined(yield* stateOf(pr.url).get) : undefined;
     let asks = latestState?.asks ?? [];
-    const hasMoved = (ask: Ask) => ask.run === undefined && !isFor(ask, pr);
-    // Either the ask or the list is older. If it is the list, the PR changed since, and the next look knows more.
-    if (asks.some(hasMoved)) {
-      const head = yield* Effect.option(prNow(pr.url));
-      if (Option.isNone(head) || head.value.sha !== pr.sha || head.value.base !== pr.base) continue;
-    }
-    // Anyone who can have GitHub ask can do so over and over. The commit doesn't get another review for that.
-    const isNeedless = (ask: Ask) => ask.run === undefined && ask.from === "request" && latestState?.finished?.includes(`${pr.sha} ${pr.base}`) === true;
-    if (asks.some(isNeedless)) asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.filter((ask) => !isNeedless(ask))))?.asks ?? [];
     /** Whether it waits until nobody has pushed for a while. */
     const isPatient = ({ from, isRetry }: Ask) => from === "request" || isRetry === true;
-    if (asks.some(hasMoved)) {
+    const moved = asks.filter((ask) => ask.run === undefined && !isFor(ask, pr));
+    if (moved.length > 0) {
+      // Either the ask or the list is older. If it is the list, the PR changed since, and the next look knows more.
+      const head = yield* Effect.option(prNow(pr.url));
+      if (Option.isNone(head) || head.value.sha !== pr.sha || head.value.base !== pr.base) continue;
+      // One that came in the meantime can be for something newer.
+      const hasMoved = (ask: Ask) => ask.run === undefined && moved.some(({ id, at }) => id === ask.id && at === ask.at);
       asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.map((ask) => (hasMoved(ask) ? { ...ask, sha: pr.sha, base: pr.base, ...(isPatient(ask) ? { at: now } : {}) } : ask))))?.asks ?? [];
     }
+    // Anyone who can have GitHub ask can do so over and over. The commit doesn't get another review for that.
+    const isNeedless = (ask: Ask) => ask.run === undefined && ask.from === "request" && isFor(ask, pr) && latestState?.finished?.includes(`${pr.sha} ${pr.base}`) === true;
+    if (asks.some(isNeedless)) asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.filter((ask) => !isNeedless(ask))))?.asks ?? [];
     if (asks.some((ask) => ask.run !== undefined && ask.run !== run?.id)) {
       // Their review is over. It says so itself, but for one that came just too late for it, or if that was cut off.
       const all = yield* runs({ workflow: review, keyPrefix: `${pr.url}@`, limit: 50 });
@@ -4926,7 +4929,7 @@ const look = Effect.fn(function* () {
     }
     if (run !== undefined && isWhole(run.key, pr) && asks.some((ask) => ask.run === undefined)) {
       // A second one of the same commit would find the same.
-      yield* changeAsks(pr.url, (last) => last.map((ask) => (ask.run === undefined ? { ...ask, run: run.id } : ask)));
+      yield* changeAsks(pr.url, (last) => last.map((ask) => (ask.run === undefined && isFor(ask, pr) ? { ...ask, run: run.id } : ask)));
       asks = [];
     }
     asks = asks.filter((ask) => ask.run === undefined);
