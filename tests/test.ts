@@ -188,6 +188,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     if (name === "t3_environment_links") { const s = read(); out = s.linksDown ? { isError: true, content: [{ type: "text", text: "can't list devices" }] } : { structuredContent: { environmentId: "home", links: s.devices ?? [] } }; }
     else if (name === "orchestrator_capabilities") out = read().modelsDown || (a.refresh && read().refreshDown) ? { isError: true, content: [{ type: "text", text: "unable to read settings" }] } : { structuredContent: capabilities(a) };
     else if (a.environmentId !== undefined && ((read().readsDown && name === "t3_thread_read") || read().devices?.some((d: any) => d.environmentId === a.environmentId && d.status === "unreachable"))) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
+    else if (name === "t3_thread_read" && a.threadId.startsWith("thread-") && read().failure) out = { structuredContent: { thread: { threadId: a.threadId, status: "failed", ...read().failure }, items: [], recentRuns: [] } };
     else if (name === "t3_thread_read" && all !== undefined) { const at = all.find((t: any) => t.threadId === a.threadId); out = read().lost?.includes(a.threadId) ? { isError: true, content: [{ type: "text", text: '{"code":"thread_not_found"}' }] } : { structuredContent: { thread: (({ waitingForInput, ...one }: any) => ({ status: "completed", pendingRequestCount: waitingForInput ? 1 : 0, ...one }))(at ?? { model: read().defaultModel }), items: read().items ?? [], recentRuns: [...(read().queue?.[a.threadId] ?? []).map(([runId]: string[]) => ({ runId, status: "queued" })).reverse(), ...(read().runs?.[a.threadId] ?? [])].slice(0, a.runLimit ?? 10) } }; }
     else if (all === undefined) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
     else if (name === "t3_thread_wait") { const s = read(); let runId = a.runId; while (s.continues?.[runId]) runId = s.continues[runId]; const queued = s.queue?.[a.threadId]?.some(([id]: string[]) => id === runId), run = s.runs?.[a.threadId]?.find((r: any) => r.runId === runId), status = queued ? "queued" : run?.status ?? "cancelled"; out = s.noRun?.includes(a.runId) ? { isError: true, content: [{ type: "text", text: '{"code":"run_not_found"}' }] } : { structuredContent: { threadId: a.threadId, runId, status, timedOut: ["queued", "preparing", "starting", "running", "waiting"].includes(status) || (a.untilDelegatedWorkSettled === true && (s.helping === true || s.helping?.includes?.(a.runId) === true)) } }; }
@@ -274,7 +275,7 @@ const said2 = (w: any, name: string) => w.turns.filter((t: any) => stepOf(t) ===
 const sleeps = (name: string) => until(() => runsOf()[0]?.detail === `sleep ${name}: wait`);
 /** A push to a PR that no thread has, until a new one would have been opened and is done. */
 const opens = Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); for (const ms of [61_000, 12 * 60_000, 20 * 60_000]) { const back = later(ms); yield* go(w, wf, 2); back(); } });
-const isNews = (t: any) => t.prompt.includes("Started reviewing ");
+const isNews = (t: any) => /Started reviewing |has started reviewing |\n\nEvery reviewer is out of usage\./.test(t.prompt);
 const news = (w: any) => w.turns.filter(isNews).map((t: any) => `${t.prompt}@${t.thread}`);
 const said = (w: any, name = "tell") => w.turns.filter((t: any) => stepOf(t) === name && !isNews(t)).map((t: any) => t.prompt as string);
 const mark = /\n\n<!-- t3rabbit:\w+:\S+ -->$/;
@@ -442,6 +443,24 @@ const PATHS: [string, string?][] = [
 ];
 // ---- the one comment that says how a PR stands
 /** The comments on the PR itself, and all that they ever said, one after the other. */
+// ---- Reviewers that are out of usage
+/** So many minutes from now, as T3 Code gives a time, and as T3Rabbit says it. */
+const inMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+const timeSaid = (iso: string) => { const at = new Date(Math.round(Date.parse(iso) / 60_000) * 60_000), day = (one: Date) => one.toDateString(); return `${day(at) === day(new Date(Date.now())) ? "" : `on ${at.toLocaleString("en-US", { month: "short", day: "numeric" })} `}at ${at.toLocaleString("en-US", { hour: "numeric", minute: "2-digit", timeZoneName: "short" }).replace(/\s/g, " ")}`; };
+/** A window of a provider's usage that is full until then. */
+const full = (resetsAt?: string, more = {}) => ({ id: "primary", kind: "session", label: "secret-label", usedPercent: 100, ...(resetsAt === undefined ? {} : { resetsAt }), ...more });
+/** All three reviewers are out: Astra is back first, or whichever has the least minutes. */
+const allOut = (codex = 60, claude = 180, antigravity = 120) => ({ codex: [full(inMinutes(codex))], claudeAgent: [full(inMinutes(claude), { id: "five_hour" })], antigravity: [full(inMinutes(antigravity), { id: "gemini-5h" })] });
+const OUT_OF = "Every reviewer is out of usage.", RUNS = (iso: string, who = "GPT-6.3 Astra") => `${OUT_OF} The review runs ${timeSaid(iso)}, when ${who} is back.`;
+const WAITS = (says: string) => `${SIGN}${L7}\n\n${says}@T-author`, BACK = (who = "GPT-6.3 Astra") => `> **T3Rabbit**\n\n${who} is back and has started reviewing ${L7}.@T-author`;
+/** How many minutes the reviews were to wait, each time that they did. */
+const naps = () => sql("SELECT result_json AS r FROM workflow_steps WHERE name LIKE '%: failed%' AND ended_at IS NOT NULL ORDER BY started_at, rowid").map(({ r }: any) => Math.round(JSON.parse(r) / 6000) / 10);
+/** Until so many reviewers have failed, and the next one has its turn if there is one. */
+const haveFailed = (many: number) => until(() => sql("SELECT count(*) AS n FROM workflow_steps WHERE name LIKE '%: after %' AND ended_at IS NOT NULL")[0].n >= many);
+/** Until the first review sleeps, whatever the step is called, at least so many of these. */
+const napsAre = (many: number) => until(() => naps().length >= many && /^sleep /.test(runsOf()[0]?.detail ?? ""));
+/** Waits until a reviewer that is back has gone on for a minute, `ms` from now, and all that follows. */
+const comesBack = Effect.fn(function* (w: any, wf: any, minutes: number, of = 0) { let back = later(minutes * 60_000); yield* until(() => /is one back\?/.test(runsOf()[of]?.detail ?? "") || sql("SELECT count(*) AS n FROM workflow_steps WHERE name LIKE '%: is one back?' AND ended_at IS NULL")[0].n > 0); back(); back = later((minutes + 1.2) * 60_000); yield* until(over); yield* go(w, wf, 2); back(); });
 const talk = (i = 0): string[] => (pr(i).talk ?? []).map((c: any) => c.body.replace(mark, "")), talked = (): string[] => (read().talked ?? []).map((body: string) => body.replace(mark, ""));
 /** As if what it says didn't get to GitHub. */
 const unseen = () => sql("UPDATE workflow_store SET value_json = json_remove(value_json, '$.status.seen') WHERE key LIKE 't3rabbit/pr/%'");
@@ -811,6 +830,88 @@ const scenarios: any[] = [
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); yield* tick2(w, wf); const early = runsOf("t3rabbit-warning").length; let back = later(31 * 60_000); yield* tick2(w, wf); yield* until(() => /stuck/.test(runsOf("t3rabbit-warning")[0]?.title)); yield* tick2(w, wf); const warned = runsOf("t3rabbit-warning"), check = checks().at(-1); yield* sleeps("review 2"); edit((s) => { s.works = true; }); back(); back = later(3 * 60 * 60_000); yield* until(() => runsOf()[0].status === "completed", 60_000); yield* tick2(w, wf); back(); yield* until(() => said(w).length === 1);
     return [...eq("early", early, 0), ...eq("warned", warned.length, 1), ...has("title", warned[0]?.title ?? "", "PR reviews are stuck"), ...eq("check", check, "error: The review can't run just now. It is tried again."), ...eq("then", checks().at(-1), "success: Nothing left to fix"), ...eq("forgotten", stored("t3rabbit/stuck"), []), ...eq("told", said(w).length, 1)];
   })),
+  // ---- all reviewers are out of usage
+  test("out of usage, all of them: the check, the comment, the thread and T3 Code say when the first is back, and it runs then", () => ({ usage: allOut(40) }), () => ({ review: () => read().works ? rev2([]) : LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const { usage } = read(), says = RUNS(usage.codex[0].resetsAt); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* napsAre(1); yield* tick2(w, wf); yield* until(() => news(w).length > 0 && warnings()[0]?.startsWith("waiting") === true);
+    const first1 = [checks(sha).at(-1), talk()[0]?.split("\n")[2], warnings(), news(w)], tried = models(w); let back = later(31 * 60_000); yield* napsAre(2); yield* tick2(w, wf); back(); back = later(35 * 60_000); yield* tick2(w, wf); const still = [checks(sha).at(-1), warnings(), news(w).length, models(w).length]; back();
+    edit((s) => { s.works = true; }); yield* comesBack(w, wf, 41.5);
+    const everything = hub() + JSON.stringify(["workflow_store", "workflow_runs", "workflow_steps", "workflow_waits"].map((table) => sql(`SELECT * FROM ${table}`)));
+    return [...eq("said", first1, [`pending: ${says}`, `${short(sha)}: ${says}`, [`waiting: ${says}`], [WAITS(says)]]), ...eq("tried", tried, ["review: gpt-6.3-astra", "review 2: gemini-4-neon", "review 3: claude-opus-5-6"]), ...eq("still", still, [`pending: ${says}`, [`waiting: ${says}`], 1, 3]),
+      ...eq("naps, the last one until a minute after that time", naps().map((one: number, i: number) => i === 0 ? one : one > 8 && one <= 10), [30, true]), ...eq("never red", checks(sha).filter((one: string) => one.startsWith("error")), []), ...eq("news", news(w), [WAITS(says), BACK()]), ...eq("models", models(w).slice(3), ["review 4: gpt-6.3-astra"]),
+      ...eq("then", [checks(sha).slice(-2), talk()[0]?.split("\n")[2], warnings()], [["pending: Reviewing", "success: Nothing left to fix"], `Reviewed ${short(sha)}: nothing left to fix.`, [`cancelled: ${says}`]]), ...eq("said once", said(w).length, 1), ...eq("forgotten", stored("t3rabbit/stuck"), []), ...["secret-", "secret.dev"].flatMap((one) => eq(`no ${one}`, everything.includes(one), false))];
+  })),
+  ...([["Claude", [300, 45, 200], "Claude Opus 5.6"], ["Antigravity", [6000, 9000, 50], NEON]] as const).map(([which, minutes, who]) => test(`out of usage, all of them: it goes by the first that is back, here ${which}`, () => ({ usage: allOut(...minutes) }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const { usage } = read(), says = RUNS(usage[which === "Claude" ? "claudeAgent" : "antigravity"][0].resetsAt, who); yield* on(w, wf); push(); yield* tick2(w, wf); yield* napsAre(1); return eq("check", checks().at(-1), `pending: ${says}`);
+  }))),
+  test("out of usage, all of them, for days: it says the day too", () => ({ usage: allOut(3 * 1440, 5 * 1440, 4 * 1440) }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* napsAre(1); const check = checks().at(-1) ?? ""; return [...eq("check", check, `pending: ${RUNS(read().usage.codex[0].resetsAt)}`), ...eq("day and zone", /runs on [A-Z][a-z]{2} \d+ at \d+:\d\d [AP]M \S+, when /.test(check), true)];
+  })),
+  test("out of usage, all of them, and still so at that time: it says the new one, and its thread hears once that it waits and once that it goes on", () => ({ usage: allOut(20) }), () => ({ review: () => read().works ? rev2([]) : LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const says = RUNS(read().usage.codex[0].resetsAt); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* napsAre(1); yield* tick2(w, wf); yield* until(() => warnings()[0]?.startsWith("waiting") === true); const usage = allOut(95), next = RUNS(usage.codex![0]!.resetsAt!); edit((s) => { s.usage = usage; });
+    let back = later(21.5 * 60_000); yield* haveFailed(6); back(); back = later(23 * 60_000); yield* napsAre(2); yield* tick2(w, wf); yield* until(() => warnings()[1]?.startsWith("waiting") === true); const second = [checks(sha).at(-1), talk()[0]?.split("\n")[2], warnings(), news(w)]; back(); edit((s) => { s.works = true; s.usage = {}; }); yield* comesBack(w, wf, 97);
+    return [...eq("second", second, [`pending: ${next}`, `${short(sha)}: ${next}`, [`cancelled: ${says}`, `waiting: ${next}`], [WAITS(says)]]), ...eq("news", news(w), [WAITS(says), BACK()]), ...eq("check", checks(sha).at(-1), "success: Nothing left to fix")];
+  })),
+  test("out of usage, all of them, and it is back sooner: the next look at it starts the review", () => ({ usage: allOut(300, 400, 500) }), () => ({ review: () => read().works ? rev2([]) : LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* napsAre(1); let back = later(31 * 60_000); yield* napsAre(2); const looked = models(w).length; back(); edit((s) => { s.works = true; s.usage.antigravity = [{ ...s.usage.antigravity[0], usedPercent: 3 }]; }); yield* comesBack(w, wf, 62);
+    return [...eq("no reviewer for a look", looked, 3), ...eq("then", models(w).slice(3), ["review 4: gpt-6.3-astra"]), ...eq("check", checks().at(-1), "success: Nothing left to fix"), ...eq("news", news(w).length, 2)];
+  })),
+  test("out of usage, all of them, and a new push comes: it takes the place of the one that waits, whose thread doesn't hear that it goes on", () => ({ usage: allOut() }), () => ({ review: () => read().works ? rev2([]) : LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const says = RUNS(read().usage.codex[0].resetsAt); yield* on(w, wf); const old = push(); yield* tick2(w, wf); yield* napsAre(1); yield* until(() => news(w).length === 1); edit((s) => { s.works = true; s.usage = {}; }); const sha = push(); yield* go(w, wf, 3); const early = [runsOf().map((r: any) => r.status), checks(old).at(-1), checks(sha).at(-1)]; const back = later(70 * 60_000); yield* go(w, wf, 2); back();
+    return [...eq("right away", early, [["cancelled", "completed"], "error: A newer push replaced this one.", "success: Nothing left to fix"]), ...eq("news", news(w), [WAITS(says)]), ...eq("warning", warnings().every((one: string) => one.startsWith("cancelled")), true)];
+  })),
+  test("out of usage, all of them, and nobody knows until when: they are tried after 5 minutes, twice, and then every hour", { usage: { codex: [full()], claudeAgent: [full(undefined, { id: "five_hour" })], antigravity: [full(undefined, { id: "gemini-5h" })] } }, () => ({ review: () => read().works ? rev2([]) : LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const says = `${OUT_OF} The review is tried again.`; yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* sleeps("review"); let gone = 0; for (const [i, minutes] of [[2, 5.1], [3, 11.3], [4, 72.5]] as const) { const back = later((gone = minutes) * 60_000); yield* haveFailed(3 * i); back(); const b2 = later((gone += 1.1) * 60_000); yield* sleeps(`review ${i}`); yield* tick2(w, wf); b2(); }
+    yield* until(() => warnings()[0]?.startsWith("waiting") === true); const all = [checks(sha).at(-1), talk()[0]?.split("\n")[2], warnings(), news(w)]; edit((s) => { s.works = true; }); yield* comesBack(w, wf, 135);
+    return [...eq("naps", naps().map(Math.round), [5, 5, 60, 60]), ...eq("said", all, [`pending: ${says}`, `${short(sha)}: ${says}`, [`waiting: ${says}`], [WAITS(says)]]), ...eq("news", news(w), [WAITS(says), BACK()]), ...eq("never red", checks(sha).filter((one: string) => one.startsWith("error")), [])];
+  })),
+  test("a reviewer that fails for another reason is tried after 5 minutes, twice, and then every hour", {}, () => ({ review: { ending: "failed", detail: "it crashed" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); for (const [i, minutes] of [[2, 5.2], [3, 10.4], [4, 70.6]] as const) { const back = later(minutes * 60_000); yield* sleeps(`review ${i}`); back(); }
+    return [...eq("naps", naps().map(Math.round), [5, 5, 60, 60]), ...eq("news", news(w), [])];
+  })),
+  test("out of usage, by what T3 Code says of the threads that failed, where it can't read the usage", () => ({ failure: { lastErrorClass: "usage_limit", usageLimitResetAt: inMinutes(40) } }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* napsAre(1); return eq("check", checks().at(-1), `pending: ${RUNS(read().failure.usageLimitResetAt)}`);
+  })),
+  ...([["one of them failed for another reason", () => ({ usage: { ...allOut(), claudeAgent: [] } }), {}], ["T3 Code can't tell about another one", () => ({ usage: allOut(), providers: [CODEX, CLAUDE, { ...ANTIGRAVITY, constraints: ["Timed out while checking Antigravity."] }] }), {}]] as const).map(([what, setup]) => test(`some are out of usage, but ${what}: it is tried again as before`, setup, () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); return [...eq("check", checks().at(-1), "pending: Reviewing"), ...eq("nap", naps().map(Math.round), [5]), ...eq("news", news(w), [])];
+  }))),
+  test("out of usage, all that could read a reply: that news doesn't take back a message with findings that is still in the queue", () => ({ usage: allOut() }), () => ({ review: rev2([A]), replies: LIMIT, tell: { reply: "", held: () => read().busy } }), Effect.fn(function* (w: any, wf: any) {
+    const says = RUNS(read().usage.codex[0].resetsAt); edit((s) => { s.busy = true; }); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 1); const { key } = w.turns.at(-1); edit((s) => { s.queue = { "T-author": [[key, "x"]] }; });
+    reply(0, "No"); yield* tick2(w, wf); yield* until(() => runsOf("t3rabbit-message")[1]?.status === "skipped"); const found = runsOf("t3rabbit-message")[0]?.status, check = checks(sha).at(-1); edit((s) => { s.busy = false; });
+    return [...eq("news", news(w), [WAITS(says)]), ...eq("the findings", found, "waiting"), ...eq("check", check, `pending: ${says}`), ...has("the comment still has what is open", talk()[0] ?? "", "- **Open:** [T]")];
+  })),
+  test("one reviewer is out of usage and the next takes over: nobody hears of it", () => ({ usage: { codex: [full(inMinutes(60))] } }), () => ({ review: limited(/astra/, rev2([])) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("news", news(w), []), ...eq("warnings", warnings(), []), ...eq("checks", checks().filter((one: string) => one.includes("usage")), []), ...eq("check", checks().at(-1), "success: Nothing left to fix")];
+  })),
+  test("out of usage, all of them, on a PR without a thread: it gets no new one for that", () => ({ usage: allOut(), threads: [] }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const says = RUNS(read().usage.codex[0].resetsAt); yield* on(w, wf); push(); yield* tick2(w, wf); let back = later(61_000); yield* tick2(w, wf); yield* napsAre(1); back(); back = later(25 * 60_000); yield* tick2(w, wf); back(); return [...eq("check", checks().at(-1), `pending: ${says}`), ...eq("news", news(w), []), ...eq("opened", opened(), [])];
+  })),
+  // Each is how full Claude's windows are, by minutes until they reset, and when Opus is back by that. Without one, it isn't out.
+  ...([
+    ["several windows: the last one that is full", [["five_hour", 30], ["seven_day", 90], ["monthly", 200, { usedPercent: 99 }]], 90],
+    ["a window for another model", [["seven_day_sonnet", 500], ["five_hour", 30]], 30], ["a window for this model", [["seven_day_opus", 500], ["five_hour", 30]], 500],
+    ["a window that lists other models", [["x", 500, { modelIds: ["claude-sonnet-5-6"] }], ["five_hour", 30]], 30], ["one that goes on for money", [["five_hour", 30, { overageAllowed: true }]], undefined],
+    ["the most to pay on top of the plan", [["five_hour", 30], ["monthly_spend", 900]], 30], ["one that has reset", [["seven_day", -1]], undefined],
+  ] as const).map(([what, windows, back]) => test(`out of usage, by ${what}`, () => ({ usage: { claudeAgent: windows.map(([id, minutes, more = {}]: any) => full(inMinutes(minutes), { id, ...more })) } }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const its = read().usage.claudeAgent[windows.findIndex(([, minutes]: any) => minutes === back)]; yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); return eq("check", checks().at(-1), `pending: ${back === undefined ? "Reviewing" : RUNS(its.resetsAt, "Claude Opus 5.6")}`);
+  }), listed('"opus"'))),
+  ...["no JSON", "null", '{"accounts":null}', '{"accounts":[{"id":"home:codex"},{"id":"home:codex","limits":{"windows":[{}]}}]}'].map((usageSays) => test(`T3 Code says something else of the usage, ${usageSays}: a review that fails is tried again as before`, { usageSays }, () => ({ review: () => read().works ? rev2([]) : LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const first1 = checks().at(-1); edit((s) => { s.works = true; }); const back = later(5.2 * 60_000); yield* until(over); back(); return [...eq("check", first1, "pending: Reviewing"), ...eq("then", checks().at(-1), "success: Nothing left to fix")];
+  }))),
+  test("out of usage, all of them, and later T3 Code can't read it any more: it goes by what it said before", () => ({ usage: allOut(300, 400, 500) }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const says = RUNS(read().usage.codex[0].resetsAt); yield* on(w, wf); push(); yield* tick2(w, wf); yield* napsAre(1); edit((s) => { s.usage = { codex: [] }; }); const back = later(31 * 60_000); yield* napsAre(2); back(); return [...eq("check", checks().at(-1), `pending: ${says}`), ...eq("tries", models(w).length, 3)];
+  })),
+  test("out of usage, all that can only read: the check says when it runs, and it does", () => ({ ...STRANGER, usage: allOut() }), () => ({}), Effect.fn(function* (w: any, wf: any) {
+    const says = RUNS(read().usage.codex[0].resetsAt); yield* on(w, wf); push(); yield* tick2(w, wf); const back = later(6 * 60_000); yield* tick2(w, wf); yield* napsAre(1); back(); return [...eq("check", checks().at(-1), `pending: ${says}`), ...eq("comment", talk()[0]?.split("\n")[2]?.endsWith(says), true), ...eq("news", news(w), [])];
+  }), READS),
+  ...[true, false].map((isPrivate) => test(`always, and the security reviewers are out of usage in a ${isPrivate ? "private" : "public"} repo: the rest is posted, all say when it runs, and it runs then`, () => ({ threads: [SONNET], pr: { private: isPrivate }, usage: allOut() }), () => ({ review: rev2([]), security: () => read().works ? { output: { points: [] } } : LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    const at = timeSaid(read().usage.antigravity[0].resetsAt), runs = `The security review runs ${at}`, named = `${runs}, when ${NEON} is back`, says = isPrivate ? named : runs, count = isPrivate ? "othing left to fix" : "o open comments"; const sha = yield* pushes(w, wf); const first1 = [checks(sha).at(-1), talk()[0]?.split("\n")[2]], message = said(w)[0] ?? "";
+    for (const minutes of [31, 62, 93]) { const back = later(minutes * 60_000); yield* go(w, wf, 2); back(); } const tried = said(w, "security").length, warned = warnings(), why = stored("t3rabbit/pr/")[0].owed?.why; edit((s) => { s.works = true; }); const back = later(124 * 60_000); yield* go(w, wf, 2); back();
+    return [...eq("said", first1, [`pending: N${count}. ${says}`, `Reviewed ${short(sha)}: n${count}. ${says}.`]), ...has("message", message, `Every security reviewer is out of usage. ${named}.`), ...eq("tried", tried, 1), ...eq("warned", warned.length, 1), ...eq("why", why, `me/app#7: Every security reviewer is out of usage. ${named}.`), ...eq("then", [said(w, "security").length, checks(sha).at(-1)], [2, `success: N${count}`]), ...eq("nobody hears that a review waits", news(w), [])];
+  }), secures('"neon"', ", always: true"))),
+  test("a security review that a reviewer asked for is out of usage: what the others found doesn't wait for that", () => ({ usage: { antigravity: [full(inMinutes(500), { id: "gemini-5h" })] } }), () => ({ review: rev2([A], { needsSecurityReview: true }), security: LIMIT, tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("security"); let back = later(5.2 * 60_000); yield* sleeps("security 2"); back(); back = later(10.4 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back(); yield* go(w, wf);
+    return [...eq("comments", comments().length, 1), ...eq("naps", naps().map(Math.round), [5, 5]), ...has("message", said(w)[0] ?? "", "The security review failed, so the next review tries it again."), ...eq("news", news(w), [])];
+  }), secures('"neon"')),
   test("a security review that fails three times doesn't hold up the rest", {}, () => ({ review: rev2([A], { needsSecurityReview: true }), security: LIMIT, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("security"); let back = later(6 * 60_000); yield* sleeps("security 2"); back(); back = later(12 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); back(); yield* go(w, wf);
     return [...eq("comments", comments().length, 1), ...eq("by", posted()[0]?.startsWith(`${ASTRA}\n\nReviewed `), true), ...has("message", said(w)[0] ?? "", "The security review failed, so the next review tries it again."), ...eq("checks", checks().slice(-2), ["success: 1 finding. The security review failed", "success: Nothing left to fix. The security review failed"]), ...eq("not secured", stored("t3rabbit/pr/")[0].secured, undefined)];

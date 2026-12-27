@@ -20,6 +20,13 @@ if (a[0] === "thread" && a[1] === "start") {
   if (how) { console.error(how === "lost" ? "no answer in time" : "origin/main is no branch"); process.exit(1); }
   console.log(JSON.stringify({ threadId: id, projectId: "p1", runId: "r-new" })); process.exit(0);
 }
+if (a[0] === "usage" && a[1] === "limits") {
+  const f = JSON.parse(fs.readFileSync(process.env.FAKE + "/state.json", "utf8"));
+  if (f.usageSays !== undefined) { console.log(f.usageSays); process.exit(0); }
+  if (!f.usage) { console.error("no answer for me@secret.dev"); process.exit(1); }
+  // `usage` has the windows of each provider. The rest is only there to see that it goes nowhere.
+  console.log(JSON.stringify({ readAt: new Date().toISOString(), cached: true, accounts: Object.entries(f.usage).map(([id, windows]) => ({ id: `home:${id}`, driver: id, displayName: "secret-name", email: "me@secret.dev", plan: "secret-plan", limits: { checkedAt: new Date().toISOString(), windows } })), quotaSources: [], notices: [] })); process.exit(0);
+}
 if (a[0] === "environment") { const f = JSON.parse(fs.readFileSync(process.env.FAKE + "/state.json", "utf8")); console.log(JSON.stringify(f.devices ?? [])); process.exit(0); }
 const s = JSON.parse(fs.readFileSync(process.env.FAKE + "/state.json", "utf8"));
 console.log(JSON.stringify(s.threads.filter((t) => t.projectId === a[a.indexOf("--project") + 1])));
