@@ -330,6 +330,8 @@ const PATHS: [string, string?][] = [
 // ---- the one comment that says how a PR stands
 /** The comments on the PR itself, and all that they ever said, one after the other. */
 const talk = (i = 0): string[] => (pr(i).talk ?? []).map((c: any) => c.body.replace(mark, "")), talked = (): string[] => (read().talked ?? []).map((body: string) => body.replace(mark, ""));
+/** As if what it says didn't get to GitHub. */
+const unseen = () => sql("UPDATE workflow_store SET value_json = json_remove(value_json, '$.status.seen') WHERE key LIKE 't3rabbit/pr/%'");
 const short = (sha: string) => `\`${sha.slice(0, 7)}\``;
 const linkOf = (i: number) => `${url}#c${pr().threads[i].id}`;
 /** What the comment, the check and the last message say of how it went. */
@@ -1585,7 +1587,7 @@ const scenarios: any[] = [
   })),
   test("one comment: a finding that got no comment of its own links to the review, and stays when another is resolved", {}, () => ({ review: rev2([{ ...C, title: "Use [x] in Array<T>, not `y[0]`" }]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); g("commit", "-q", "--allow-empty", "-m", "x"); g("reset", "-q", "--hard", "main"); g("commit", "-q", "--allow-empty", "-m", "nothing"); edit((s) => { s.prs[0].sha = g("rev-parse", "HEAD"); }); yield* go(w, wf);
-    const line = `- **Open:** [Use \\[x\\] in Array\\<T>, not \`y[0]\`](${reviewUrl()})`, one = talk()[0]?.split("\n").slice(4); sql("UPDATE workflow_store SET value_json = json_remove(value_json, '$.status.seen') WHERE key LIKE 't3rabbit/pr/%'"); edit((s) => { s.prs[0].talk[0].body = "x"; }); yield* go(w, wf, 2);
+    const line = `- **Open:** [Use \\[x\\] in Array\\<T>, not \`y[0]\`](${reviewUrl()})`, one = talk()[0]?.split("\n").slice(4); unseen(); edit((s) => { s.prs[0].talk[0].body = "x"; }); yield* go(w, wf, 2);
     return [...eq("listed", one, [line]), ...eq("shown again", talk()[0]?.split("\n").slice(4), [line]), ...eq("check", checks().at(-1), "success: 1 finding")];
   })),
   test("one comment: GitHub lets nobody write one there: the review and the message go on without", { noTalk: true }, () => ({ review: rev2([A]), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
@@ -1594,6 +1596,63 @@ const scenarios: any[] = [
   test("one comment: a teammate's PR gets one too, where the user can't put a check as well", { ...THEIRS, pr: { by: "octocat", perm: "READ" } }, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); const sha = yield* theirPush(w, wf); return [...eq("comment", talk().map((one) => one.split("\n")[2]), [`Reviewed ${short(sha)}: 1 finding.`]), ...eq("checks", checks(), [])];
   }), both(also('{ "me/*": { full: ["octocat"] } }'), ANYWHERE)),
+  test("one comment: GitHub takes the comment but no check: the check gets there later", {}, () => ({ review: () => { edit((s) => { s.noStatus = true; }); return rev2([]); } }), Effect.fn(function* (w: any, wf: any) {
+    const sha = yield* pushes(w, wf), before = [checks(sha).at(-1), talk()[0]?.split("\n")[2]], wrote = talked().length; edit((s) => { s.noStatus = false; }); const back = later(3 * 60_000); yield* go(w, wf, 3); back();
+    return [...eq("before", before, ["pending: Reviewing", `Reviewed ${short(sha)}: nothing left to fix.`]), ...eq("later", checks(sha).slice(-2), ["pending: Reviewing", "success: Nothing left to fix"]), ...eq("comment", talked().length, wrote)];
+  })),
+  test("one comment: a reply on a finding of long ago doesn't make a commit without a review look good", {}, () => ({ replies: OK }), Effect.fn(function* (w: any, wf: any) {
+    edit((s) => { Object.assign(s.prs[0], { reviews: [], threads: [{ id: "T_old", path: "a.txt", line: 1, resolved: false, comments: [{ body: `${ASTRA}\n\n**Minor: T**\n\nWrong value\n\n<!-- t3rabbit:comment:r0:x -->`, url: "c", createdAt: "2026-01-01T00:00:00Z", state: "SUBMITTED", by: "me" }] }] }); });
+    yield* on(w, wf); reply(0, "No"); yield* go(w, wf); return [...eq("read", said(w, "replies").length, 1), ...eq("check", checks().at(-1), "error: This commit got no review. The next push gets one."), ...eq("comment", talk(), [])];
+  })),
+  test("one comment: its note in another comment of the user doesn't have that one written over", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const copy = `${ASTRA}\n\nMy notes\n\n<!-- t3rabbit:status:r1:x -->`, mine = [{ id: "a", body: copy, by: "me" }, { id: "b", body: "Hi", by: "me" }, { id: "c", body: copy, by: "me", edited: "mallory" }];
+    // Before there is one, only someone else's edit put it there.
+    edit((s) => { s.prs[0].talk = mine.slice(1); }); yield* pushes(w, wf); const first = [pr().talk.slice(0, 2), talk().length];
+    edit((s) => { s.prs[0].talk.unshift(mine[0]); }); const sha = push(); yield* go(w, wf);
+    return [...eq("first", first, [mine.slice(1), 3]), ...eq("the user's", pr().talk.slice(0, 3), mine), ...eq("own", talk().slice(3), [`${ASTRA}\n\nReviewed ${short(sha)}: nothing left to fix.`])];
+  })),
+  test("one comment: someone deletes it, and GitHub's answer to the new one is lost: there is one in the end", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); edit((s) => { s.prs[0].talk = []; s.failOn = [{ on: "addComment(", left: 0, after: true }]; }); const sha = push(); yield* go(w, wf); return [...eq("comment", talk(), [`${ASTRA}\n\nReviewed ${short(sha)}: nothing left to fix.`]), ...eq("failed", read().failOn, [])];
+  })),
+  test("one comment: the oldest of many comments is resolved, and opened again: it changes", {}, () => ({ review: rev2([A]), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); edit((s) => { for (let i = 0; i < 7; i++) s.prs[0].threads.push({ id: `T_o${i}`, path: "a.txt", line: 1, resolved: i % 2 === 0, comments: [{ body: "Hm", url: "o", createdAt: "2026-01-01T00:00:00Z", state: "SUBMITTED", by: "mallory" }] }); }); yield* go(w, wf, 2);
+    const set = Effect.fn(function* (resolved: boolean) { edit((s) => { s.prs[0].threads[0].resolved = resolved; }); yield* go(w, wf, 2); return checks().at(-1); }), all = [yield* set(true), yield* set(false)], wrote = talked().length; yield* go(w, wf, 2);
+    return [...eq("checks", all, ["success: Nothing left to fix", "success: 1 finding"]), ...eq("then it is left", talked().length, wrote)];
+  })),
+  test("one comment: a comment that a review resolved is opened again before anyone looks: it changes", {}, () => ({ review: [rev2([A]), rev2([], E1("fixed"))], tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); push(); yield* tick2(w, wf); yield* until(over); const before = [checks().at(-1), pr().threads[0].resolved]; edit((s) => { s.prs[0].threads[0].resolved = false; }); yield* go(w, wf, 2);
+    return [...eq("before", before, ["success: Nothing left to fix", true]), ...eq("after", checks().at(-1), "success: 1 finding"), ...has("comment", talk()[0]!, "- **Open:** [T](")];
+  })),
+  test("one comment: a finding that was up to the user, and that a push fixes, counts as fixed", {}, () => ({ review: [rev2([A]), rev2([B], E1("fixed", "It checks that now."))], ...REFUSES() }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); yield* go(w, wf, 5); const before = three(w)[0]; push(); yield* go(w, wf);
+    return [...eq("before", before, "1 finding, 1 needs your decision"), ...eq("after", talk()[0]?.split("\n").slice(4), [`- **Open:** [T](${linkOf(1)})`, "- **Fixed:** 1"]), ...eq("said so", comments()[0].replies.at(-1), "Fixed: It checks that now."), ...eq("resolved", comments()[0].resolved, true)];
+  })),
+  test("one comment: a repo becomes public before a review says how it went: nobody is told who did the security review, or what it found", { threads: [SONNET], pr: { private: true } }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [B] } }, tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); const sha = push(); edit((s) => { s.failOn = [{ on: "reviewThreads(first: 100", left: 1 }]; }); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "paused"); edit((s) => { s.prs[0].private = false; }); yield* wf.resume(runsOf()[0].id); yield* until(over); const then = talk(); resolveAll(); yield* go(w, wf);
+    return [...eq("comment", then, [`${ASTRA}\n\nReviewed ${short(sha)}.`]), ...eq("later", talk(), then), ...eq("all it said", talked().some((one) => one.includes(NEON) || one.includes("**Open:**")), false)];
+  }), both(listed('"astra"'), secures('"neon"'))),
+  ...([["gets another name", { movedTo: "secret/app" }], ["stops being posted to", { perm: "WRITE" }]] as const).flatMap(([name, change]) => [
+    test(`one comment: a repo that ${name} during a review: the comment is left alone, and the check ends`, {}, () => ({ review: () => { edit((s) => { Object.assign(s.prs[0], change); }); return rev2([A]); }, tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+      const sha = yield* pushes(w, wf); return [...eq("comment", talked(), [`${ASTRA}\n\nReviewing ${short(sha)}…`]), ...eq("check", checks(sha).at(-1)?.split(":")[0], "error")];
+    })),
+    ...["OPEN", "CLOSED"].map((state) => test(`one comment: a repo that ${name} after a review, with the PR ${state.toLowerCase()}: nothing more is written there`, {}, () => ({ review: rev2([A]), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+      yield* pushes(w, wf); const wrote = [talked().length, checks().length]; edit((s) => { Object.assign(s.prs[0], change, { state }); }); resolveAll(); unseen(); yield* go(w, wf, 3); return eq("written", [talked().length, checks().length], wrote);
+    }))),
+  ]),
+  test("one comment: what didn't get to GitHub still does once the PR is closed", {}, () => ({ review: rev2([A]), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); edit((s) => { s.prs[0].state = "CLOSED"; }); resolveAll(); unseen(); yield* go(w, wf, 3); return eq("check", checks().at(-1), "success: Nothing left to fix");
+  })),
+  ...["one is resolved", "a reply was dealt with"].map((when) => test(`one comment: a finding without a comment of its own from when the repo was private isn't told again once it is public and ${when}`, { pr: { private: true }, noFiles: ["a.txt", "src/long.ts", "src/new.ts"] }, () => ({ review: rev2([A, { ...C, title: "Leaky" }]), tell: { reply: "" }, remind: { reply: "" }, replies: OK }), Effect.fn(function* (w: any, wf: any) {
+    const sha = yield* pushes(w, wf), before = talk()[0] ?? "", wrote = talked().length; edit((s) => { s.prs[0].private = false; }); if (when === "one is resolved") resolveAll(); else reply(0, "No"); yield* go(w, wf);
+    return [...has("before", before, "[Leaky]("), ...eq("after", talk()[0]?.split("\n").slice(2), [when === "one is resolved" ? `Reviewed ${short(sha)}.` : `Reviewed ${short(sha)}: no open comments.`]), ...eq("told again", talked().slice(wrote).some((one) => one.includes("Leaky")), false)];
+  }))),
+  test("one comment: what somebody took out of a comment or a review doesn't come back in it", { noFiles: ["a.txt", "src/long.ts", "src/new.ts"] }, () => ({ review: rev2([{ ...A, title: "Key abc" }, { ...B, title: "Key def" }, { ...C, title: "Key ghi" }]), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const before = talk()[0]?.match(/Key \w+/g); edit((s) => { const p = s.prs[0], [one, two] = p.threads.map((t: any) => t.comments[0]); Object.assign(one, { body: "Taken out", edited: "mallory" }); Object.assign(two, { body: "Taken out", edited: "me" }); Object.assign(p.reviews.find((r: any) => r.body.includes("ghi")), { body: "Taken out", edited: "me" }); }); unseen(); yield* go(w, wf, 2);
+    return [...eq("before", before, ["Key abc", "Key def", "Key ghi"]), ...eq("after", talk()[0]?.split("\n").slice(4), [`- **Open:** [a.txt:1](${linkOf(0)})`, `- **Open:** [src/long.ts:50](${linkOf(1)})`, `- **Open:** [In the review](${reviewUrl()})`])];
+  })),
+  test("one comment: a title can't end its link or be a tag, whatever its backticks", {}, () => ({ review: rev2(["``](x)[y` z", "``<a>x</a>`", "`a[0]` and ``b`[1]`` <b>", "\\`[a]`"].map((title) => ({ ...A, title }))), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("titles", talk()[0]?.split("\n").slice(4).map((one) => one.replace(/^- \*\*Open:\*\* \[|\]\(https:\S+$/g, "")), ["``\\](x)\\[y` z", "``\\<a>x\\</a>`", "`a[0]` and ``b`[1]`` \\<b>", "\\\\`[a]`"]);
+  })),
   (() => { let agent: any; return { name: "one comment: T3 Code restarts while a review goes on: there is still one", agent: (t: any) => (agent ??= by({ review: () => ({ ...rev2([]), held: () => read().hold === true }) }))(t), check: Effect.fn(function* (w: any) {
     agent = undefined; reset({ hold: true }); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => w.turns.length === 1); return []; })); const before = talk();
     return yield* w.server(Effect.fn(function* (wf: any) { yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf, 2); return [...eq("before", before.map((one) => one.includes("Reviewing")), [true]), ...eq("after", talk().map((one) => one.split(": ")[1]), ["nothing left to fix."])]; }));
