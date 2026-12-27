@@ -118,13 +118,16 @@ const database = Effect.fn(function* (use = rows as readonly (typeof rows)[numbe
   }
   put(db, "workflow_runs", nextRun()); change(db); db.exec("COMMIT"); db.close(); return file;
 });
-/** What T3 Code's tools say of a thread is what the database had at first, or what `says` has for it. They list those in the database and `more`, but no subagents if that isn't asked for. */
-const t3Server = (says: Record<string, any> = {}, more: () => any[] = () => []) => Effect.promise(async () => {
+/** What T3 Code's tools say of a thread is what the database had at first, or what `says` has for it. 
+ * They list those in the database as `list` changes them, some to a page. As in T3 Code, workflows' threads and side chats are never listed, and subagents only if that is asked for. */
+const t3Server = (says: Record<string, any> = {}, list: (all: any[]) => any[] = (all) => all) => Effect.promise(async () => {
   const got: any[] = [], file = path.join(t3Folder, "userdata/statev2.sqlite"), at = new Map<string, any>();
-  const db = fs.existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null; try { for (const { id, idle, payload, gone } of db?.prepare("SELECT thread_id AS id, updated_at AS idle, payload_json AS payload, deleted_at AS gone FROM orchestration_v2_projection_threads").all() as any[]) at.set(id, { threadId: id, status: "completed", updatedAt: idle, parentThreadId: JSON.parse(payload).lineage?.parentThreadId ?? null, gone }); } catch {} db?.close();
-  const answer = (name: string, { threadId: id, archived, includeSubagents }: any) => {
-    // The archived ones are on a page of their own.
-    if (name === "t3_thread_list") return { structuredContent: { threads: [...[...at.values()].filter(({ gone }) => !gone).map(({ gone: _, ...one }) => one), ...more()].filter((_, i) => (i % 3 === 0) === !!archived).filter((one) => includeSubagents || !one.parentThreadId), nextCursor: null } };
+  const db = fs.existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null; try { for (const { id, idle, payload, gone } of db?.prepare("SELECT thread_id AS id, updated_at AS idle, payload_json AS payload, deleted_at AS gone FROM orchestration_v2_projection_threads").all() as any[]) at.set(id, { threadId: id, status: "completed", updatedAt: idle, parentThreadId: JSON.parse(payload).lineage?.parentThreadId ?? null, gone, step: JSON.parse(payload).lineage?.workflowStep || JSON.parse(payload).lineage?.sideChat }); } catch {} db?.close();
+  const answer = (name: string, { threadId: id, archived, includeSubagents, cursor }: any) => {
+    if (name === "t3_thread_list") {
+      const all = list([...at.values()].filter(({ gone, step }) => !gone && !step).map(({ gone: _, step: __, ...one }) => one)).filter((one) => (one.threadId.length % 3 === 0) === !!archived && (includeSubagents || !one.parentThreadId));
+      return { structuredContent: { threads: all.slice(cursor, cursor + 2), nextCursor: cursor + 2 < all.length ? cursor + 2 : null } };
+    }
     const { error, queue = [], recentRuns = [{ runId: "r", status: "completed", requestedAt: ago(32), completedAt: ago(31) }], ...its } = (typeof says[id] === "function" ? says[id](name) : says[id]) ?? {}; if (error) return { isError: true, content: [{ type: "text", text: error }] };
     if (name === "t3_queue") return { structuredContent: { items: queue, nextCursor: null } };
     return { structuredContent: { thread: { threadId: id, status: "completed", pendingRequestCount: 0, updatedAt: at.get(id)?.updatedAt, ...its }, items: [], recentRuns } };
@@ -1884,7 +1887,7 @@ const scenarios: any[] = [
   })),
   ...([["one that isn't in the database", { threadId: "new", updatedAt: ago(400) }], ["one under another thread", { threadId: "my-thread", updatedAt: ago(401), parentThreadId: "old-review" }], ["one that was active later", { threadId: "old-review", updatedAt: ago(1) }], ["one that the database has as deleted", { threadId: "already-deleted", updatedAt: ago(400) }],
     ["one that was active later, by a time of another zone", { threadId: "my-thread", updatedAt: ago(400 + 7 / 24).replace("Z", "-08:00") }], ["one without a time", { threadId: "my-thread", updatedAt: null }]] as const).map(([what, one]) => world(`T3 Code lists ${what}: nothing is deleted`, none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); yield* database(); const server = yield* t3Server({}, () => [one]), end = yield* cleans(wf); server.close();
+    reset(); yield* database(); const server = yield* t3Server({}, (all) => [...all, one]), end = yield* cleans(wf); server.close();
     return [...eq("deleted", server.deleted(), []), ...eq("said", [end?.status, end?.detail], ["stopped", "T3 Code keeps its threads in a way that T3Rabbit doesn't know, so it deletes none."])];
   }))),
   // T3 Code is asked twice: when it is found, and right before it is deleted.
@@ -1893,16 +1896,26 @@ const scenarios: any[] = [
     const server = yield* t3Server({ "old-review": goBack }), end = yield* cleans(wf); server.close();
     return [...eq("deleted", server.deleted(), ["old-security"]), ...eq("said", end?.detail, "Deleted 1 old review thread.")];
   }))),
-  ...([["running", { status: "running" }], ["in a state that nobody knows", { status: "pondering" }], ["waiting for an answer", { waitingForInput: true }], ["waiting for another thread", { blockedOnThreadWait: true }], ["with something left running", { pendingBackgroundTasks: [{ taskId: "t", kind: "command" }] }]] as const).flatMap(([what, more]) => ["old-review", "under"].map((id) => world(`only the last list has ${id === "under" ? "the one under a thread" : "a thread"} as ${what}: it stays`, none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); yield* database(rows, (db) => putThread(db, "under", 31, { under: "old-review" })); const server = yield* t3Server({}, () => signedInToDelete() ? [{ threadId: id, status: "completed", updatedAt: ago(400), parentThreadId: id === "under" ? "old-review" : null, ...more }] : []), end = yield* cleans(wf); server.close();
+  ...([["as running", { status: "running" }], ["in a state that nobody knows", { status: "pondering" }], ["as waiting for an answer", { waitingForInput: true }], ["as waiting for another thread", { blockedOnThreadWait: true }], ["with something left running", { pendingBackgroundTasks: [{ taskId: "t", kind: "command" }] }], ["as running, and then on a later page as idle", { status: "running" }, true], ["nowhere, as it moved to another page meanwhile", null]] as const).map(([what, more, isTwice]: any) => world(`only the last list has a subagent of an old thread ${what}: the thread stays`, none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(rows, (db) => putThread(db, "under", 31, { under: "old-review" }));
+    const server = yield* t3Server({}, (all) => { const its = all.find((one) => one.threadId === "under"), others = all.filter((one) => one !== its); return !signedInToDelete() ? all : more === null ? others : [{ ...its, ...more }, ...others, ...(isTwice ? [its] : [])]; }), end = yield* cleans(wf); server.close();
     return [...eq("signed in to delete", signedInToDelete(), true), ...eq("deleted", server.deleted(), ["old-security"]), ...eq("said", end?.detail, "Deleted 1 old review thread.")];
-  })))),
+  }))),
+  world("old threads with a subagent or a side chat, which T3 Code never lists, are deleted", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(rows, (db) => { putThread(db, "under", 31, { under: "old-review" }); putThread(db, "side chat", 31, { under: "old-security", lineage: { relationshipToParent: "fork", sideChat: true } }); });
+    const seen = new Set<string>(), server = yield* t3Server({}, (all) => { for (const { threadId } of all) seen.add(threadId); return all; }), end = yield* cleans(wf); server.close();
+    return [...eq("listed", ["under", "side chat", "old-review"].map((id) => seen.has(id)), [true, false, false]), ...eq("deleted", server.deleted(), ["old-review", "old-security"]), ...eq("said", end?.detail, "Deleted 2 old review threads.")];
+  })),
+  world("the sign-in to delete is about to end once a thread has been checked that has to stay: the next one isn't looked at", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(); let asked = 0, reads = 0, back = () => {}; const server = yield* t3Server({ "old-review": (name: string) => { if (name !== "t3_queue" || ++asked < 2) return {}; back = later(4 * 60_000 + 1000); return { queue: [{ queuedRunId: "r", text: "x" }] }; }, "old-security": () => { reads += asked === 2 ? 1 : 0; return {}; } }), end = yield* cleans(wf); back(); server.close();
+    return [...eq("asked", [asked, reads], [2, 0]), ...eq("deleted", server.deleted(), []), ...eq("said", end?.detail, "Deleted 0 old review threads.")];
+  })),
   world("the sign-in to delete is about to end once a thread has been checked: it is left for the next day", none, Effect.fn(function* (_w: any, wf: any) {
     reset(); yield* database(); let asked = 0, back = () => {}; const server = yield* t3Server({ "old-security": (name: string) => { if (name === "t3_queue" && ++asked === 2) back = later(4 * 60_000 + 1000); return {}; } }), end = yield* cleans(wf); back(); server.close();
     return [...eq("asked", asked, 2), ...eq("deleted", server.deleted(), ["old-review"]), ...eq("said", end?.detail, "Deleted 1 old review thread.")];
   })),
   world("a thread gets one under it that T3 Code lists and its database doesn't have yet, after it was found: it stays", none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); yield* database(); const server = yield* t3Server({}, () => signedInToDelete() ? [{ threadId: "new", updatedAt: ago(0), parentThreadId: "old-review" }] : []), end = yield* cleans(wf); server.close();
+    reset(); yield* database(); const server = yield* t3Server({}, (all) => signedInToDelete() ? [...all, { threadId: "new", updatedAt: ago(0), parentThreadId: "old-review" }] : all), end = yield* cleans(wf); server.close();
     return [...eq("signed in to delete", signedInToDelete(), true), ...eq("deleted", server.deleted(), []), ...eq("said", end?.detail, "Deleted 0 old review threads.")];
   })),
   ...([["names another process", { pid: process.pid + 1 }, "Another T3 Code runs in the folder"], ["has another version", { version: 2 }, "T3Rabbit can't tell whether"], ["has another address", { origin: "http://127.0.0.1:1" }, "T3 Code's address changed"], ["is gone", null, "T3Rabbit can't tell whether"]] as const).map(([what, more, why]) => world(`while T3 Code is asked for the last time, server-runtime.json changes and ${what}: nothing is deleted`, none, Effect.fn(function* (_w: any, wf: any) {

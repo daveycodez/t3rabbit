@@ -1866,17 +1866,22 @@ const isNotFound = ({ message }: Error, threadId: string) =>
   message.includes("thread_not_found") || message.includes(`Thread ${threadId} was not found`);
 const isPr = (url: string) => (pr: any) => pr.url.toLowerCase() === url.toLowerCase() && pr.source !== "stack-dismissed";
 
-/** Every thread T3 Code lists on one device, either the archived ones or all others. */
-const listThreads = async (call: Tools, on: object, archived: boolean) => {
-  const threads = new Map<string, any>();
+/**
+ * Every thread T3 Code lists on one device, either the archived ones or all others, as it comes. One that moves to another
+ * page meanwhile is there twice, or not at all.
+ */
+const listRows = async (call: Tools, on: object, archived: boolean) => {
+  const threads: Array<any> = [];
   let cursor: number | null = 0;
   while (cursor !== null) {
     const page: any = await call("t3_thread_list", { ...on, allProjects: true, limit: 100, cursor, ...(archived ? { archived } : {}) });
-    for (const thread of page.threads) threads.set(thread.threadId, { ...thread, ...(archived ? { archived } : {}) });
+    for (const thread of page.threads) threads.push({ ...thread, ...(archived ? { archived } : {}) });
     cursor = page.nextCursor;
   }
   return threads;
 };
+const listThreads = async (call: Tools, on: object, archived: boolean) =>
+  new Map((await listRows(call, on, archived)).map((thread) => [thread.threadId as string, thread]));
 
 /** Every thread on one linked device, or on this computer, with all of its PRs. */
 const threadsOn = async (call: Tools, environment?: string) => {
@@ -4630,15 +4635,17 @@ const isIdle = (thread: any): boolean => {
   return ["idle", ...OVER].includes(thread.status) && Array.isArray(left) && left.length === 0 && !isWaiting(thread);
 };
 
+/** A thread that would be deleted. T3 Code never lists the threads that a workflow made, like the reviews', or side chats: `isListed` is 0 for those. */
+type Member = { readonly id: string; readonly isListed: number };
 /**
  * Whether the database is as T3Rabbit knows it, and has every thread that T3 Code itself lists now, just as it lists it.
- * Those of `family` also have to be listed as idle.
+ * Those of `family` also have to be listed as idle, each time they are listed, and at least once if T3 Code lists such threads.
  */
-const knowsAll = Effect.fn(function* (origin: string, family: ReadonlyArray<string> = []) {
+const knowsAll = Effect.fn(function* (origin: string, family: ReadonlyArray<Member> = []) {
   // T3 Code's word comes first, so that the database can only be ahead of it.
   const listed = yield* withTools(async (call) => {
     const its = { includeSubagents: true };
-    return [...(await listThreads(call, its, false)).values(), ...(await listThreads(call, its, true)).values()];
+    return [...(await listRows(call, its, false)), ...(await listRows(call, its, true))];
   }, origin);
   const all = new Map(
     (yield* rowsOf(
@@ -4650,10 +4657,12 @@ const knowsAll = Effect.fn(function* (origin: string, family: ReadonlyArray<stri
       {},
     )).map((row) => [row.id as string, row]),
   );
-  return [...all.values()].every((row) => row.isKnown === 1) && listed.every((thread) => {
-    const { threadId, parentThreadId, updatedAt } = thread;
+  const isSeen = ({ id, isListed }: Member) => {
+    const its = listed.filter(({ threadId }) => threadId === id);
+    return (its.length > 0 || isListed === 0) && its.every(isIdle);
+  };
+  return [...all.values()].every((row) => row.isKnown === 1) && family.every(isSeen) && listed.every(({ threadId, parentThreadId, updatedAt }) => {
     const row = all.get(threadId);
-    if (family.includes(threadId) && !isIdle(thread)) return false;
     return row?.deletedAt === null && row.parent === (parentThreadId ?? null) && typeof updatedAt === "string" && Date.parse(row.at) >= Date.parse(updatedAt);
   });
 });
@@ -4674,7 +4683,9 @@ const idleFamily = Effect.fn(function* (threadId: string) {
          SELECT review.id FROM (${REVIEW_THREADS}) AS review WHERE review.id = $threadId
          UNION SELECT child.id FROM child JOIN family ON child.parent = family.id OR child.root = family.id
        )
-     SELECT family.id AS id, NOT (${isTime("thread.updated_at")} AND thread.updated_at < $before)
+     SELECT family.id AS id,
+       json_extract(thread.payload_json, '$.lineage.workflowStep') IS NOT 1 AND json_extract(thread.payload_json, '$.lineage.sideChat') IS NOT 1 AS isListed,
+       NOT (${isTime("thread.updated_at")} AND thread.updated_at < $before)
        OR ${goesOn("runs", OVER)} OR ${goesOn("turn_items", OVER)} OR ${goesOn("runtime_requests", ["resolved", "expired", "cancelled"])}
        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads AS agent
          WHERE (agent.thread_id = thread.thread_id OR agent.thread_id IS NULL AND json_extract(agent.payload_json, '$.appThreadId') = thread.thread_id)
@@ -4684,7 +4695,7 @@ const idleFamily = Effect.fn(function* (threadId: string) {
      WHERE thread.deleted_at IS NULL ORDER BY family.id`,
     { threadId, before: cutoff() },
   );
-  return family.length > 0 && family.every((row) => row.isInUse === 0) ? family.map((row) => row.id as string) : null;
+  return family.length > 0 && family.every((row) => row.isInUse === 0) ? family.map(({ id, isListed }): Member => ({ id, isListed })) : null;
 });
 
 /** Whether a review's old thread can go: T3 Code itself also has to say that it and all those under it have been idle for as long. */
@@ -4693,7 +4704,7 @@ const isSurelyOld = Effect.fn(function* (threadId: string, origin: string) {
   if (family === null) return false;
   const isOld = (time: unknown) => typeof time === "string" && Date.parse(time) < Date.parse(cutoff());
   const areIdle = yield* withTools(async (call) => {
-    for (const id of family) {
+    for (const { id } of family) {
       const read = await call("t3_thread_read", { threadId: id, limit: 1, runLimit: 50 }).catch((error: Error) => {
         // Deleted meanwhile, or T3 Code never had it.
         if (isNotFound(error, id)) return null;
@@ -4709,7 +4720,7 @@ const isSurelyOld = Effect.fn(function* (threadId: string, origin: string) {
     return true;
   }, origin);
   // The user may have gone back to one of them meanwhile, or there may be a new one under it.
-  return areIdle && (yield* knowsAll(origin, family)) && String(yield* idleFamily(threadId)) === String(family);
+  return areIdle && (yield* knowsAll(origin, family)) && JSON.stringify(yield* idleFamily(threadId)) === JSON.stringify(family);
 });
 
 /** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
@@ -4757,17 +4768,18 @@ const cleanup = workflow(
           if (old.length < 200 && (yield* isSurelyOld(id, origin))) old.push(id);
         }
         if (old.length === 0) return 0;
-        const began = Date.now();
+        // The rest can wait for the next day once the sign-in ends soon.
+        const end = Date.now() + 4 * MINUTE;
         // T3 Code's app may delete threads, so the sign-in for it ends right after.
         const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "t3rabbit cleanup"]);
         let count = 0;
         yield* Effect.gen(function* () {
           for (const threadId of old) {
+            if (Date.now() > end) break;
             // Much can change while others are deleted, and while T3 Code is asked.
             if (!(yield* isSurelyOld(threadId, origin))) continue;
             if ((yield* surelyOwnOrigin(run.id)) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed, so T3Rabbit deletes no more."));
-            // The rest can wait for the next day, as the sign-in ends soon.
-            if (Date.now() - began > 4 * MINUTE) break;
+            if (Date.now() > end) break;
             yield* deleteThread(origin, token, threadId);
             count++;
           }
