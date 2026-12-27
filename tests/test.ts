@@ -1653,6 +1653,31 @@ const scenarios: any[] = [
   test("one comment: a title can't end its link or be a tag, whatever its backticks", {}, () => ({ review: rev2(["``](x)[y` z", "``<a>x</a>`", "`a[0]` and ``b`[1]`` <b>", "\\`[a]`"].map((title) => ({ ...A, title }))), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("titles", talk()[0]?.split("\n").slice(4).map((one) => one.replace(/^- \*\*Open:\*\* \[|\]\(https:\S+$/g, "")), ["``\\](x)\\[y` z", "``\\<a>x\\</a>`", "`a[0]` and ``b`[1]`` \\<b>", "\\\\`[a]`"]);
   })),
+  ...[false, true].map((isEdited) => test(`one comment: a security problem from when the repo was private isn't in it once that is public and another comment got a reply${isEdited ? ", also if the user edited it" : ""}`, { pr: { private: true } }, () => ({ review: rev2([{ ...A, title: "Leaky", isSecurity: true }, B]), tell: { reply: "" }, remind: { reply: "" }, replies: OK }), Effect.fn(function* (w: any, wf: any) {
+    const sha = yield* pushes(w, wf), before = talk()[0] ?? "", wrote = [talked().length, checks().length] as const; if (isEdited) edit((s) => { const c = s.prs[0].threads[0].comments[0]; c.body = c.body.replace("**Minor · Security: Leaky**", "Leaky one"); c.edited = "me"; }); yield* go(w, wf);
+    edit((s) => { s.prs[0].private = false; }); reply(1, "No"); yield* go(w, wf);
+    return [...has("before", before, "[Leaky]("), ...eq("edited", pr().threads[0].comments[0].body.includes("Security"), !isEdited), ...eq("open", pr().threads.map((t: any) => t.resolved), [false, true]), ...eq("after", talk()[0]?.split("\n").slice(2), [`Reviewed ${short(sha)}: no open comments.`]), ...eq("told again", talked().slice(wrote[0]).some((one) => one.includes("Leaky")), false), ...eq("checks", checks().slice(wrote[1]).filter((one) => one.includes("finding")), [])];
+  }))),
+  test("one comment: on a PR of someone who can't push any more it is left alone, and changes once they can again", THEIRS, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* theirPush(w, wf); const wrote = [talked().length, checks().length], set = (can: any, resolved: boolean) => edit((s) => { s.can = can; s.prs[0].threads[0].resolved = resolved; }), now = () => [talked().length, checks().length];
+    set({ octocat: "read" }, true); let back = later(20 * 60_000); yield* go(w, wf, 2); back(); const cant = now(); set({}, false); back = later(40 * 60_000); yield* go(w, wf, 2); const left = now(); set({}, true); yield* go(w, wf, 2); const unknown = now(); back();
+    set({ octocat: "write" }, false); back = later(60 * 60_000); yield* go(w, wf, 2); set({ octocat: "write" }, true); yield* go(w, wf, 2); back();
+    return [...eq("can't", cant, wrote), ...eq("unknown", [left, unknown], [wrote, wrote]), ...eq("can again", checks().at(-1), "success: Nothing left to fix")];
+  }), TEAM),
+  test("one comment: someone deletes it, and the user has a copy with its note: that one stays", {}, () => ({ review: rev2([A]), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const mine = { id: "a", body: `${ASTRA}\n\nMy notes\n\n<!-- t3rabbit:status:r1:x -->`, by: "me" }; edit((s) => { s.prs[0].talk = [mine]; }); resolveAll(); yield* go(w, wf, 2); const resolved = [pr().talk, checks().at(-1)]; const sha = push(); yield* go(w, wf);
+    return [...eq("one is resolved", resolved, [[mine], "success: Nothing left to fix"]), ...eq("a push", [pr().talk[0], talk().slice(1).map((one) => one.split("\n")[2]?.slice(0, 18))], [mine, [`Reviewed ${short(sha)}`]])];
+  })),
+  test("one comment: a check that is still to be changed waits until the user can put one again", {}, () => ({ review: () => { edit((s) => { s.noStatus = true; }); return rev2([]); } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); edit((s) => { s.noStatus = false; s.prs[0].perm = "READ"; }); let back = later(3 * 60_000); yield* go(w, wf, 2); back(); const without = checks().at(-1); edit((s) => { s.prs[0].perm = "ADMIN"; }); back = later(70 * 60_000); yield* go(w, wf, 2); back();
+    return [...eq("without", without, "pending: Reviewing"), ...eq("again", checks().at(-1), "success: Nothing left to fix")];
+  }), ANYWHERE),
+  test("one comment: where the user can't put a check, none is waited for", { pr: { perm: "READ" } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const { check, failed, seen } = stored("t3rabbit/pr/")[0].status; return [...eq("status", [check, failed, seen], [undefined, undefined, ""]), ...eq("comment", talk().length, 1)];
+  }), ANYWHERE),
+  test("one comment: GitHub keeps taking no check: it is tried less often after three times", {}, () => ({ review: () => { edit((s) => { s.noStatus = true; }); return rev2([]); } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const tries = [stored("t3rabbit/pr/")[0].status.failed?.tries]; for (const minutes of [2, 4, 6, 30, 70]) { const back = later(minutes * 60_000); yield* go(w, wf, 2); back(); tries.push(stored("t3rabbit/pr/")[0].status.failed?.tries); } return eq("tries", tries, [1, 2, 3, 3, 3, 4]);
+  })),
   (() => { let agent: any; return { name: "one comment: T3 Code restarts while a review goes on: there is still one", agent: (t: any) => (agent ??= by({ review: () => ({ ...rev2([]), held: () => read().hold === true }) }))(t), check: Effect.fn(function* (w: any) {
     agent = undefined; reset({ hold: true }); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => w.turns.length === 1); return []; })); const before = talk();
     return yield* w.server(Effect.fn(function* (wf: any) { yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf, 2); return [...eq("before", before.map((one) => one.includes("Reviewing")), [true]), ...eq("after", talk().map((one) => one.split(": ")[1]), ["nothing left to fix."])]; }));
