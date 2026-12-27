@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import WorkflowsMigration from "./.t3code/apps/server/src/persistence/Migrations/110_Workflows.ts";
 import WorkflowSkippedRunsMigration from "./.t3code/apps/server/src/persistence/Migrations/113_WorkflowSkippedRuns.ts";
@@ -89,7 +90,10 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   process.env.STEPS_DB = path.join(directory, "state.sqlite");
   // As T3 Code keeps its own, so that one who reads never holds up the engine.
   process.getBuiltinModule("node:child_process").execFileSync("/usr/bin/sqlite3", [process.env.STEPS_DB, "PRAGMA journal_mode = WAL"]);
-  const database = NodeSqliteClient.layer({ filename: path.join(directory, "state.sqlite") });
+  // And as T3 Code does, without waiting for the disk after each write.
+  const database = Layer.effectDiscard(Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA synchronous = NORMAL`)).pipe(
+    Layer.provideMerge(NodeSqliteClient.layer({ filename: path.join(directory, "state.sqlite") })),
+  );
   yield* Effect.provide(
     WorkflowsMigration.pipe(
       Effect.andThen(WorkflowSkippedRunsMigration),
