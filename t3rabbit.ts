@@ -13,9 +13,10 @@
 // whole old file until no run of the old version is left.
 import { execFile } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
+import { lookup } from "node:dns/promises";
 import { realpathSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, networkInterfaces } from "node:os";
 import { basename, dirname, join, resolve as fullPath } from "node:path";
 import { parseArgs } from "node:util";
 import { Worker } from "node:worker_threads";
@@ -1471,20 +1472,42 @@ const showCheck = (pr: Pr, state: "pending" | "success" | "error", description: 
  */
 const ownServer: Effect.Effect<{ readonly origin?: unknown; readonly pid?: unknown } | null, Error> = Effect.gen(function* () {
   const server = yield* Effect.orElseSucceed(disk(async () => JSON.parse(await readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8"))), () => null);
-  if (server?.version !== 1) return null;
-  if (typeof server.pid === "number" && server.pid !== process.pid) return yield* Effect.fail(new Error("Another T3 Code runs in the folder that T3Rabbit found."));
-  return server;
+  // In another version too, so that no doubt about the rest hides this.
+  if (typeof server?.pid === "number" && server.pid !== process.pid) return yield* Effect.fail(new Error("Another T3 Code runs in the folder that T3Rabbit found."));
+  return server?.version === 1 ? server : null;
 });
-/** For what deletes something: this also fails if nobody can tell which server it is. */
-const surelyOwnServer = Effect.flatMap(ownServer, (server) =>
-  server?.pid === process.pid ? Effect.void : Effect.fail(new Error("T3Rabbit can't tell whether the folder that it found is that of this T3 Code, so it deletes nothing.")),
-);
+/** The address of a server that sign-ins can be sent to: one on this computer, or over https. */
+const originOf = (address: unknown, onlyHere = false) =>
+  disk(async () => {
+    const url = typeof address === "string" && /^https?:\/\//i.test(address) && URL.canParse(address) ? new URL(address) : null;
+    if (url?.protocol === "https:" && !onlyHere) return url.origin;
+    // T3 Code can be told to answer at this computer's address in its network, and then names that.
+    const own = new Set(Object.values(networkInterfaces()).flatMap((all) => (all ?? []).map((one) => one.address)));
+    const at = url === null ? [] : await lookup(url.hostname.replace(/^\[|\]$/g, ""), { all: true });
+    if (url === null || at.length === 0 || !at.every(({ address }) => own.has(address))) throw new Error("T3 Code gives an address that isn't on this computer.");
+    return url.origin;
+  });
 /** Where this computer's T3 Code answers. `t3 mcp url` can name its address on the internet, which is slower. */
 const t3Origin = Effect.flatMap(ownServer, (server) =>
-  typeof server?.origin === "string" && /^https?:/i.test(server.origin) && URL.canParse(server.origin)
-    ? Effect.succeed(new URL(server.origin).origin)
-    : Effect.map(sh("t3", ["mcp", "url", "--base-dir", T3_HOME]), (url) => new URL(url.trim()).origin),
+  Effect.catch(originOf(server?.origin), () =>
+    Effect.flatMap(sh("t3", ["mcp", "url", "--base-dir", T3_HOME]), (url) => originOf(url.trim())),
+  ),
 );
+/**
+ * The same, for what deletes something: this fails if there is any doubt that the folder is that of the T3 Code that this
+ * runs in. `runId` is the run that asks, which only the database in use has as one that still goes on.
+ */
+const surelyOwnOrigin = Effect.fn(function* (runId: string) {
+  const server = yield* ownServer;
+  const [own] = yield* rowsOf(
+    "SELECT run.run_id FROM workflow_runs AS run WHERE run.run_id = $runId AND run.workflow = 't3rabbit-cleanup' AND run.ended_at IS NULL",
+    { runId },
+  );
+  if (server?.pid !== process.pid || own === undefined) {
+    return yield* Effect.fail(new Error("T3Rabbit can't tell whether the folder that it found is that of this T3 Code, so it deletes nothing."));
+  }
+  return yield* originOf(server.origin, true);
+});
 
 const signIn = (ttl: string, flags: ReadonlyArray<string>) =>
   shJson("t3", ["auth", "session", "issue", "--json", "--base-dir", T3_HOME, "--ttl", ttl, ...flags]) as Effect.Effect<
@@ -3413,8 +3436,9 @@ const tellThread = workflow(
       if (told.isNews) return yield* skip("Told.");
       if (sent.outcome === "failed") {
         if (sent.reason.includes("turn was stopped")) return yield* skip("You stopped the agent.");
-        // T3 Code says the first of a turn it lost sight of. With the second, only the answer may have been lost.
-        const isLost = sent.reason.includes("may still be running");
+        // T3 Code says the first of a turn it lost sight of, up to 0.1.18 only that the device didn't answer.
+        const isLost = /may still be running|turn was cut short: Environment \S+ refused t3_/.test(sent.reason);
+        // With this, only the answer may have been lost.
         const isUnsure = author.environment !== undefined && sent.reason.includes("could not be started");
         return yield* later(sent.reason, isLost || isUnsure ? { threadId: to.threadId, arrived: isLost } : undefined);
       }
@@ -3911,97 +3935,112 @@ const watch = workflow(
 
 // ---- Deleting old review threads ---------------------------------------------------------------
 
-/** How a time in T3 Code's database looks. */
-const TIME = "20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*";
+/** Whether a time in T3 Code's database is one, and written as T3 Code does. Only those can be compared as text. */
+const isTime = (column: string) => `strftime('%Y-%m-%dT%H:%M:%fZ', ${column}) IS ${column}`;
 /** How a turn of a thread can have ended. */
 const OVER = ["completed", "interrupted", "failed", "cancelled", "rolled_back"];
-
+/** Whether something in a thread isn't over, or in a state that isn't known here: a new version of T3 Code can have others. */
+const goesOn = (table: string, over: ReadonlyArray<string>) =>
+  `EXISTS (SELECT 1 FROM orchestration_v2_projection_${table} AS one WHERE one.thread_id = thread.thread_id
+     AND (one.status IS NULL OR one.status NOT IN (${over.map((status) => `'${status}'`).join(", ")})))`;
+const cutoff = () => new Date(Date.now() - KEEP_REVIEWS_DAYS * DAY).toISOString();
+// Each column in these queries has its table before it. SQLite can take one that is gone for one of the same name in another table.
 /**
  * Threads that T3Rabbit's reviews made, once the run has been over and the thread idle for 30 days.
  * Only a thread a run made names that run, so the threads that wrote the PRs never match.
- * T3 Code deletes a thread's side chats and subagents with it, so one stays while any of those was active since.
- * One whose agent is still at it, waits for an answer, or left something running is in use however long ago that began.
- * So is one in a state that isn't known here, as a new version of T3 Code can have others.
- * With `only`, finds just that one, if it is still among them.
  */
-const oldReviewThreads = Effect.fn(function* (only?: string) {
-  // Without its parent, nobody can tell which thread one is under. Times that aren't text like this can't be compared.
-  const odd = yield* rowsOf(
-    `SELECT thread.thread_id FROM orchestration_v2_projection_threads AS thread
-     WHERE thread.deleted_at IS NULL AND (thread.updated_at NOT GLOB $time
-       OR coalesce(json_type(thread.payload_json, '$.lineage.parentThreadId'), '') NOT IN ('null', 'text'))
-     LIMIT 1`,
-    { time: TIME },
+const REVIEW_THREADS = `
+  SELECT thread.thread_id AS id, thread.updated_at AS at FROM orchestration_v2_projection_threads AS thread
+  JOIN workflow_runs AS run ON run.run_id = json_extract(thread.payload_json, '$.workflowRun.runId')
+  WHERE json_extract(thread.payload_json, '$.workflowRun.workflow') = 't3rabbit'
+    AND json_extract(thread.payload_json, '$.lineage.workflowStep') = 1
+    AND run.workflow = 't3rabbit' AND run.ended_at < $before AND ${isTime("run.ended_at")}
+    AND thread.deleted_at IS NULL AND thread.updated_at < $before`;
+const PARENT = "json_extract(thread.payload_json, '$.lineage.parentThreadId')";
+
+/** Those, the oldest first. Fails if the database isn't as T3Rabbit knows it, or has other threads than T3 Code itself lists. */
+const oldReviewThreads = Effect.fn(function* () {
+  // T3 Code's word comes first, so that the database can only be ahead of it.
+  const listed = yield* withTools(async (call) => [...(await listThreads(call, {}, false)).values(), ...(await listThreads(call, {}, true)).values()]);
+  const all = new Map(
+    (yield* rowsOf(
+      `SELECT thread.thread_id AS id, ${PARENT} AS parent, thread.updated_at AS at,
+         coalesce(json_type(thread.payload_json, '$.lineage.parentThreadId') IN ('null', 'text')
+           AND json_type(thread.payload_json, '$.lineage.rootThreadId') = 'text'
+           AND (thread.deleted_at IS NOT NULL OR ${isTime("thread.updated_at")}), 0) AS isKnown
+       FROM orchestration_v2_projection_threads AS thread`,
+      {},
+    )).map((row) => [row.id as string, row]),
   );
-  if (odd.length > 0) return yield* Effect.fail(new Error("T3 Code keeps its threads in a way that T3Rabbit doesn't know, so it deletes none."));
-  const before = new Date(Date.now() - KEEP_REVIEWS_DAYS * DAY).toISOString();
-  // Each column has its table before it. SQLite can take one that is gone for one of the same name in another table.
-  const found = yield* rowsOf(
-    `WITH RECURSIVE
-       child(id, parent, at) AS (
-         SELECT thread.thread_id, json_extract(thread.payload_json, '$.lineage.parentThreadId'), thread.updated_at
-         FROM orchestration_v2_projection_threads AS thread WHERE thread.deleted_at IS NULL
-       ),
-       inUse(id) AS (
-         SELECT child.id FROM child WHERE child.at >= $before
-         UNION SELECT turn.thread_id FROM orchestration_v2_projection_runs AS turn
-           WHERE turn.status NOT IN (${OVER.map((status) => `'${status}'`).join(", ")})
-         UNION SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests AS request
-           WHERE request.status NOT IN ('resolved', 'expired', 'cancelled')
-         UNION SELECT agent.thread_id FROM orchestration_v2_projection_provider_threads AS agent
-           WHERE agent.thread_id IS NOT NULL AND coalesce(json_type(agent.payload_json, '$.pendingBackgroundTasks') <> 'array'
-             OR json_array_length(agent.payload_json, '$.pendingBackgroundTasks') > 0, 1)
-         UNION SELECT item.thread_id FROM orchestration_v2_projection_turn_items AS item
-           WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent') AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
-         UNION SELECT child.parent FROM child JOIN inUse ON child.id = inUse.id WHERE child.parent IS NOT NULL
-       )
-     SELECT thread.thread_id AS id
-     FROM orchestration_v2_projection_threads AS thread
-     JOIN workflow_runs AS run ON run.run_id = json_extract(thread.payload_json, '$.workflowRun.runId')
-     WHERE json_extract(thread.payload_json, '$.workflowRun.workflow') = 't3rabbit'
-       AND json_extract(thread.payload_json, '$.lineage.workflowStep') = 1
-       AND run.workflow = 't3rabbit' AND run.ended_at < $before AND run.ended_at GLOB $time
-       AND thread.deleted_at IS NULL
-       AND thread.thread_id NOT IN (SELECT inUse.id FROM inUse)${only === undefined ? "" : " AND thread.thread_id = $only"}
-     ORDER BY thread.updated_at LIMIT 200`,
-    { before, time: TIME, ...(only === undefined ? {} : { only }) },
-  );
-  return found.map((row) => row.id as string);
+  const isSame = ({ threadId, parentThreadId, updatedAt }: any) => {
+    const row = all.get(threadId);
+    return row !== undefined && row.parent === (parentThreadId ?? null) && row.at >= updatedAt;
+  };
+  if (![...all.values()].every((row) => row.isKnown === 1) || !listed.every(isSame)) {
+    return yield* Effect.fail(new Error("T3 Code keeps its threads in a way that T3Rabbit doesn't know, so it deletes none."));
+  }
+  return (yield* rowsOf(`${REVIEW_THREADS} ORDER BY at, id`, { before: cutoff() })).map((row) => row.id as string);
 });
 
 /**
- * Whether T3 Code itself says that a thread and all those under it have been idle for as long. Its database may be a copy
- * that it no longer uses, or mean something else by now.
+ * One of those and all threads under it, which T3 Code deletes with it: its side chats and subagents. Null if one of them
+ * was active since, or its agent is still at it, waits for an answer, or left something running, however long ago that began.
+ * One that is deleted can still have others under it.
  */
-const isSurelyOld = Effect.fn(function* (threadId: string) {
-  const all = yield* rowsOf(
+const idleFamily = Effect.fn(function* (threadId: string) {
+  const family = yield* rowsOf(
     `WITH RECURSIVE
-       child(id, parent) AS (
-         SELECT thread.thread_id, json_extract(thread.payload_json, '$.lineage.parentThreadId')
-         FROM orchestration_v2_projection_threads AS thread WHERE thread.deleted_at IS NULL
+       child(id, parent, root) AS MATERIALIZED (
+         SELECT thread.thread_id, ${PARENT}, json_extract(thread.payload_json, '$.lineage.rootThreadId')
+         FROM orchestration_v2_projection_threads AS thread
        ),
-       under(id) AS (SELECT $threadId UNION SELECT child.id FROM child JOIN under ON child.parent = under.id)
-     SELECT id FROM under`,
-    { threadId },
+       family(id) AS (
+         SELECT review.id FROM (${REVIEW_THREADS}) AS review WHERE review.id = $threadId
+         UNION SELECT child.id FROM child JOIN family ON child.parent = family.id OR child.root = family.id
+       )
+     SELECT family.id AS id, NOT (${isTime("thread.updated_at")} AND thread.updated_at < $before)
+       OR ${goesOn("runs", OVER)} OR ${goesOn("turn_items", OVER)} OR ${goesOn("runtime_requests", ["resolved", "expired", "cancelled"])}
+       OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads AS agent
+         WHERE (agent.thread_id = thread.thread_id OR agent.thread_id IS NULL AND json_extract(agent.payload_json, '$.appThreadId') = thread.thread_id)
+           AND coalesce(json_type(agent.payload_json, '$.pendingBackgroundTasks') <> 'array'
+             OR json_array_length(agent.payload_json, '$.pendingBackgroundTasks') > 0, 1)) AS isInUse
+     FROM family JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = family.id
+     WHERE thread.deleted_at IS NULL ORDER BY family.id`,
+    { threadId, before: cutoff() },
   );
-  return yield* withTools(async (call) => {
-    for (const { id } of all) {
-      const read = await call("t3_thread_read", { threadId: id, limit: 1, runLimit: 1 }).catch((error: Error) => {
+  return family.length > 0 && family.every((row) => row.isInUse === 0) ? family.map((row) => row.id as string) : null;
+});
+
+/** Whether a thread that was found can go: T3 Code itself also has to say that it and all those under it have been idle for as long. */
+const isSurelyOld = Effect.fn(function* (threadId: string) {
+  const family = yield* idleFamily(threadId);
+  if (family === null) return false;
+  const isOld = (time: unknown) => typeof time === "string" && Date.parse(time) < Date.parse(cutoff());
+  const isIdle = yield* withTools(async (call) => {
+    for (const id of family) {
+      const read = await call("t3_thread_read", { threadId: id, limit: 1, runLimit: 50 }).catch((error: Error) => {
         // Deleted meanwhile, or T3 Code never had it.
         if (isNotFound(error, id)) return null;
         throw error;
       });
-      const thread = read?.thread;
-      const isIdle = thread?.threadId === id && ["idle", ...OVER].includes(thread.status) && thread.pendingRequestCount === 0 && !thread.pendingBackgroundTasks?.length && !isWaiting(thread);
-      if (!isIdle || !(Date.parse(thread.updatedAt) < Date.now() - KEEP_REVIEWS_DAYS * DAY)) return false;
+      if (read === null) return false;
+      const { thread, recentRuns } = read;
+      const { pendingBackgroundTasks: left = [] } = thread;
+      if (thread.threadId !== id || !["idle", ...OVER].includes(thread.status) || !isOld(thread.updatedAt)) return false;
+      if (thread.pendingRequestCount !== 0 || !Array.isArray(left) || left.length > 0 || isWaiting(thread)) return false;
+      // Those that aren't over are always among these.
+      if (!recentRuns.every((run: any) => OVER.includes(run.status) && isOld(run.requestedAt) && (run.completedAt === null || isOld(run.completedAt)))) return false;
+      if ((await queueOf(call, {}, id)).length > 0) return false;
     }
     return true;
   });
+  // The user may have gone back to one of them meanwhile.
+  return isIdle && String(yield* idleFamily(threadId)) === String(family);
 });
 
 /** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
-const deleteOldRepos = Effect.fn(function* () {
-  yield* surelyOwnServer;
+const deleteOldRepos = Effect.fn(function* (runId: string) {
+  yield* surelyOwnOrigin(runId);
   const folder = join(CHECKOUTS, "repos");
   for (const name of (yield* listing(folder)) ?? []) {
     // Every review fetches first.
@@ -4025,27 +4064,30 @@ const deleteThread = (origin: string, token: string, threadId: string) =>
 const cleanup = workflow(
   "t3rabbit-cleanup",
   { version: 1, payload: Tick, triggers: [every("1 day")], concurrency: 1 },
-  Effect.fn(function* () {
+  Effect.fn(function* (_, run) {
     const cleaned = yield* within(
       "t3rabbit-checkout",
       { limit: 1 },
-      step.try("delete old copies of repos", { returns: Schema.Void }, deleteOldRepos()),
+      step.try("delete old copies of repos", { returns: Schema.Void }, deleteOldRepos(run.id)),
     );
     const deleted = yield* step.try(
       "delete old review threads",
       { returns: Schema.Number },
       Effect.gen(function* () {
-        yield* surelyOwnServer;
-        const old = yield* oldReviewThreads();
+        const origin = yield* surelyOwnOrigin(run.id);
+        const old: Array<string> = [];
+        for (const threadId of yield* oldReviewThreads()) {
+          if (old.length < 200 && (yield* isSurelyOld(threadId))) old.push(threadId);
+        }
         if (old.length === 0) return 0;
-        const origin = yield* t3Origin;
         // T3 Code's app may delete threads, so the sign-in for it ends right after.
         const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "t3rabbit cleanup"]);
         let count = 0;
         yield* Effect.gen(function* () {
           for (const threadId of old) {
-            // The user may have gone back to it, or to one under it, while others were deleted.
-            if ((yield* oldReviewThreads(threadId)).length === 0 || !(yield* isSurelyOld(threadId))) continue;
+            // Much can change while others are deleted.
+            if ((yield* surelyOwnOrigin(run.id)) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed, so T3Rabbit deletes no more."));
+            if (!(yield* isSurelyOld(threadId))) continue;
             yield* deleteThread(origin, token, threadId);
             count++;
           }

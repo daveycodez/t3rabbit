@@ -119,6 +119,8 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const asked = new Map<string, AgentTurnInput>();
   /** The first turn of each thread that a run made. */
   const made = new Map<string, AgentTurnInput>();
+  /** Turns on a device that can't be reached any more. */
+  const lost = new Set<string>();
   const agents = WorkflowAgents.of({
     start: Effect.fn("gradeWorkflow.agents.start")(function* (its) {
       // A later turn there has what the thread was made with, and `own` instead of a thread that was there before.
@@ -143,7 +145,8 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
       const said: any = agent(asked.get(turn.turnId)!);
       if (said.hang) return yield* Effect.never;
       while (said.held?.()) yield* Effect.sleep(100);
-      if (said.lost?.()) return yield* new WorkflowAgentError({ reason: "Environment a refused t3_thread_wait: unreachable" });
+      if (said.lost?.()) lost.add(turn.turnId);
+      if (lost.has(turn.turnId)) return yield* new WorkflowAgentError({ reason: "Environment a refused t3_thread_wait: unreachable" });
       return yield* Effect.succeed({
         ending: "completed" as const,
         detail: "",
@@ -151,9 +154,9 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
         ...said,
       });
     }),
-    // Every turn here has already completed, so there is nothing to stop.
+    // Every other turn here has already completed, so there is nothing to stop.
     interrupt: Effect.fn("gradeWorkflow.agents.interrupt")(function* (target) {
-      if ((agent as any).cantStop?.()) return yield* new WorkflowAgentError({ reason: "The device did not answer." });
+      if ((agent as any).cantStop?.() || lost.has(target.turnId!)) return yield* new WorkflowAgentError({ reason: "The device did not answer." });
       // One that still waits in the queue is taken out of it, as T3 Code does.
       const { readFileSync, renameSync, writeFileSync } = process.getBuiltinModule("node:fs");
       const file = `${process.env.FAKE}/state.json`, state = JSON.parse(readFileSync(file, "utf8")), queue = state.queue?.[target.threadId];
