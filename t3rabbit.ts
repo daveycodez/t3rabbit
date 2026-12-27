@@ -188,6 +188,8 @@ const State = Schema.Struct({
   posted: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** When the last reply came that the reviewer has read, by comment. One can come while it answers the one before. */
   read: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  /** The comments that need another ruling, also without a new reply, as what the last one went by was changed or deleted. */
+  recheck: Schema.optional(Schema.Array(Schema.String)),
   /** The last review that was drafted on GitHub. */
   draft: Schema.optional(Draft),
 });
@@ -724,7 +726,7 @@ const Comment = Schema.Struct({
   insisted: Schema.Boolean,
   /** Whether it got a reply since then. */
   refused: Schema.Boolean,
-  /** When it got a reply that no reviewer has read, if it did. */
+  /** When it got a reply that no reviewer has read, if it did. Empty if it needs another ruling without one. */
   unread: Schema.NullOr(Schema.String),
   /** The user's own replies that no reviewer has read, if they may say to remember or forget something, and whether that is saved. */
   notes: Schema.Array(Schema.Struct({ says: Schema.String, at: Schema.String, isSaved: Schema.Boolean })),
@@ -793,7 +795,7 @@ const noticeOthers = Effect.fn(function* (repo: string, own: string, written: Re
  * With this computer's id in that repo.
  */
 const readComments = Effect.fn(function* (pr: { readonly url: string; readonly repo: string; readonly number: number; readonly by?: string | undefined }) {
-  const { read = {}, posted = {} } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
+  const { read = {}, posted = {}, recheck = [] } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
   const { noted } = rulesIn(yield* rulesOf(pr.repo).get);
   const all: Array<Comment> = [];
   const written: Array<any> = [];
@@ -827,7 +829,8 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
       });
       const [from, to] = thread.line === null ? [thread.originalStartLine, thread.originalLine] : [thread.startLine, thread.line];
       const insisted = replies.findLastIndex(({ kind }: any) => kind === "insist");
-      const upTo = read[thread.id];
+      const isAgain = recheck.includes(thread.id);
+      const upTo = read[thread.id] ?? (isAgain ? "" : undefined);
       const since = upTo === undefined ? replies.findLastIndex(({ by }: any) => by === "reviewer") + 1 : 0;
       const fresh = replies.slice(since).filter(({ by, at }: any) => by !== "reviewer" && (upTo === undefined || at > upTo));
       const own = fresh.filter(({ by }: any) => by === "agent").map(({ says, at }: any) => ({ says, at, isSaved: at <= (noted[thread.id] ?? "") }));
@@ -841,7 +844,7 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
         canResolve: thread.viewerCanResolve,
         insisted: insisted !== -1,
         refused: insisted !== -1 && replies.slice(insisted).some(({ by }: any) => by !== "reviewer"),
-        unread: fresh.at(-1)?.at ?? null,
+        unread: fresh.at(-1)?.at ?? (isAgain ? "" : null),
         notes: own.some(({ says }: any) => MAY_NOTE.test(says)) ? own : [],
         replies: replies.map(({ kind: _, ...reply }: any) => reply),
       });
@@ -890,33 +893,41 @@ type Verdict = { readonly comment: Comment; readonly is: "fixed" | "dropped" | "
 type Notes = {
   readonly remember?: ReadonlyArray<string> | undefined;
   readonly forget?: ReadonlyArray<string> | undefined;
-  /** The replies that say so, as they were when it was saved. */
+  /** The replies that say so, as they were when it was saved. With those before them on any comment, as they were read together. */
   readonly from?: ReadonlyArray<Note> | undefined;
 };
 const SAYS = { fixed: "Fixed: ", dropped: "Dropped: ", insisted: "Still needed: ", "left open": "" };
 const KIND = { fixed: "fix", dropped: "drop", insisted: "insist", "left open": "answer" };
 /**
  * Puts what a reviewer said about earlier comments under them. One that got an answer from this review already gets no
- * second. Returns why it may not, if so, and the comments that have to be read again first.
+ * second. Returns why it may not, if so, and the comments that its verdict doesn't count for any more.
  */
-const Answered = Schema.Struct({ gone: Schema.String, changed: Schema.Array(Schema.String) });
+const Answered = Schema.Struct({ gone: Schema.String, skipped: Schema.Array(Schema.String) });
 const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, by: string, verdicts: ReadonlyArray<Verdict>) {
   const gone = yield* mayNotWrite(pr);
-  if (gone !== "" || verdicts.length === 0) return { gone, changed: [] };
+  if (gone !== "" || verdicts.length === 0) return { gone, skipped: [] };
   const { comments: now, computer } = yield* readComments(pr);
   /** Those where a reply was changed or deleted since. An answer could repeat what somebody took back, so only the user hears what was saved. */
   const changed: Array<string> = [];
+  const resolved: Array<string> = [];
+  const isStill = (thread: string, one: { readonly at: string; readonly by: string; readonly says: string }) =>
+    now.find(({ id }) => id === thread)?.replies.some(({ at, by, says }) => at === one.at && by === one.by && says === one.says);
   for (const { comment: { id, url, replies }, is, reason, remember = [], forget = [], from = [] } of verdicts) {
     const comment = now.find((one) => one.id === id);
-    const isThere = (one: { readonly at: string; readonly says: string; readonly by?: string }) =>
-      comment?.replies.some(({ at, by, says }) => at === one.at && by === (one.by ?? "agent") && says === one.says);
     const isAnswered = comment?.replies.some(({ run }) => run === runId);
     const noted = [...forget.map((one) => `Forgotten for ${pr.repo}: ${one}`), ...remember.map((rule) => `Remembered for ${pr.repo}: ${rule}`)];
     const isDone = is === "fixed" || is === "dropped";
-    if (comment === undefined || (!isAnswered && ![...replies.filter(({ by }) => by !== "reviewer"), ...from].every(isThere))) {
+    if (
+      comment === undefined ||
+      !replies.every((one) => one.by === "reviewer" || isStill(id, one)) ||
+      (!isAnswered && !from.every((one) => isStill(one.id, { ...one, by: "agent" })))
+    ) {
       changed.push(id);
-      if (comment !== undefined && !comment.resolved && comment.canResolve && is === "fixed") yield* resolve(id);
-      if (noted.length > 0) {
+      if (comment !== undefined && !comment.resolved && comment.canResolve && is === "fixed") {
+        yield* resolve(id);
+        resolved.push(id);
+      }
+      if (noted.length > 0 && !isAnswered) {
         yield* start(
           warning,
           { problem: "A reply of yours changed while T3Rabbit was answering it. This is what it had saved from it.", details: [...noted, `If that isn't right, say so in a new reply: ${url}`], once: true },
@@ -925,9 +936,15 @@ const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], run
       }
       continue;
     }
+    // The user can have resolved it meanwhile.
+    if (comment.resolved) resolved.push(id);
     if (comment.resolved && !hasReply(comment)) continue;
+    // Without a reply, the comment itself still says it. And one that is resolved by now isn't needed any more.
+    if (is === "insisted" && !comment.replies.some(({ by }) => by !== "reviewer")) continue;
+    const isOver = is === "insisted" && comment.resolved;
+    if (isOver && noted.length === 0) continue;
     if ((is !== "fixed" || hasReply(comment) || !comment.canResolve) && !isAnswered) {
-      yield* replyTo(id, `${signed(by)}${SAYS[is]}${cutTo(tidy([reason, ...noted].join("\n\n")), COMMENT_ROOM)}${mark(runId, KIND[is], computer)}`);
+      yield* replyTo(id, `${signed(by)}${isOver ? "" : SAYS[is]}${cutTo(tidy([...(isOver ? [] : [reason]), ...noted].join("\n\n")), COMMENT_ROOM)}${mark(runId, KIND[isOver ? "left open" : is], computer)}`);
     }
     if (!comment.resolved && comment.canResolve && isDone) yield* resolve(id);
   }
@@ -937,10 +954,14 @@ const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], run
   yield* note(pr.url, ({ latest, ...state }) => ({
     ...state,
     read: { ...state.read, ...Object.fromEntries(read) },
+    recheck: [
+      ...(state.recheck ?? []).filter((id) => !verdicts.some(({ comment }) => comment.id === id)),
+      ...changed.filter((id) => !resolved.includes(id) && now.some((one) => one.id === id && !one.resolved)),
+    ],
     // The next look then reads again what is left there.
     ...(changed.length > 0 ? { again: runId } : { latest }),
   }));
-  return { gone: "", changed };
+  return { gone: "", skipped: [...changed, ...resolved] };
 });
 
 /** The files a diff changes, and the lines of each that a comment can go on. */
@@ -2104,7 +2125,7 @@ const review = workflow(
       const noted: Record<string, { readonly remember: Array<string>; readonly forget: Array<string>; readonly from: ReadonlyArray<Note> }> = {};
       for (const [rule, id] of changed) {
         if (now.includes(rule) === rules.includes(rule)) continue;
-        const its = (noted[id] ??= { remember: [], forget: [], from: notes.filter((one) => one.id === id) });
+        const its = (noted[id] ??= { remember: [], forget: [], from: notes.slice(0, notes.findLastIndex((one) => one.id === id) + 1) });
         (now.includes(rule) ? its.remember : its.forget).push(rule);
       }
       return noted;
@@ -2218,8 +2239,8 @@ const review = workflow(
         ),
       );
       if (answer.gone !== "") return yield* skip(answer.gone);
-      /** Without those that have to be read again first, as the agent would make changes that nobody may want any more. */
-      const rulings = all.filter(({ comment }) => comment === null || !answer.changed.includes(comment.id));
+      /** Without those that are resolved by now or have to be read again, as the agent would make changes that nobody may want. */
+      const rulings = all.filter(({ comment }) => comment === null || !answer.skipped.includes(comment.id));
       const insisted = rulings.filter(({ is }) => is === "still needed");
       /** Without those on GitHub if someone else opened the PR, who has the answer there. */
       const forThread = (some: typeof rulings) => some.filter(({ comment }) => pr.by === undefined || comment === null);
