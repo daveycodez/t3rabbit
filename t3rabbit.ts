@@ -258,7 +258,7 @@ const Told = Schema.Struct({
   for: Schema.NullOr(Schema.String),
   /** Null if it was for a new thread. */
   threadId: Schema.NullOr(Schema.String),
-  /** What that was called, as long as nobody knows whether T3 Code opened it. */
+  /** What a new thread was called, as long as nobody knows whether T3 Code opened it. Also for one that may be it. */
   title: Schema.optional(Schema.String),
   environment: Schema.optional(Schema.String),
   /** Without any of these the thread has it. This is the run that is still sending it, by its key. */
@@ -363,7 +363,12 @@ const Untold = Schema.Struct({
   tries: Schema.Number,
   notBefore: Schema.Number,
   /** The thread that may have it already, as its device dropped off during the last try, and whether it surely has. */
-  sent: Schema.optional(Schema.Struct({ threadId: Schema.String, arrived: Schema.Boolean })),
+  sent: Schema.optional(Schema.Struct({
+    threadId: Schema.String,
+    arrived: Schema.Boolean,
+    /** Whether it only has it if it is the new one, which T3 Code never said that it opened. */
+    isNew: Schema.optional(Schema.Boolean),
+  })),
   /** What a new thread for it was called, which may be there even if T3 Code never said so. */
   opened: Schema.optional(Schema.String),
   /** Why the new thread couldn't be opened. */
@@ -2172,15 +2177,26 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
     },
     /** Who hears what a thread asked for: itself wherever it moved, or the one that handed it the work. Null if it is archived or gone. */
     nowAt: (threadId: string): Author | null => asked.get(threadId) ?? null,
-    /** The threads of this computer with a title, also those that are archived: where each was, and every place it moved to. */
-    called: (title: string) =>
-      here.filter((thread) => thread.title === title).map((thread) => {
-        const places = [{ threadId: thread.threadId as string, environment: undefined as string | undefined }];
-        for (let to: Where | undefined = thread.movedTo; to && places.length < 20; to = find(to)?.movedTo) {
-          places.push({ threadId: to.threadId, environment: to.environmentId === home ? undefined : to.environmentId });
-        }
-        return places;
-      }),
+    /**
+     * The threads that can be a new one for a PR: with the title it got, with the PR, or the one that would get the message
+     * now. Also those that are archived. Each as the place where it was, and every place it moved to.
+     */
+    canBeNew: (title: string | undefined, url: string, author: Author | null) => {
+      const all = everywhere
+        .filter((thread) =>
+          (thread.environment === undefined && thread.title === title) ||
+          (!isOff(thread.environment) && (thread.pullRequests ?? []).some(isPr(url))) ||
+          (author !== null && isAt(thread, author)),
+        )
+        .map((thread) => {
+          const places = [{ threadId: thread.threadId as string, environment: thread.environment as string | undefined }];
+          for (let to: Where | undefined = thread.movedTo; to && places.length < 20; to = find(to)?.movedTo) {
+            places.push({ threadId: to.threadId, environment: to.environmentId === home ? undefined : to.environmentId });
+          }
+          return places;
+        });
+      return all.filter(([first]) => !all.some(([, ...rest]) => rest.some((place) => isAt(place, first!))));
+    },
     /** How the user can tell which thread it is. */
     nameOf: ({ threadId, environment }: Author) => {
       const title = find({ environmentId: environment ?? home, threadId })?.title;
@@ -4241,7 +4257,11 @@ const tellThread = workflow(
       if (looked.outcome === "failed") return yield* later(looked.reason, before);
       arrived = looked.value;
     }
-    const hasIt = step("note who has it", { returns: Schema.Void }, Effect.asVoid(noteTold(url, told, to)));
+    const hasIt = step(
+      "note who has it",
+      { returns: Schema.Void },
+      Effect.asVoid(Effect.andThen(noteTold(url, told, to), arrived && before?.isNew ? noteTold(url, told, { threadId: null }) : Effect.void)),
+    );
     if (arrived) yield* hasIt;
     if (arrived && told.isReport) return yield* skip("Told.");
     let says = "";
@@ -5015,18 +5035,24 @@ const look = Effect.fn(function* () {
     // T3 Code may have opened a new thread and never said so. That can be archived by now, or have moved, or have another
     // title. Then it can still be the one that has the PR.
     let mayBeOpen = false;
+    /** Whether it is the new one that would get the message now, which has it. */
+    let isThere = false;
     for (const one of yield* noted) {
       const { unsure } = one;
       if (one.threadId !== null || unsure === undefined) continue;
       const its = { ...message, to: one.for ?? undefined };
-      const looked = yield* Effect.forEach([...all.called(one.title ?? ""), ...(author === null ? [] : [[author]])], (places) =>
+      // Those that got the message otherwise say nothing of a new one.
+      const got = (yield* noted).filter((other) => other.for === one.for && other.threadId !== null && other.title === undefined);
+      const looked = yield* Effect.forEach(all.canBeNew(one.title, url, author), (places) =>
         Effect.map(
           Effect.forEach(places, (place) =>
-            Effect.match(hasMessage(place, unsure, message.since), {
-              onSuccess: (has): boolean | null => has,
-              // Null if its device doesn't say so now.
-              onFailure: (error) => (isNotFound(error, place.threadId) ? false : null),
-            }),
+            got.some((other) => isAt(other, place))
+              ? Effect.succeed(false)
+              : Effect.match(hasMessage(place, unsure, message.since), {
+                  onSuccess: (has): boolean | null => has,
+                  // Null if its device doesn't say so now.
+                  onFailure: (error) => (isNotFound(error, place.threadId) ? false : null),
+                }),
           ),
           (has) => ({ places, has }),
         ),
@@ -5035,6 +5061,7 @@ const look = Effect.fn(function* () {
       if (it !== undefined) {
         yield* noteTold(url, its, one);
         for (const place of it.places) yield* noteTold(url, its, place);
+        isThere ||= isIts(one) && it.places.some((place) => isAt(place, author));
       } else if (author === null) {
         // It can take T3 Code a while. The message it was for comes back when that is over.
         if (looked.some(({ has }) => has.includes(null)) || (!isIts(one) && now - one.at < 5 * MINUTE)) mayBeOpen = true;
@@ -5149,17 +5176,21 @@ const look = Effect.fn(function* () {
       // It can be the new one that the user said yes to, if T3 Code never said that it was opened. Another one can have the
       // same title, but not the id of this review. New ones are only opened here, not on other devices.
       const canBe = message.opened !== undefined && message.allowed?.to === null && author.environment === undefined;
-      if (!canBe || !(yield* Effect.orElseSucceed(hasMessage(author, message.message, message.since), () => false))) {
+      if (!isThere && (!canBe || !(yield* Effect.orElseSucceed(hasMessage(author, message.message, message.since), () => false)))) {
         yield* askFirst();
         continue;
       }
+      yield* noteTold(url, message, { threadId: null });
       its = { ...message, sent: { threadId: author.threadId, arrived: true }, allowed: { to } };
     }
     const { failed: _, ...rest } = its;
-    const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
+    // Once it was seen there, it counts as told, also if the thread has gone on so far that it isn't among the last messages.
+    const sent = isThere
+      ? { threadId: author.threadId, arrived: true }
+      : (its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false, ...(asker === null ? { isNew: true } : {}) } : undefined));
     // With the slash, it isn't how the keys of later tries start, or those of reports.
     const key = `${url}@${message.about}/${message.tries}${suffixOf(message) || "/"}`;
-    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key, unsure: message.message.slice(0, 500) });
+    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key, unsure: message.message.slice(0, 500), ...(sent?.isNew ? { title: message.opened } : {}) });
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key, subject: url });
     yield* forget;
     // One that only hears of it doesn't have the PR.
