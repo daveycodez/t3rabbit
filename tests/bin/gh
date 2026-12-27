@@ -9,7 +9,7 @@ const save = () => { fs.writeFileSync(S + ".gh", JSON.stringify(s)); fs.renameSy
 const free = () => { try { fs.rmdirSync(L); } catch {} };
 process.on("exit", free);
 /** As gh shows what GitHub refuses. */
-const refuse = (message) => { console.log(JSON.stringify({ data: {}, errors: [{ type: "UNPROCESSABLE", message }] })); die(`gh: ${message}`); };
+const refuse = (message, type = "UNPROCESSABLE") => { console.log(JSON.stringify({ data: {}, errors: [{ type, message }] })); die(`gh: ${message}`); };
 const die = (m) => { console.error(m); process.exit(1); };
 const say = (data) => console.log(JSON.stringify({ data }));
 const v = {}; a.forEach((x, i) => { if (a[i - 1] === "-f" || a[i - 1] === "-F") { const at = x.indexOf("="); v[x.slice(0, at)] = a[i - 1] === "-F" ? Number(x.slice(at + 1)) : x.slice(at + 1); } });
@@ -45,17 +45,17 @@ if (v.query?.includes("state headRefOid baseRefName")) {
     fs.writeFileSync(U, JSON.stringify(was)); say({ nodes });
   } else if (q.includes("node(id: $repo)")) say({ node: { pullRequests: list(open.filter((p) => `ID:${p.repo}` === v.repo)) } });
   else if (q.includes("drafts:")) {
-    const all = mine.reviews ?? []; say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: mine.url, reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, posted: { nodes: (mine.threads ?? []).slice(-100).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map(written) } })) } } } });
+    const all = mine.reviews ?? []; say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: mine.url, reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, reviewThreads: { nodes: (mine.threads ?? []).slice(-100).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map(written) } })) } } } });
   } else if (q.includes("reviewThreads(")) {
     const from = v.after ? +v.after : 0, all = mine.threads ?? [];
-    say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) }, reviewThreads: { pageInfo: { hasNextPage: from + 3 < all.length, endCursor: String(from + 3) }, nodes: all.slice(from, from + 3).map((t) => ({ id: t.id, isResolved: t.resolved, viewerCanResolve: isMine(mine) || ["ADMIN", "MAINTAIN", "WRITE"].includes(mine.perm ?? "ADMIN"), path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map(written) } })) } } } });
+    say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) }, reviewThreads: { pageInfo: { hasNextPage: from + 3 < all.length, endCursor: String(from + 3) }, nodes: all.slice(from, from + 3).map((t) => ({ id: t.id, isResolved: t.resolved, viewerCanResolve: isMine(mine) || ["ADMIN", "MAINTAIN", "WRITE"].includes(mine.perm ?? "ADMIN"), path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map((c, i) => ({ id: `C ${t.id} ${i}`, ...written(c) })) } })) } } } });
   } else if (q.includes("addPullRequestReview(")) {
-    const p = s.prs.find((p) => p.url === v.pr); if (p.reviews?.some((r) => r.state === "PENDING")) refuse("User can only have one pending review per pull request");
+    const p = s.prs.find((p) => p.url === v.pr); if (s.forbidden) refuse("Resource not accessible", "FORBIDDEN"); if (s.draftNow) { delete s.draftNow; (p.reviews ??= []).push({ id: "D", state: "PENDING", body: "my notes", url: "d" }); save(); } if (p.reviews?.some((r) => r.state === "PENDING")) refuse("User can only have one pending review per pull request");
     // One that is wrong is enough for none of it to be taken.
     if (v.threads.some((t) => s.noLines || !has(p, t.path, t.line) || (t.startLine !== undefined && (t.startLine >= t.line || !has(p, t.path, t.startLine))))) refuse("Line could not be resolved");
     const r = id("PRR"); (p.reviews ??= []).push({ id: r, state: "COMMENTED", body: v.body, url: `${p.url}#${r}`, commit: v.commit, createdAt: now() });
     for (const { body, ...at } of v.threads) { const t = id("T"); (p.threads ??= []).push({ id: t, ...at, resolved: false, comments: [{ body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); }
-    save(); say({ addPullRequestReview: { pullRequestReview: { url: p.reviews.at(-1).url } } });
+    save(); say({ addPullRequestReview: { pullRequestReview: { url: p.reviews.at(-1).url, comments: { nodes: v.threads.map((t, i) => ({ id: `C ${p.threads.at(i - v.threads.length).id} 0`, body: t.body })) } } } });
   } else if (q.includes("addPullRequestReviewThreadReply(")) {
     const p = byThread(v.thread); p.threads.find((t) => t.id === v.thread).comments.push({ body: v.body, url: `${p.url}#r`, createdAt: now(), state: "SUBMITTED", by: "me" }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); say({ addPullRequestReviewThreadReply: { comment: { id: "x" } } });
   } else if (q.includes("resolveReviewThread(")) { const its = byThread(v.thread); if (!isMine(its) && ["READ", "TRIAGE"].includes(its.perm)) die("Resource not accessible"); byThread(v.thread).threads.find((t) => t.id === v.thread).resolved = true; save(); say({ resolveReviewThread: { thread: { id: v.thread } } });
@@ -66,7 +66,7 @@ if (v.query?.includes("state headRefOid baseRefName")) {
 } else if (a[0] === "api" && a[1].endsWith("/comments")) {
   fs.appendFileSync(path.join(F, "gh.log"), "file comment\n"); const at = s.failOn?.findIndex((f) => f.on === "file comment" && --f.left < 0) ?? -1; let after = false; if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (!f.after) { save(); die("HTTP 502"); } after = true; } else if (s.failOn) save();
   const p = s.prs.find((p) => a[1] === `repos/${p.repo}/pulls/${p.number}/comments`); if (v.subject_type !== "file" || s.noFiles?.includes(v.path) || !has(p, v.path) || p.reviews?.some((r) => r.state === "PENDING")) die("gh: Validation Failed (HTTP 422)");
-  const t = id("T"); (p.threads ??= []).push({ id: t, path: v.path, resolved: false, comments: [{ body: v.body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); if (s.whilePosting) { Object.assign(p, s.whilePosting); delete s.whilePosting; save(); } if (after) die("HTTP 502"); console.log("{}");
+  const t = id("T"); (p.threads ??= []).push({ id: t, path: v.path, resolved: false, comments: [{ body: v.body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); if (s.whilePosting) { Object.assign(p, s.whilePosting); delete s.whilePosting; save(); } if (after) die("HTTP 502"); console.log(JSON.stringify({ node_id: `C ${t} 0` }));
 } else if (a[0] === "api") {
   if (s.noStatus) die("HTTP 403"); (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context }); save(); console.log("{}");
 } else if (a[0] === "repo" && a[1] === "clone") { free(); cp.execFileSync("/usr/bin/git", ["clone", "-q", "--no-checkout", path.join(F, "origin"), a[3]], { stdio: "inherit" });
