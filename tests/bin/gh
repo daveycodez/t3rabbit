@@ -14,7 +14,10 @@ const v = {}; a.forEach((x, i) => { if (a[i - 1] === "-f" || a[i - 1] === "-F") 
 const now = () => new Date(Date.now() + (s.ahead ?? 0)).toISOString(), id = (p) => `${p}_${s.n = (s.n ?? 0) + 1}`;
 const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origin"), ...x], { encoding: "utf8" });
 const has = (p, file, line) => { const d = git("diff", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
-if (a[0] === "api" && a[1] === "graphql") {
+if (v.query?.includes("state headRefOid baseRefName")) {
+  const p = s.prs.find((p) => p.repo === `${v.owner}/${v.name}` && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
+  say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { viewerPermission: p.perm ?? "ADMIN" } } } });
+} else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("reviewThreads") ? "comments" : q.includes("drafts") ? "reviews" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
   const at = s.failOn?.findIndex((f) => q.includes(f.on) && --f.left < 0) ?? -1; let after = false;
@@ -60,8 +63,5 @@ if (a[0] === "api" && a[1] === "graphql") {
   const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); const is = s.can?.[who]; if (is === undefined) die("Must have push access to view collaborator permission. (HTTP 403)"); console.log(JSON.stringify({ permission: is, role_name: is }));
 } else if (a[0] === "api") {
   if (s.noStatus) die("HTTP 403"); (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context }); save(); console.log("{}");
-} else if (a[0] === "pr" && a[1] === "view") {
-  const p = s.prs.find((p) => p.url === a[2]); if (!p || p.gone) die("GraphQL: Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
-  console.log(JSON.stringify({ headRefOid: p.sha, state: p.state, baseRefName: "main" }));
 } else if (a[0] === "repo" && a[1] === "clone") { free(); cp.execFileSync("/usr/bin/git", ["clone", "-q", "--no-checkout", path.join(F, "origin"), a[3]], { stdio: "inherit" });
 } else die("unexpected gh " + a.join(" "));
