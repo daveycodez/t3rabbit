@@ -3076,19 +3076,32 @@ const review = workflow(
             Schema.Struct(Earlier(together)),
           );
     const foundNow = all.filter(({ isSecurity }) => isSecurity);
-    const keptNow = isLate || apart.length === 0
-      ? null
-      : yield* askOne(
-          "kept",
-          [
-            ASK_KEPT,
-            ...about,
-            listing(apart),
-            ...answered,
-            ...(foundNow.length === 0 ? [] : [`These are new. Say \`dropped\` for one above that is the same as one of these:\n\n${foundNow.map(barredItem).join("\n\n")}`]),
-          ].join("\n\n"),
-          Schema.Struct(Earlier(apart)),
-        );
+    const askKept = (found: typeof foundNow) => ({
+      brief: [
+        ASK_KEPT,
+        ...about,
+        listing(apart),
+        ...answered,
+        ...(found.length === 0 ? [] : [`These are new. Say \`dropped\` for one above that is the same as one of these:\n\n${found.map(barredItem).join("\n\n")}`]),
+      ].join("\n\n"),
+      returns: Schema.Struct(Earlier(apart)),
+    });
+    let keptNow: Did | undefined;
+    if (!isLate && apart.length > 0) {
+      if (foundNow.some(({ fromSecurity }) => fromSecurity)) {
+        // As with the step above, what a security review found only goes to models that may do one.
+        const job: Job = { name: "kept, with those of security", list: security.from, use: 1, last: writers, isBeside: true, ask: () => askKept(foundNow) };
+        const went = yield* goRound(job, yield* readyFor(job));
+        if (went.gone !== "") return yield* skip(went.gone);
+        if (went.isStopped) return yield* stop(STOPPED);
+        keptNow = went.did[0];
+      }
+      if (keptNow === undefined) {
+        // If none of them can just now, the rest doesn't wait for that. The others do it without those.
+        const { brief, returns } = askKept(foundNow.filter(({ fromSecurity }) => !fromSecurity));
+        keptNow = yield* askOne("kept", brief, returns);
+      }
+    }
     const earlier = { ...decided?.value.earlier, ...keptNow?.value.earlier };
     const pointOf = ({ where, title, problem, severity, isSecurity }: Found): Point => ({
       where,
