@@ -854,25 +854,17 @@ type Notes = { readonly remember?: ReadonlyArray<string> | undefined; readonly f
 const SAYS = { fixed: "Fixed: ", dropped: "Dropped: ", insisted: "Still needed: ", "left open": "" };
 const KIND = { fixed: "fix", dropped: "drop", insisted: "insist", "left open": "answer" };
 /**
- * Puts what a reviewer said about earlier comments under them, and saves what the user said to remember. One that got an
- * answer from this review already gets no second. Returns why it may not, if so.
+ * Puts what a reviewer said about earlier comments under them. One that got an answer from this review already gets no
+ * second. Returns why it may not, if so.
  */
 const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, by: string, verdicts: ReadonlyArray<Verdict>) {
   const gone = yield* mayNotWrite(pr);
   if (gone !== "" || verdicts.length === 0) return gone;
   const { comments: now, computer } = yield* readComments(pr);
-  const added = verdicts.flatMap(({ remember = [] }) => remember);
-  const dropped = verdicts.flatMap(({ forget = [] }) => forget);
-  if (added.length > 0 || dropped.length > 0) {
-    yield* rulesOf(pr.repo).update((last) => [
-      ...Option.getOrElse(last, (): ReadonlyArray<string> => []).filter((one) => !added.includes(one) && !dropped.includes(one)),
-      ...added,
-    ]);
-  }
   for (const { comment: { id }, is, reason, remember = [], forget = [] } of verdicts) {
     const comment = now.find((one) => one.id === id);
     if (comment === undefined || (comment.resolved && !hasReply(comment))) continue;
-    const noted = [...forget.map((one) => `Forgotten for ${pr.repo}: ${one}`), ...remember.map((rule) => `Remembered for ${pr.repo}: ${rule}`)];
+    const noted = !hasReply(comment) ? [] : [...forget.map((one) => `Forgotten for ${pr.repo}: ${one}`), ...remember.map((rule) => `Remembered for ${pr.repo}: ${rule}`)];
     const isAnswered = comment.replies.some(({ run }) => run === runId);
     if ((is !== "fixed" || hasReply(comment) || !comment.canResolve) && !isAnswered) {
       yield* replyTo(id, `${signed(by)}${SAYS[is]}${cutTo(tidy([reason, ...noted].join("\n\n")), COMMENT_ROOM)}${mark(runId, KIND[is], computer)}`);
@@ -946,45 +938,69 @@ const tidy = (words: string) =>
     .replace(new RegExp(`${CHECKOUTS.replace(/[.\\]/g, "\\$&")}/runs/[^/\\s]+/code/`, "g"), "")
     .replaceAll(HOME, "~");
 
+const REVIEWS = `query($owner: String!, $name: String!, $number: Int!) {
+  viewer { id }
+  repository(owner: $owner, name: $name) { id pullRequest(number: $number) {
+    id
+    reviews(last: 100) { nodes { url body state author { ... on User { id } } } }
+    drafts: reviews(last: 1, states: PENDING) { nodes { id body lastEditedAt comments(first: 100) { pageInfo { hasNextPage } nodes { body lastEditedAt } } } }
+  } }
+}`;
+/** The most comments of a draft that can be looked at. */
+const DRAFT_LIMIT = 100;
+/** The review that a run has posted on a PR already, if it has, and the draft there from the user's account. GitHub allows one. */
+const reviewsOn = Effect.fn(function* (pr: Pr, runId: string) {
+  const { viewer, repository } = yield* graphql(REVIEWS, inRepo(pr));
+  const { id, reviews, drafts } = repository.pullRequest;
+  const computer = yield* computerIn(repository, viewer);
+  const isIts = ({ body }: any) => {
+    const [, kind, run] = MARK.exec(body) ?? [];
+    return kind === "review" && run === runId;
+  };
+  const done = reviews.nodes.find((one: any) => one.state !== "PENDING" && one.author?.id === viewer.id && isIts(one));
+  const [draft] = drafts.nodes;
+  return {
+    id: id as string,
+    computer,
+    done: done?.url as string | undefined,
+    draft: draft === undefined ? undefined : {
+      id: draft.id as string,
+      isIts: isIts(draft),
+      /** Whether all of it is T3Rabbit's. The user can add to it or change it on GitHub, and then it is theirs. */
+      isOurs:
+        COMPUTER.exec(draft.body)?.[1] === computer &&
+        !draft.comments.pageInfo.hasNextPage &&
+        draft.comments.nodes.every(({ body }: any) => MARK.exec(body)?.[1] === "comment") &&
+        [draft, ...draft.comments.nodes].every(({ lastEditedAt }: any) => lastEditedAt === null),
+    },
+  };
+});
+const dropDraft = (review: string) =>
+  graphql(
+    `mutation($review: ID!) { deletePullRequestReview(input: { pullRequestReviewId: $review }) { pullRequestReview { id } } }`,
+    { review },
+  );
+
 const Posted = Schema.Struct({ url: Schema.String, gone: Schema.String });
 /**
  * Posts a review with a comment for each point, from the model that found it. Posts nothing twice, also when it was cut off
- * halfway. `gone` is why it may not, if so.
+ * halfway. `gone` is why it may not, if so. The draft is deleted when the review ends then.
  */
 const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
-  const { viewer, repository } = yield* graphql(
-    `query($owner: String!, $name: String!, $number: Int!) {
-      viewer { id }
-      repository(owner: $owner, name: $name) { id pullRequest(number: $number) {
-        id
-        reviews(last: 100) { nodes { id url body state } }
-        drafts: reviews(last: 1, states: PENDING) { nodes { id body comments(first: 100) { nodes { body } } } }
-      } }
-    }`,
-    inRepo(pr),
-  );
-  const { pullRequest } = repository;
-  const isIts = ({ body }: any) => MARK.exec(body)?.[2] === runId;
-  const done = pullRequest.reviews.nodes.find((one: any) => one.state !== "PENDING" && isIts(one));
-  if (done) return { url: done.url as string, gone: "" };
-  const computer = yield* computerIn(repository, viewer);
-  const drop = (review: string) =>
-    graphql(
-      `mutation($review: ID!) { deletePullRequestReview(input: { pullRequestReviewId: $review }) { pullRequestReview { id } } }`,
-      { review },
-    );
-  const [draft] = pullRequest.drafts.nodes;
-  // Also one that a cancelled review left. But the user can have added comments of their own to it.
-  const isLeft = draft !== undefined && (isIts(draft) || COMPUTER.exec(draft.body)?.[1] === computer) && draft.comments.nodes.every(({ body }: any) => MARK.test(body));
-  if (isLeft) yield* drop(draft.id);
+  const { id, computer, done, draft } = yield* reviewsOn(pr, runId);
+  if (done !== undefined) return { url: done, gone: "" };
   const early = yield* mayNotWrite(pr);
   if (early !== "") return { url: "", gone: early };
-  if (draft !== undefined && !isLeft) return yield* Effect.fail(new Error("You have a review of your own on this PR that isn't submitted yet, and GitHub allows only one."));
+  const notMine = Effect.fail(new Error("You have a review of your own on this PR that isn't submitted yet, and GitHub allows only one."));
+  if (draft !== undefined) {
+    if (!draft.isOurs) return yield* notMine;
+    yield* dropDraft(draft.id);
+  }
   const review = (yield* graphql(
     `mutation($pr: ID!, $commit: GitObjectID!, $body: String!) {
       addPullRequestReview(input: { pullRequestId: $pr, commitOID: $commit, body: $body }) { pullRequestReview { id } }
     }`,
-    { pr: pullRequest.id, commit: pr.sha, body: `${says}${mark(runId, "review", computer)}` },
+    { pr: id, commit: pr.sha, body: `${says}${mark(runId, "review", computer)}` },
   )).addPullRequestReview.pullRequestReview.id as string;
   /** What each comment says, by its thread. */
   const posted: Record<string, string> = {};
@@ -1006,6 +1022,7 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   const files = changedIn(diff);
   const loose: Array<string> = [];
   for (const point of points) {
+    const isFull = Object.keys(posted).length >= DRAFT_LIMIT;
     const where = cutTo(tidy(point.where), 1000);
     const place = placeIn(files, where);
     const words = cutTo(tidy(point.problem), COMMENT_ROOM);
@@ -1013,6 +1030,10 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
     const start = signed(point.by);
     const isExact = place !== null && where.replace("–", "-") === placeName(place);
     const end = mark(runId, "comment", computer);
+    if (isFull) {
+      loose.push(named);
+      continue;
+    }
     if (place?.to != null && (yield* add(place, `${start}${isExact ? words : named}${end}`))) continue;
     if (place !== null && (yield* add({ path: place.path, from: null, to: null }, `${start}${isExact && place.to === null ? words : named}${end}`))) continue;
     // About something else than a changed file. It still needs a comment of its own, to be replied to and resolved.
@@ -1023,10 +1044,10 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   // Before anyone else can see and edit them, and even if GitHub's answer to what follows gets lost.
   yield* note(pr.url, (state) => ({ ...state, posted: { ...state.posted, ...posted } }));
   const gone = yield* mayNotWrite(pr);
-  if (gone !== "") {
-    yield* drop(review);
-    return { url: "", gone };
-  }
+  if (gone !== "") return { url: "", gone };
+  // Last, as the user may have added something to it by now.
+  const now = (yield* reviewsOn(pr, runId)).draft;
+  if (now?.id !== review || !now.isOurs) return yield* notMine;
   const { pullRequestReview } = (yield* graphql(
     `mutation($review: ID!, $body: String!) {
       submitPullRequestReview(input: { pullRequestReviewId: $review, event: COMMENT, body: $body }) { pullRequestReview { url } }
@@ -1729,6 +1750,11 @@ const review = workflow(
         yield* disk(() => rm(runFolder(end.id), { recursive: true, force: true }));
         yield* Effect.ignore(git(repoFolder(pr.repo), ["worktree", "prune"]));
         if (end.outcome === "completed") return;
+        // It would keep the user from starting a review there. If this fails, T3 Code runs all of it again later.
+        if (pr.posts && pr.of === "push") {
+          const { draft } = yield* reviewsOn(pr, end.id);
+          if (draft?.isIts && draft.isOurs) yield* dropDraft(draft.id);
+        }
         // It never got to say how it went. One of a commit that is replaced says so on that one.
         yield* showCheck(pr, "error", end.reason ?? "The review was cancelled.");
         // The PR may come back to this commit, or be opened again. If something changed, the next look starts another one.
@@ -1983,6 +2009,31 @@ const review = workflow(
       }
       return noted;
     });
+    /**
+     * Saves that, in a step of its own, as one that is done never runs again. Otherwise a review that waits to answer could
+     * bring back what the user had forgotten since, on another PR. It comes before the answer, which says that it is saved.
+     */
+    const save = Effect.fn(function* (noted: Record<string, Notes>) {
+      if (Object.keys(noted).length === 0) return;
+      const gone = yield* step(
+        "save what to remember",
+        { returns: Schema.String },
+        Effect.gen(function* () {
+          const gone = yield* mayNotWrite(pr);
+          if (gone !== "") return gone;
+          // Not what the user has deleted since.
+          const left = (yield* commentsOn(pr)).filter(hasReply).flatMap(({ id }) => noted[id] ?? []);
+          const remember = left.flatMap(({ remember = [] }) => remember);
+          const forget = left.flatMap(({ forget = [] }) => forget);
+          yield* rulesOf(pr.repo).update((last) => [
+            ...Option.getOrElse(last, (): ReadonlyArray<string> => []).filter((one) => !remember.includes(one) && !forget.includes(one)),
+            ...remember,
+          ]);
+          return "";
+        }),
+      );
+      if (gone !== "") return yield* skip(gone);
+    });
     /** Counts what is still open once this review is posted, and shows on the commit what of that is on GitHub. */
     const finish = Effect.fn(function* (posted: number, link: string, also: string) {
       return yield* step(
@@ -1997,7 +2048,8 @@ const review = workflow(
           const none = !pr.isPrivate ? "No open comments" : pr.of === "replies" ? "Nothing left open" : "Nothing found";
           const says = pr.of === "replies" ? `${all} open` : all === posted ? count(posted, "finding") : `${count(posted, "finding")}, ${all} open`;
           // If the repo changed since, the count may give away more than it should.
-          const isSame = whatChanged(pr, yield* prNow(pr.url)) === "";
+          const now = yield* prNow(pr.url);
+          const isSame = whatChanged(pr, now) === "" && postsOn(now.permission, now.repo) === pr.posts;
           yield* showCheck(pr, "success", isSame ? `${all === 0 ? none : says}${also}` : "Reviewed", link);
           return {
             open: all + kept,
@@ -2044,6 +2096,7 @@ const review = workflow(
       const forThread = (all: typeof rulings) => all.filter(({ comment }) => pr.by === undefined || comment === null);
       const onGitHub = forThread(insisted).flatMap(({ comment }) => (comment === null ? [] : [comment]));
       const inThread = insisted.filter(({ comment }) => comment === null);
+      yield* save(noted);
       const gone = yield* step(
         "answer",
         { returns: Schema.String },
@@ -2190,6 +2243,7 @@ const review = workflow(
     const by = isSecured ? `${nameOf(reviewer)} and ${nameOf(security.by)}` : nameOf(reviewer);
 
     const verdicts = open.map((one) => ({ ...one, ...(earlier[one.name] ?? { is: "still needed", reason: "" }) }));
+    yield* save(noted);
     const gone = yield* step(
       "answer",
       { returns: Schema.String },
