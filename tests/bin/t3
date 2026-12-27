@@ -22,6 +22,7 @@ if (a[0] === "thread" && a[1] === "start") {
 }
 if (a[0] === "usage" && a[1] === "limits") {
   const f = JSON.parse(fs.readFileSync(process.env.FAKE + "/state.json", "utf8"));
+  fs.appendFileSync(process.env.FAKE + "/usage.log", "x");
   if (f.usageSays !== undefined) { console.log(f.usageSays); process.exit(0); }
   if (!f.usage) { console.error("no answer for me@secret.dev"); process.exit(1); }
   // `usage` has the windows of each provider. The rest is only there to see that it goes nowhere.

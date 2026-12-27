@@ -49,7 +49,7 @@ When a reviewer is out of usage, the next one on the list takes its place, and n
 
 - The check, the PR's comment and a message in T3 Code all say this. The check stays pending. The PR's thread is told too, and once more when the review goes on. A PR without a thread doesn't get one for this.
 - The review runs a minute after that time. If you get usage back sooner, it notices within about 30 minutes.
-- If T3 Code doesn't know when a reviewer is back, all of this says that the review is tried again, without a time. That is after 5 minutes, twice, and then every hour.
+- If T3 Code doesn't know when a reviewer is back, all of this says that the review is tried again, without a time. That is after 5 minutes, twice, and then every hour, or sooner if it knows that another one is back by then.
 - A new push takes the place of the review that waits.
 - T3Rabbit gets the times from `t3 usage limits` and from the threads of its reviewers. It uses only those and how much is used, and keeps nothing else of it, such as your email address.
 

@@ -203,10 +203,10 @@ type Model = typeof Model.Type;
 /** A model that is out of usage. */
 const Out = Schema.Struct({
   model: Model,
-  /** When it has some again, if that is known. */
-  at: Schema.NullOr(Schema.Number),
-  /** Whether what T3 Code reads of its usage says so, and not only the turn that failed. */
-  isRead: Schema.Boolean,
+  /** When it has some again by the turn that failed, if that said so. */
+  said: Schema.NullOr(Schema.Number),
+  /** The same by what T3 Code reads of its usage. Absent if that doesn't say that it is out. */
+  read: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 type Out = typeof Out.Type;
 
@@ -2995,17 +2995,38 @@ const DEFAULT_NAME = "T3 Code's default model";
 
 // ---- Reviewers that are out of usage --------------------------------------------------------------
 
-/** What T3 Code last read of each account's usage. It has names and email addresses too, and none of them leaves this. */
+const Account = Schema.Struct({
+  id: Schema.String,
+  driver: Schema.String,
+  limits: Schema.Struct({
+    windows: Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        usedPercent: Schema.optional(Schema.NullOr(Schema.Number)),
+        resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
+        overageAllowed: Schema.optional(Schema.NullOr(Schema.Boolean)),
+        modelIds: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+        providerIds: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+      }),
+    ),
+  }),
+});
+type Account = typeof Account.Type;
+/**
+ * What T3 Code last read of each account's usage. It has names and email addresses too, and none of them leaves this. An
+ * account that looks different than this knows, as in another version of T3 Code, is left out. So is all of another T3 Code.
+ */
 const readUsage = Effect.orElseSucceed(
-  Effect.flatMap(sh("t3", ["usage", "limits", "--base-dir", T3_HOME]), (out) =>
-    // Another version of T3 Code can print something else. Then nothing is known of it.
-    disk(async (): Promise<ReadonlyArray<Account>> =>
-      JSON.parse(out).accounts.flatMap(({ id, driver, limits }: any) => (limits?.windows?.length > 0 ? [{ id: String(id), driver, windows: limits.windows.map((one: any) => ({ ...one, id: String(one.id) })) }] : [])),
+  Effect.flatMap(Effect.andThen(ownServer, sh("t3", ["usage", "limits", "--base-dir", T3_HOME])), (out) =>
+    disk(async () =>
+      (JSON.parse(out).accounts as ReadonlyArray<unknown>).flatMap((one): ReadonlyArray<Account> => {
+        const account = Option.getOrUndefined(Schema.decodeUnknownOption(Account)(one));
+        return account === undefined || account.limits.windows.length === 0 ? [] : [account];
+      }),
     ),
   ),
   (): ReadonlyArray<Account> => [],
 );
-type Account = { readonly id: string; readonly driver: string; readonly windows: ReadonlyArray<any> };
 /** The account of a provider. Two providers with the same login are one there, so it can be missing. */
 const accountOf = (accounts: ReadonlyArray<Account>, { instanceId }: Model) => accounts.find(({ id }) => id.endsWith(`:${instanceId}`));
 /**
@@ -3014,26 +3035,26 @@ const accountOf = (accounts: ReadonlyArray<Account>, { instanceId }: Model) => a
  */
 const backAt = (account: Account | undefined, { model }: Model): number | null | undefined => {
   if (account === undefined) return undefined;
-  const { driver, windows } = account;
+  const { driver, limits: { windows } } = account;
   const has = (...ids: ReadonlyArray<string>) => windows.some(({ id }) => ids.includes(id));
   // What can be paid for on top of a plan is no limit of the plan.
   const extra = has("five_hour", "seven_day") ? "monthly_spend" : has("primary", "secondary") ? "individual" : undefined;
-  const counts = ({ id, modelIds, providerIds }: any) =>
+  const counts = ({ id, modelIds, providerIds }: (typeof windows)[number]) =>
     id !== extra &&
     (modelIds?.includes(model) ?? true) &&
-    (providerIds?.includes(model.split("/")[0]) ?? true) &&
+    (providerIds?.includes(model.split("/")[0]!) ?? true) &&
     // "seven_day_opus" is only for Opus.
     (!id.startsWith("seven_day_") || model.toLowerCase().replace(/[^a-z0-9]+/g, "_").includes(id.slice("seven_day_".length))) &&
     // Antigravity counts Gemini apart from the models of others.
     (driver !== "antigravity" || !/^(?:gemini|3p)-/.test(id) || id.startsWith("gemini-") === model.startsWith("gemini-"));
   const full = windows
-    .filter((one) => one.usedPercent >= 100 && one.overageAllowed !== true && counts(one))
-    .map(({ resetsAt }) => Date.parse(resetsAt))
+    .filter((one) => (one.usedPercent ?? 0) >= 100 && one.overageAllowed !== true && counts(one))
+    .map(({ resetsAt }) => Date.parse(resetsAt ?? ""))
     .filter((at) => !(at <= Date.now()));
   return full.length === 0 ? undefined : full.some(Number.isNaN) ? null : Math.max(...full);
 };
-/** The later of two times, as far as they are known. */
-const laterOf = (one: number | null | undefined, other: number | null | undefined) => (one == null || other == null ? (one ?? other ?? null) : Math.max(one, other));
+/** When a model has usage again: the later of the two times, as far as they are known. */
+const backOf = ({ said, read = null }: Out) => (said === null || read === null ? (said ?? read) : Math.max(said, read));
 /** Whether a model that just failed is out of usage, by the thread it had, if any, and by what T3 Code read. If not, or nobody knows, this is null. */
 const whetherOut = Effect.fn(function* (model: Model, thread: Thread | undefined) {
   const { lastErrorClass, usageLimitResetAt }: any = thread === undefined ? {} : yield* Effect.orElseSucceed(
@@ -3043,30 +3064,45 @@ const whetherOut = Effect.fn(function* (model: Model, thread: Thread | undefined
   const read = backAt(accountOf(yield* readUsage, model), model);
   const said = Date.parse(usageLimitResetAt);
   if (lastErrorClass !== "usage_limit" && read === undefined) return null;
-  return { model, at: laterOf(read, lastErrorClass === "usage_limit" && said > Date.now() ? said : null), isRead: read !== undefined } as Out;
+  return { model, said: lastErrorClass === "usage_limit" && said > Date.now() ? said : null, ...(read === undefined ? {} : { read }) } as Out;
 });
+/** Those of them that say when they are back, the first one first. */
+const byTime = (outs: ReadonlyArray<Out>) =>
+  outs.flatMap((out) => { const at = backOf(out); return at === null ? [] : [{ model: out.model, at }]; }).sort((a, b) => a.at - b.at);
 /** The one that is back first. Without a time for each of them, nobody knows which that is. */
-const firstBack = (outs: ReadonlyArray<Out>) => (outs.some(({ at }) => at === null) ? undefined : outs.toSorted((a, b) => a.at! - b.at!)[0]);
+const firstBack = (outs: ReadonlyArray<Out>) => { const all = byTime(outs); return all.length < outs.length ? undefined : all[0]; };
 /** The same ones by what T3 Code read since, or none once it is time to try them again. */
 const stillOut = Effect.fn(function* (outs: ReadonlyArray<Out>) {
   const first = firstBack(outs);
-  if (first === undefined || first.at! + BACK_WAIT <= Date.now()) return [];
+  if (first === undefined || first.at + BACK_WAIT <= Date.now()) return [];
   const accounts = yield* readUsage;
-  const now = outs.map((out): Out | null => {
+  const now = outs.map(({ read: last, ...out }): Out | null => {
+    const was = last === undefined ? out : { ...out, read: last };
     const account = accountOf(accounts, out.model);
     // One that it can't tell about just now stays as it was.
-    if (account === undefined) return out;
+    if (account === undefined) return was;
     const read = backAt(account, out.model);
-    if (read === undefined) return out.isRead ? null : out;
-    // A few seconds more or less are no other time.
-    return { ...out, isRead: true, at: read === null || Math.abs(read - out.at!) < 5 * MINUTE ? out.at : read };
+    if (read === undefined) {
+      // It never said so, or only that limit is over, and the turn failed on one that takes longer.
+      if (last === undefined || (last !== null && last <= Date.now() && out.said !== null && out.said > Date.now())) return out;
+      return null;
+    }
+    // The first it says of it, or the same as before: a few seconds more or less are no other time.
+    if (last === undefined) return { ...out, read };
+    if (read === null || (last !== null && Math.abs(read - last) < 5 * MINUTE)) return was;
+    // It is another limit by now, so what the turn said doesn't count any more.
+    return { ...out, said: null, read };
   });
   return now.some((one) => one === null) ? [] : (now as ReadonlyArray<Out>);
 });
-/** How long to wait for them until the next look at their usage, or until it is time. Nothing if that isn't known. */
-const waitFor = (outs: ReadonlyArray<Out>) => {
-  const first = firstBack(outs);
-  return first === undefined ? undefined : Math.max(1000, Math.min(first.at! + BACK_WAIT - Date.now(), ASK_USAGE_EVERY));
+/**
+ * How long to wait for them: until the next look at their usage, or until it is time. If one of them doesn't say when,
+ * that is `minutes`, or less if another one is back before that.
+ */
+const waitFor = (outs: ReadonlyArray<Out>, minutes: number) => {
+  const [first] = byTime(outs);
+  const most = firstBack(outs) === undefined ? minutes * MINUTE : ASK_USAGE_EVERY;
+  return first === undefined ? most : Math.max(1000, Math.min(first.at + BACK_WAIT - Date.now(), most));
 };
 /** A time for people who may be in another time zone, with its day if that isn't today. */
 const timeOf = (at: number) => {
@@ -3078,7 +3114,7 @@ const timeOf = (at: number) => {
 /** When a review runs, if that is known: "The review runs at 3:00 PM PST, when GPT-6.3 Astra is back". */
 const saysBack = (what: string, outs: ReadonlyArray<Out>, isNamed = true) => {
   const first = firstBack(outs);
-  return first === undefined ? undefined : `${what} runs ${timeOf(first.at!)}${isNamed ? `, when ${nameOf(first.model.model)} is back` : ""}`;
+  return first === undefined ? undefined : `${what} runs ${timeOf(first.at)}${isNamed ? `, when ${nameOf(first.model.model)} is back` : ""}`;
 };
 const saysOut = (outs: ReadonlyArray<Out>) => `Every reviewer is out of usage. ${saysBack("The review", outs) ?? "The review is tried again"}.`;
 const saysSecurityOut = (outs: ReadonlyArray<Out>) => `Every security reviewer is out of usage. ${saysBack("The security review", outs) ?? "The security review is tried again"}.`;
@@ -3740,9 +3776,9 @@ const review = workflow(
     /**
      * Has the first models on a list that can do a job do it, at the same time, each in its own thread, which T3 Code leaves
      * out of the sidebar. When one fails, for instance on a usage limit, the next one that isn't at it takes its place right
-     * away. If there is none, those that worked have to do.
+     * away. If there is none, those that worked have to do. `beside` starts with each of them, once it has its place.
      */
-    const goRound = Effect.fn(function* (job: Job, able: Ready, round = 1, tries = 0) {
+    const goRound = Effect.fn(function* (job: Job, able: Ready, round = 1, tries = 0, beside?: (begins: Turn) => Effect.Effect<void, any, any>) {
       const { name, list, use, ask, first: question, onSecurity } = job;
       const { unsure, guarded } = able;
       const first = firstOf(able, use, tries);
@@ -3841,7 +3877,7 @@ const review = workflow(
         within(
           "t3rabbit-reviewers",
           { limit: Math.min(REVIEWS_AT_ONCE, Number.MAX_SAFE_INTEGER) },
-          Effect.gen(function* () {
+          Effect.map(Effect.all([Effect.gen(function* () {
             const failed: Array<string> = [];
             const outs: Array<Out | null> = [];
             const off: Array<Extract<Effect.Success<ReturnType<typeof take>>, { is: "off" }>> = [];
@@ -3859,7 +3895,7 @@ const review = workflow(
               turn = after.next;
               isAlone = after.isAlone;
             }
-          }),
+          }), beside?.(begins) ?? Effect.void], { concurrency: "unbounded" }), ([went]) => went),
         ),
       );
       const all = yield* Effect.all(places, { concurrency: "unbounded" });
@@ -3931,33 +3967,32 @@ const review = workflow(
           const ready = round === 1 && begun.ready !== undefined ? begun.ready : yield* readyFor(job, round);
           const first = firstOf(ready, job.use);
           /** Everything goes on saying that it waits until a reviewer is at it for a minute, as one that is still out fails right away. */
-          const goesOn = Effect.gen(function* () {
-            let at: ReadonlyArray<number> = first.map(({ nth }) => tries + nth);
-            for (let minute = 1; at.length > 0; minute++) {
-              const nth = minute === 1 ? "" : ` ${minute}`;
-              yield* sleep(`${name}${again}: is one back?${nth}`, "1 minute");
-              const before = at;
+          const goesOn = Effect.fn(function* (begins: Turn) {
+            let at: number | null = begins.nth;
+            for (let minute = 1; at !== null; minute++) {
+              const its = `${begins.nth === tries + 1 ? "" : ` ${begins.nth}`}${minute === 1 ? "" : `, minute ${minute}`}`;
+              yield* sleep(`${name}${again}: is one back?${its}`, "1 minute");
+              const before: number = at;
               at = yield* step(
-                `${name}${again}: one is back${nth}`,
-                { returns: Schema.Array(Schema.Number) },
+                `${name}${again}: one is back${its}`,
+                { returns: Schema.NullOr(Schema.Number) },
                 Effect.gen(function* () {
-                  const turns = Option.getOrUndefined(yield* turnsOf(run.id).get)?.[`${name} ${round}`];
-                  // Without any, none has failed yet.
-                  const on = turns?.filter(({ is }) => is === "on").map(({ nth }) => nth) ?? before;
-                  const back = on.find((nth) => before.includes(nth));
-                  if (back === undefined) return on;
-                  if ((yield* stillSo(pr)) !== "") return [];
-                  const { model } = (turns ?? firstOf(ready, job.use, tries)).find(({ nth }) => nth === back)!;
+                  const turns = Option.getOrUndefined(yield* turnsOf(run.id).get)?.[`${name} ${round}`] ?? [begins];
+                  let turn = begins;
+                  // Whoever has its place by now.
+                  for (let next: Turn | undefined = begins; next !== undefined; next = turns.find(({ after }) => after === turn.nth)) turn = turns.find(({ nth }) => nth === next!.nth) ?? next;
+                  if (turn.is !== "on") return null;
+                  if (turn.nth !== before) return turn.nth;
+                  if ((yield* stillSo(pr)) !== "") return null;
                   yield* stuckOf(run.id).delete;
                   yield* showWait(undefined);
-                  yield* tellNews("back", `${signed(null)}${nameOf(model.model)} is back and has started reviewing ${linkTo(pr)}.`);
-                  return [];
+                  yield* tellNews("back", `${signed(null)}${nameOf(turn.model.model)} is back and has started reviewing ${linkTo(pr)}.`);
+                  return null;
                 }),
               );
             }
           });
-          const all = goRound(job, ready, round, tries);
-          const goes = hasWaited ? Effect.map(Effect.all([all, goesOn], { concurrency: "unbounded" }), ([its]) => its) : all;
+          const goes = goRound(job, ready, round, tries, hasWaited ? goesOn : undefined);
           went = yield* begun.beside !== undefined && first.length > 0 ? begun.beside(goes, round, first) : goes;
         }
         const { did, gone, isStopped, isMissing, why, details } = went;
@@ -3998,7 +4033,7 @@ const review = workflow(
               });
               if (waits !== undefined || before?.waits !== undefined) yield* showWait(waits);
               if (waits !== undefined) yield* tellNews("waits", `${signed(linkTo(pr))}${waits}`);
-              return waitFor(outs) ?? (round < 3 ? 5 : 60) * MINUTE;
+              return waitFor(outs, round < 3 ? 5 : 60);
             }),
           );
           yield* sleep(`${name}${again}: wait${nth}`, wait);
@@ -4174,7 +4209,7 @@ const review = workflow(
           if (pr.shows && gets && state.status !== undefined) yield* showStatus(pr, { isReview: pr.of !== "replies", found, isOn: true });
           else if (pr.shows && gets) {
             // Someone replied to a comment of long ago, and nothing is known of any review since.
-            const { check, says } = statusSays(pr, state, { sha: pr.sha, is: "reviewed", by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate, onlyReads }, found, whatChanged(pr, now) !== "", now);
+            const { check, says } = statusSays({ ...pr, isPrivate: now.isPrivate }, state, { sha: pr.sha, is: "reviewed", by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate, onlyReads }, found, whatChanged(pr, now) !== "", now);
             const off = check === "pending" ? whyOff(pr, now) : "";
             yield* off === "" ? endCheck(pr, says, check) : endCheck(pr, off);
           } else if (!pr.shows && pr.of !== "replies") {
@@ -4349,7 +4384,7 @@ const review = workflow(
     /** Why a security review is owed, and when to try it again: after so many minutes, or by when there is usage again. */
     const owes = (outs: ReadonlyArray<Out>, why: string, minutes: number) => ({
       outs,
-      notBefore: Date.now() + (waitFor(outs) ?? minutes * MINUTE),
+      notBefore: Date.now() + waitFor(outs, minutes),
       why: `${label}: ${outs.length === 0 ? why : saysSecurityOut(outs)}`,
     });
 
@@ -5214,7 +5249,7 @@ const look = Effect.fn(function* () {
       if (outs.length > 0) {
         const why = `${pr.repo}#${pr.number}: ${saysSecurityOut(outs)}`;
         const isSame = why === owed.why;
-        yield* note(pr.url, (last) => (last.owed?.sha === pr.sha ? { ...last, owed: { ...last.owed, outs, why, notBefore: now + waitFor(outs)! } } : last));
+        yield* note(pr.url, (last) => (last.owed?.sha === pr.sha ? { ...last, owed: { ...last.owed, outs, why, notBefore: now + waitFor(outs, 60) } } : last));
         if (!isSame && pr.posts) yield* showStatus(pr);
         owed = undefined;
       }
