@@ -240,7 +240,11 @@ const fresh = (() => {
   const repo = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "t3rabbit-repo-")), "origin"); fs.cpSync(O, repo, { recursive: true }); process.on("exit", () => fs.rmSync(path.dirname(repo), { recursive: true, force: true }));
   return { repo, sha };
 })();
+/** Has the tests run in a time zone where it is this hour now. */
+const hourIs = (hour: number) => { const by = ((hour - new Date(Date.now()).getUTCHours() + 36) % 24) - 12; process.env.TZ = `Etc/GMT${by > 0 ? "-" : "+"}${Math.abs(by)}`; };
 const reset = (o: any = {}) => {
+  // A message has the day too if that isn't today. So it is always early in the day, unless a test wants it to be late.
+  hourIs(1);
   fs.rmSync(F, { recursive: true, force: true }); fs.mkdirSync(process.env.HOME!, { recursive: true }); fs.cpSync(fresh.repo, O, { recursive: true }); const { sha } = fresh;
   // Where the test has T3 Code's folder, and what is left of an old one.
   if (t3Folder.endsWith("-link")) { fs.mkdirSync(MOVED, { recursive: true }); fs.symlinkSync(MOVED, t3Folder); }
@@ -295,8 +299,13 @@ const reply = (i: number, body: string, o: any = {}) => edit((s) => { const p = 
 const resolveAll = () => edit((s) => { for (const t of s.prs[0].threads ?? []) t.resolved = true; });
 /** Answers of each step in turn; the last one stays. */
 const by = (answers: Record<string, any>) => { const used: Record<string, number> = {}; return (t: any) => { if (isNews(t)) return { reply: "OK", held: () => read().newsHeld === true }; const s = stepOf(t), base = s.replace(/ \d+$/, ""); const aside = s.endsWith(": needs security?") ? answers.asked ?? { output: { needsSecurityReview: false, securityReason: "no" } } : s.startsWith("which are the same") ? answers.same ?? { output: { same: [] } } : undefined; const list = [aside ?? answers[s] ?? answers[base] ?? (s === "tell" || s === "remind" ? { reply: "ok" } : { ending: "failed", detail: `unexpected ${s}` })].flat(); const r = list[Math.min(used[t.key] ??= Object.keys(used).filter((k) => k.split("/").slice(1, -1).join("/") === s).length, list.length - 1)]; return typeof r === "function" ? r(t) : r; }; };
+/** How far the reviews and messages came, for a test that fails: why one is paused, or what it was still at, and what each step gave. */
+const going = () => sql(`SELECT r.run_id AS id, r.workflow, r.status, r.detail FROM workflow_runs r WHERE r.workflow IN ('t3rabbit', 't3rabbit-message') ORDER BY rowid DESC LIMIT 5`).map(({ id, workflow, status, detail }: any) => {
+  const steps = sql(`SELECT name, status, coalesce(detail, result_json) AS says FROM workflow_steps WHERE run_id = '${id}' ORDER BY started_at, rowid`).map((one: any) => `${one.name} ${one.status}${one.says && one.says !== "null" ? ` ${one.says.replace(/,"options":\[.*?\]/g, "").slice(0, 300)}` : ""}`);
+  return `its ${workflow} is ${status}${detail ? `: ${detail}` : ""}, after ${steps.join("; ")}`.replace(/\s+/g, " ").slice(0, 15_000);
+});
 const test = (name: string, setup: any, answers: () => Record<string, any>, check: any, change?: (source: string) => string) => {
-  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => check(w, wf)); } };
+  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(check(w, wf), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
 };
 const MOVED = path.join(F, "data/Acme T3");
 /** Has T3 Code keep its data in `folder`, started with this T3CODE_HOME and these arguments. Nothing answers in the old ~/.t3. */
@@ -919,10 +928,16 @@ const scenarios: any[] = [
     const says = `pending: ${RUNS(read().failure.usageLimitResetAt)}`, seen: string[] = []; yield* on(w, wf); push(); yield* tick2(w, wf); yield* napsAre(1); seen.push(checks().at(-1)!); edit((s) => { s.usage = { codex: [full(inMinutes(90))] }; }); for (const [i, minutes] of [[2, 31], [3, 62], [4, 93]] as const) { const back = later(minutes * 60_000); yield* napsAre(i); back(); seen.push(checks().at(-1)!); }
     return [...eq("said", seen, [says, says, says, says]), ...eq("naps", naps().length, 4), ...eq("tries", models(w).length, 1)];
   }), listed('"astra"')),
+  test("out of usage, past midnight: the check and the comment no longer say the day, and nobody hears of the same wait again", () => ({ usage: allOut(240, 300, 360) }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    hourIs(23); const at = read().usage.codex[0].resetsAt, says = RUNS(at); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* napsAre(1); yield* tick2(w, wf); yield* until(() => news(w).length === 1 && warnings()[0]?.startsWith("waiting") === true); const before = [checks(sha).at(-1), warnings()]; yield* gotIt(wf);
+    let back = later(31 * 60_000); yield* napsAre(2); back(); back = later(62 * 60_000); yield* napsAre(3); const today = RUNS(at); opensPr(8); yield* tick2(w, wf); yield* until(() => naps().length === 4); yield* tick2(w, wf); back();
+    return [...eq("before", before, [`pending: ${says}`, [`waiting: ${says}`]]), ...eq("day", [says, today].map((one) => / on [A-Z][a-z]{2} \d+ at /.test(one)), [true, false]), ...eq("after", [checks(sha).at(-1), talk()[0]?.split("\n")[2]], [`pending: ${today}`, `${short(sha)}: ${today}`]), ...eq("warned", warnings(), [`completed: ${says}`]), ...eq("news", news(w), [WAITS(says)])];
+  })),
+  // T3 Code can cut a step off once it has put the check up, and run it again. So the same check can be there twice, but nobody is told twice.
   ...[false, true].map((isDown) => test(`out of usage, and two reviewers go on at once${isDown ? ", but GitHub is down for the first that says so" : ""}: that is shown and told once`, () => ({ usage: allOut(20) }), () => ({ review: () => read().works ? { ...rev2([]), held: () => read().hold } : LIMIT }), Effect.fn(function* (w: any, wf: any) {
     const says = RUNS(read().usage.codex[0].resetsAt), minutes = (which: string) => sql(`SELECT count(*) AS n FROM workflow_steps WHERE name LIKE '${which}'`)[0].n; yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* napsAre(1); edit((s) => { s.works = true; s.hold = true; });
     let back = later(21.5 * 60_000); yield* until(() => minutes("%: is one back?%") === 2); back(); if (isDown) edit((s) => { s.noStatus = 1; }); back = later(23 * 60_000); yield* until(() => minutes("%: one is back%' AND ended_at IS NOT NULL AND name LIKE '%") === 2); yield* tick2(w, wf); const on1 = checks(sha), told = news(w); edit((s) => { s.hold = false; }); yield* go(w, wf, 2); back();
-    return [...eq("both at it", models(w).length, 4), ...eq("shown", on1.slice(on1.lastIndexOf(`pending: ${says}`) + 1), ["pending: Reviewing"]), ...eq("told", told.length, 2), ...eq("then", [checks(sha).at(-1), news(w).length], ["success: Nothing left to fix", 2])];
+    return [...eq("both at it", models(w).length, 4), ...eq("shown", [...new Set(on1.slice(on1.lastIndexOf(`pending: ${says}`) + 1))], ["pending: Reviewing"]), ...eq("told", told.length, 2), ...eq("then", [checks(sha).at(-1), news(w).length], ["success: Nothing left to fix", 2])];
   }), listed('"astra", "opus"', 2))),
   test("out of usage, and only one says when it is back: no time is said, but it is tried then and not up to an hour later", () => ({ usage: { codex: [full(inMinutes(20))], claudeAgent: [full(undefined, { id: "five_hour" })] } }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); let gone = 0; for (const [i, minutes] of [[2, 5.2], [3, 11.6]] as const) { let back = later((gone = minutes) * 60_000); yield* haveFailed(2 * i); back(); back = later((gone + 1.2) * 60_000); yield* sleeps(`review ${i}`); back(); }

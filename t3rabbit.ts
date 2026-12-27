@@ -393,8 +393,8 @@ const Stuck = Schema.Struct({
   paused: Schema.Boolean,
   /** Whether its check says so by now. */
   shown: Schema.optional(Schema.Boolean),
-  /** What it says everywhere if it only waits for usage. */
-  waits: Schema.optional(Schema.String),
+  /** What it says if it waits for usage, and the same with the day, as `says` no longer has that once it is today. */
+  waits: Schema.optional(Schema.Struct({ says: Schema.String, for: Schema.String })),
 });
 
 const At = Schema.Struct({ environmentId: Schema.String, threadId: Schema.String });
@@ -3216,19 +3216,19 @@ const waitFor = (outs: ReadonlyArray<Out>, minutes: number) => {
   const most = firstBack(outs) === undefined ? minutes * MINUTE : ASK_USAGE_EVERY;
   return first === undefined ? most : Math.max(1000, Math.min(first.at + BACK_WAIT - Date.now(), most));
 };
-/** A time for people who may be in another time zone, with its day if that isn't today. */
-const timeOf = (at: number) => {
+/** A time for people who may be in another time zone, with its day if that isn't today, or if it `hasDay` always. */
+const timeOf = (at: number, hasDay = false) => {
   // One that is a few seconds before the hour is the hour.
   const time = new Date(Math.round(at / MINUTE) * MINUTE);
-  const isToday = time.toDateString() === new Date(Date.now()).toDateString();
+  const isToday = !hasDay && time.toDateString() === new Date(Date.now()).toDateString();
   return `${isToday ? "" : `on ${time.toLocaleDateString("en-US", { month: "short", day: "numeric" })} `}at ${time.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZoneName: "short" }).replace(/\s/g, " ")}`;
 };
 /** When a review runs, if that is known: "The review runs at 3:00 PM PST, when GPT-6.3 Astra is back". */
-const saysBack = (what: string, outs: ReadonlyArray<Out>, isNamed = true) => {
+const saysBack = (what: string, outs: ReadonlyArray<Out>, isNamed = true, hasDay = false) => {
   const first = firstBack(outs);
-  return first === undefined ? undefined : `${what} runs ${timeOf(first.at)}${isNamed ? `, when ${nameOf(first.model.model)} is back` : ""}`;
+  return first === undefined ? undefined : `${what} runs ${timeOf(first.at, hasDay)}${isNamed ? `, when ${nameOf(first.model.model)} is back` : ""}`;
 };
-const saysOut = (outs: ReadonlyArray<Out>) => `Every reviewer is out of usage. ${saysBack("The review", outs) ?? "The review is tried again"}.`;
+const saysOut = (outs: ReadonlyArray<Out>, hasDay = false) => `Every reviewer is out of usage. ${saysBack("The review", outs, true, hasDay) ?? "The review is tried again"}.`;
 const saysSecurityOut = (outs: ReadonlyArray<Out>) => `Every security reviewer is out of usage. ${saysBack("The security review", outs) ?? "The security review is tried again"}.`;
 
 // ---- A reviewer that can only read --------------------------------------------------------------
@@ -4151,7 +4151,7 @@ const review = workflow(
                 ...(isSame && before.shown ? { shown: true } : {}),
                 why: `${label}: ${waits ?? why}`,
                 paused: false,
-                ...(waits === undefined ? {} : { waits }),
+                ...(waits === undefined ? {} : { waits: { says: waits, for: saysOut(outs, true) } }),
               });
               if (waits !== undefined || before?.waits !== undefined) yield* showWait(waits);
               if (waits !== undefined) yield* tellNews("waits", `${signed(linkTo(pr))}${waits}`);
@@ -5101,8 +5101,8 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     yield* stuckOf(run.id).update((before) => ({ ...(Option.isSome(before) ? before.value : { since: now }), why, paused: true }));
   }
   const details: Array<string> = [];
-  /** What those that wait for usage say, each once. */
-  const waits = new Set<string>();
+  /** What those that wait for usage say, once for each thing that they wait for. */
+  const waits = new Map<string, string>();
   for (const { key, value } of yield* store.entries(STUCK, Stuck)) {
     const id = key.slice(STUCK.length);
     if (value.paused && !paused.some((run) => run.id === id)) {
@@ -5110,7 +5110,7 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
       continue;
     }
     if (value.waits !== undefined && !value.paused) {
-      waits.add(value.waits);
+      waits.set(value.waits.for, value.waits.says);
       continue;
     }
     if (now - value.since < TROUBLE_WAIT) continue;
@@ -5123,10 +5123,10 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     yield* stuckOf(id).update((last) => (Option.isSome(last) ? { ...last.value, shown: true } : undefined));
   }
   for (const { key } of yield* store.entries(`${TROUBLE}${USAGE}`, Schema.Number)) {
-    const said = key.slice(`${TROUBLE}${USAGE}`.length);
-    if (!waits.has(said)) yield* reportTrouble(`${USAGE}${said}`, said, []);
+    const its = key.slice(`${TROUBLE}${USAGE}`.length);
+    if (!waits.has(its)) yield* reportTrouble(`${USAGE}${its}`, its, []);
   }
-  for (const says of waits) yield* reportTrouble(`${USAGE}${says}`, says, ["There is nothing to do. The reviews that wait are on the Workflows page."], 0);
+  for (const [its, says] of waits) yield* reportTrouble(`${USAGE}${its}`, says, ["There is nothing to do. The reviews that wait are on the Workflows page."], 0);
   yield* reportTrouble("stuck", "PR reviews are stuck. You can resume or cancel them on the Workflows page.", details, 0);
 });
 
