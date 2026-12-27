@@ -71,6 +71,23 @@ These lists also decide who gets to see your code:
 - `"default"` is T3 Code's default model. It reviews when none of the others is set up. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. Take it out, and nothing that isn't on the list ever reviews.
 - With just one model on the list, no other takes over.
 
+## More than one computer
+
+You can run T3Rabbit on several computers, as long as each repo is reviewed by only one of them. Otherwise every push gets a review from each. Split the repos with `REVIEW`:
+
+```ts
+// One computer: everything except auth-ts
+const REVIEW = ["*", "!auth-ts/*"];
+
+// The other: only auth-ts
+const REVIEW = ["auth-ts/*"];
+```
+
+- If a computer is off, its repos wait until it is back.
+- Threads on another computer only get messages if the two are linked in T3 Code.
+- If T3Rabbit sees that another computer reviews the same repo, it says so in T3 Code, once per repo. Both go on reviewing until you leave the repo out on one of them.
+- It can only see that from what the other one posts on GitHub. Where nothing goes on GitHub, you get no warning.
+
 ## Tests
 
 They run against T3 Code's real workflow engine, with GitHub and the agents faked. You need a T3 Code checkout beside this repo with its packages installed, or its path in `T3CODE`.
