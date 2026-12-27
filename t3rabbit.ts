@@ -434,30 +434,44 @@ const MY_T3 = (() => {
 const isWindows = /^[a-z]:/i.test(MY_HOME);
 /** Between two folders. JSON can have it as "\/" and "\\". */
 const SLASH = String.raw`(?:\\?/)+`;
-/** A folder's name. A command can have a backslash before a space. */
-const folderName = (name: string) => literally(name).replaceAll(" ", String.raw`\\? `);
+/** A folder's name. A command can have a backslash before a sign such as a space, and an address has "%20" for it. */
+const folderName = (name: string) =>
+  [...name].map((one) => {
+    if (/[\w-]/.test(one)) return isWindows ? `[${one.toUpperCase()}${one.toLowerCase()}]` : one;
+    const encoded = [...Buffer.from(one)].map((byte) => `%${byte.toString(16).padStart(2, "0").replace(/[a-f]/g, (hex) => `[${hex.toUpperCase()}${hex}]`)}`).join("");
+    return String.raw`(?:\\?${literally(one)}|${encoded})`;
+  }).join("");
+/** What follows a folder's name if that isn't the start of a longer one. It can be the dot after a sentence. */
+const NAME_ENDS = String.raw`(?!\.?[\w-])`;
+const namesOf = (folder: string) => folder.split(/[\\/]+/).filter(Boolean).map(folderName);
 /** A folder however it is written. On Windows the kind of slash and the case of letters make no difference. */
 const writtenAs = (folder: string) => {
-  const names = folder.split(/[\\/]+/).filter(Boolean).map(folderName);
-  if (isWindows) return String.raw`(?:[\\/]{2,4}[?.][\\/]{1,2})?/?${names.join(String.raw`[\\/]+`).replace(/\p{L}/gu, (one) => `[${one.toUpperCase()}${one.toLowerCase()}]`)}(?![\w.-])`;
+  const names = namesOf(folder);
+  if (isWindows) return String.raw`(?:[\\/]{2,4}[?.][\\/]{1,2})?/?${names.join(String.raw`[\\/]+`)}${NAME_ENDS}`;
   // With none, it matches nothing.
-  return folder.startsWith("/") && names.length > 0 ? String.raw`${SLASH}${names.join(SLASH)}(?![\w.-])` : "(?!)";
+  return folder.startsWith("/") && names.length > 0 ? `${SLASH}${names.join(SLASH)}${NAME_ENDS}` : "(?!)";
 };
-/** The start of a path in one of those two. */
-const FOLDER_HERE = `(?:${[...MY_T3, MY_HOME].map(writtenAs).join("|")})`;
+/** Both of them. One that is in another comes first, as the first that fits is taken. */
+const FOLDERS = [...new Set([...MY_T3, MY_HOME])].toSorted((a, b) => b.length - a.length);
+/** The start of a path in one of them. */
+const FOLDER_HERE = `(?:${FOLDERS.map(writtenAs).join("|")})`;
+/** The same for T3 Code's folder where "~" stands for the home folder. */
+const FROM_HOME = MY_T3.filter((folder) => folder.startsWith(`${MY_HOME}/`)).map((folder) =>
+  String.raw`(?:~|\$HOME|\$\{HOME\})${SLASH}${namesOf(folder.slice(MY_HOME.length)).join(SLASH)}${NAME_ENDS}(?:${SLASH})?`);
 /** What T3 Code's folder is called, on another computer too if it is where it usually is. */
-const T3_NAME = `(?:${[...new Set([".t3", ...MY_T3.map((folder) => basename(folder))])].map(folderName).join("|")})`;
-/** The checkout that a reviewer reads, from the folder that it runs in. */
-const checkoutHere = (slash: string) => String.raw`(?:(?:\.\.?${slash})+(?:${T3_NAME}${slash})?|${T3_NAME}${slash})t3rabbit${slash}runs${slash}[^\\/\s]+${slash}code${slash}`;
+const T3_NAME = `(?:${[...new Set([".t3", ...MY_T3.map((folder) => basename(folder)).filter(Boolean)])].map(folderName).join("|")})`;
+/** The folder of a review, from the one that its reviewer runs in. It has the checkout and the diff. */
+const reviewHere = (slash: string) => String.raw`(?:(?:\.\.?${slash})+(?:${T3_NAME}${slash})?|${T3_NAME}${slash})t3rabbit${slash}runs${slash}[^\\/\s]+${slash}`;
 /** An address on the web, which can look like it has a path of a computer. It ends where it really has one. */
-const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]))[^\s<>"'\x60),;|\]])*`;
+const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]|${FOLDER_HERE}))[^\s<>"'\x60),;|\]])*`;
 /** How a path of a Mac or Linux computer starts, up to the first name that can be anybody's. */
 const UNIX = [
+  // Before those that only know how such a path starts, as these have the whole name of the folder.
+  ...(isWindows ? [] : [String.raw`${FOLDER_HERE}(?:${SLASH})?`, ...FROM_HOME]),
   // Someone's home folder. With `<name>` or `$USER` it is nobody's.
   String.raw`${SLASH}(?:(?:private|usr|var|export|nfs|data|mnt)${SLASH})?(?:Users|home)${SLASH}(?![<$%{*[.\s])(?=\S)`,
   String.raw`${SLASH}[a-z]${SLASH}[Uu]sers${SLASH}(?=\S)`,
-  ...(isWindows ? [] : [String.raw`${FOLDER_HERE}(?:${SLASH})?`]),
-  checkoutHere(SLASH),
+  reviewHere(SLASH),
   // A folder that another computer shares.
   String.raw`file://[\w.-]+/(?=\S)`,
   String.raw`(?:~|\$HOME\b|\$\{HOME\}|\$TMPDIR\b|\$\{TMPDIR\})${SLASH}(?=[^\s"'\x60)])`,
@@ -468,7 +482,7 @@ const UNIX = [
 /** The same for Windows: a drive, a computer in the network, or a variable. */
 const WINDOWS = [
   ...(isWindows ? [String.raw`${FOLDER_HERE}[\\/]*`] : []),
-  checkoutHere(String.raw`[\\/]+`),
+  reviewHere(String.raw`[\\/]+`),
   String.raw`(?:\\{2,4}[?.]\\{1,2})?/?(?:[A-Z]:(?:\\{1,2}(?=\w[\w .\\-])|/(?=[\w.]))|[a-z]:\\{1,2}(?=\w[\w .\\-])|[a-z]:/(?=[Uu]sers/))`,
   String.raw`\\\\[\w.$-]{2,}\\(?!\\)(?=\w\w)|\\{4}[\w.$-]{2,}\\\\(?=\w\w)`,
   String.raw`(?:%(?:USERPROFILE|HOMEPATH|APPDATA|LOCALAPPDATA|TEMP|TMP)%|\$env:(?:USERPROFILE|APPDATA|LOCALAPPDATA|TEMP))[\\/]{1,2}`,
@@ -511,7 +525,12 @@ const SOMEONES = new RegExp(
   "s",
 );
 /** One in a checkout that a reviewer reads, on any computer. */
-const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]${T3_NAME}[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+code(?:[\\/]+|$)|^${checkoutHere(String.raw`[\\/]+`)})(.*)$`, "s");
+const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]${T3_NAME}[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+|^${reviewHere(String.raw`[\\/]+`)})code(?:[\\/]+|$)(.*)$`, "s");
+/** A path as an address has it in what follows its "?". */
+const ENCODED = new RegExp(
+  String.raw`(?:(?:%2F|%5C)(?:${FOLDERS.map((folder) => namesOf(folder).join("(?:%2F|%5C)")).filter(Boolean).join("|")})${NAME_ENDS}(?:%2F|%5C)?|(?:(?:%2F|%5C)(?:Users|home|private|var|tmp|Volumes)|(?:~|%7E)[\w.-]*)(?:%2F|%5C)(?=[^\s&#"'\x60<>)]))[^\s&#"'\x60<>)]*`,
+  "gi",
+);
 /** A file's name, as opposed to a folder's. "acme.com" is more likely the folder of a client. */
 const isFile = (name: string, folder: string) =>
   /^s?bin$/.test(folder) ||
@@ -589,7 +608,7 @@ const tidy = (words: string, own: ReadonlyArray<string> = []): string => {
     return someones?.[1] === "" ? A_FOLDER : nameIn(path, isLine);
   })
     // Paths as addresses have them, and as a folder's name does.
-    .replace(/(?:(?:%2F|%5C)(?:Users|home|private|var|tmp|Volumes)|(?:~|%7E)[\w.-]*)(?:%2F|%5C)[^\s&#"'`<>)]+/gi, (path) => (/(?:Users|home)(?:%2F|%5C)[^%]+$/i.test(path) ? A_FOLDER : nameIn(path)))
+    .replace(ENCODED, (path) => (/(?:Users|home)(?:%2F|%5C)[^%]+$/i.test(path) ? A_FOLDER : nameIn(path)))
     .replace(/(?<![\w-])-Users-[\w.-]+/g, A_FOLDER);
 };
 /** The same for every text in something, however deep. A `path` is that of a file in the PR, by which GitHub finds it. */
@@ -1383,13 +1402,19 @@ const showCheck = (pr: Pr, state: "pending" | "success" | "error", description: 
 // ---- T3 Code -----------------------------------------------------------------------------------
 
 /** Where this computer's T3 Code answers. `t3 mcp url` can name its address on the internet, which is slower. */
-const t3Origin = Effect.catch(
-  Effect.map(
-    disk(() => readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8")),
-    (file) => new URL(JSON.parse(file).origin).origin,
-  ),
-  () => Effect.map(sh("t3", ["mcp", "url", "--base-dir", T3_HOME]), (url) => new URL(url.trim()).origin),
-);
+const t3Origin = Effect.gen(function* () {
+  const file = yield* Effect.orElseSucceed(
+    disk(async () => {
+      const { origin, pid } = JSON.parse(await readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8"));
+      return { origin: new URL(origin).origin, pid };
+    }),
+    () => null,
+  );
+  if (file === null) return new URL((yield* sh("t3", ["mcp", "url", "--base-dir", T3_HOME])).trim()).origin;
+  // This runs inside T3 Code. Another one has other settings, threads and projects.
+  if (typeof file.pid === "number" && file.pid !== process.pid) return yield* Effect.fail(new Error("Another T3 Code runs in the folder that T3Rabbit found."));
+  return file.origin;
+});
 
 const signIn = (ttl: string, flags: ReadonlyArray<string>) =>
   shJson("t3", ["auth", "session", "issue", "--json", "--base-dir", T3_HOME, "--ttl", ttl, ...flags]) as Effect.Effect<
@@ -1731,7 +1756,7 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
  * It gets a worktree of the PR's repo, or is in "No project" if T3 Code has no project for that.
  */
 const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, inProject: boolean) {
-  const { projects, home, defaultsOf, offIn, isFree } = yield* providersFor(pr.repo);
+  const { projects, home, homeAt, defaultsOf, offIn, isFree } = yield* providersFor(pr.repo);
   /** The project that turned off the default model of this one. It can be another one with the same repo. */
   const offFor = (one: any) => defaultsOf(one).slice(0, 1).map(({ instanceId }) => offIn(instanceId))[0];
   const canOpen = (one: any) => isFree || (defaultsOf(one).length > 0 && offFor(one) === undefined);
@@ -1746,7 +1771,7 @@ const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, 
   const named = model === undefined ? [] : ["--provider", model.instanceId, "--model", model.model, ...model.options.flatMap(({ id, value }) => ["--option", `${id}=${value}`])];
   const where = project === undefined ? ["--local"] : ["--worktree", `origin/${(yield* prNow(pr.url)).base}`];
   const { threadId } = yield* shJson("t3", [
-    "thread", "start", "--json", "--base-dir", T3_HOME, "--title", title, ...named, ...where, project?.id ?? REVIEW_PROJECT,
+    "thread", "start", "--json", "--base-dir", T3_HOME, "--title", title, ...named, ...where, project?.id ?? homeAt,
     `${message}\n\nNo thread had this PR, so this one is new. Check out the PR's branch before you change anything.`,
   ]);
   return threadId as string;
@@ -2021,12 +2046,14 @@ const hasRepo = Effect.fn(function* ({ repositoryIdentity, workspaceRoot, tracke
 /**
  * What T3 Code's settings say about the providers for a repo. `offIn` names the project that has one turned off, of all
  * those with the repo. `defaultsOf` has the models that T3 Code itself starts in a project: its default one, and the one for
- * when that is at its limit. `home` is "No project", where reviewers run. With `isFree`, no project with the repo has a say.
+ * when that is at its limit. `home` is "No project", where reviewers run, and `homeAt` its folder. With `isFree`, no project with the repo has a say.
  */
 const providersFor = Effect.fn(function* (repo: string) {
   const projects = yield* withTools(listProjects);
   const settings = yield* readSettings();
-  const home = projects.find(({ workspaceRoot }) => workspaceRoot === REVIEW_PROJECT);
+  const isAt = (folder: string) => projects.find(({ workspaceRoot }) => workspaceRoot === folder);
+  // If that folder is a link, or in one, T3 Code goes on with a project it has where that leads.
+  const home = isAt(yield* Effect.orElseSucceed(disk(() => realpath(REVIEW_PROJECT)), () => REVIEW_PROJECT)) ?? isAt(REVIEW_PROJECT);
   /** Whether a project turns providers on or off by itself. */
   const sets = (project: any, enabled: boolean) =>
     Object.values<any>(settings.projectSettingsOverrides[project?.id ?? ""]?.providerInstances ?? {}).some((one) => one.enabled === enabled);
@@ -2040,6 +2067,7 @@ const providersFor = Effect.fn(function* (repo: string) {
   return {
     projects,
     home,
+    homeAt: String(home?.workspaceRoot ?? REVIEW_PROJECT),
     isFree: its.length === 0,
     offIn: (instanceId: string): string | undefined => its.find(({ id }) => !isOnFor(settings, id, instanceId))?.title,
     defaultsOf: (project: any): ReadonlyArray<Model> => {
@@ -2529,14 +2557,14 @@ const review = workflow(
         const its = `${name}${nth === 1 ? "" : ` ${nth}`}`;
         const gone = yield* step(`${its}: still so?`, { returns: Schema.String }, stillSo(pr));
         if (gone !== "" && !(goesOn && gone === REPLACED)) return { is: "gone" as const, gone };
-        const project = yield* step(
+        const { project, homeAt } = yield* step(
           `${its}: is it off for the project?`,
-          { returns: Schema.NullOr(Schema.String) },
-          Effect.map(providersFor(pr.repo), ({ offIn }) => offIn(model.instanceId) ?? null),
+          { returns: Schema.Struct({ project: Schema.NullOr(Schema.String), homeAt: Schema.String }) },
+          Effect.map(providersFor(pr.repo), ({ offIn, homeAt }) => ({ project: offIn(model.instanceId) ?? null, homeAt })),
         );
         if (project !== null) return { is: "off" as const, provider: model.instanceId, project };
         const start = {
-          project: REVIEW_PROJECT,
+          project: homeAt,
           model,
           // What it reads can be from anyone.
           runtimeMode: guarded.includes(model.instanceId) ? "auto" : "approval-required",

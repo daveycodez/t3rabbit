@@ -35,7 +35,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 Copy `t3rabbit.ts` into `~/.t3/workflows/`. T3 Code turns it on as soon as the file is there. PRs that are already open get no review until their next push.
 
-If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3`. Copy the file into `workflows` in that folder, and T3Rabbit finds the rest by itself. If you set `T3CODE_WORKFLOWS`, copy it into that folder instead.
+If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3`. Copy the file into `workflows` in that folder, and T3Rabbit finds the rest by itself. If you set `T3CODE_WORKFLOWS` to a folder, copy it into that one instead. If you set it to a file, T3 Code only loads that file, so set it to a folder with both files in it.
 
 To update, replace the file. T3 Code goes on with the old one until every review that it started is over, which can take 7 days if one waits for a model that doesn't work. To get the new one sooner, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
 

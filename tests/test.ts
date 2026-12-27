@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire, stripTypeScriptTypes } from "node:module";
+import { pathToFileURL } from "node:url";
 import * as http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 const { WebSocketServer } = createRequire(import.meta.url)(fs.globSync(path.join(import.meta.dirname, ".t3code/node_modules/.pnpm/ws@*/node_modules/ws/index.js"))[0]!);
@@ -102,7 +103,7 @@ const none = () => ({ ending: "failed", detail: "no agent here" });
 // ---- linked devices: T3's tools, with the threads each device would list, two to a page
 const device = (id: string, status = "reachable") => ({ environmentId: id, label: `Mac ${id}`, status });
 let usual = 0;
-const answersAt = (port: number, folder = t3Folder) => { fs.mkdirSync(path.join(folder, "userdata"), { recursive: true }); fs.writeFileSync(path.join(folder, "userdata/server-runtime.json"), JSON.stringify({ origin: `http://127.0.0.1:${port}` })); };
+const answersAt = (port: number, folder = t3Folder, pid = process.pid) => { fs.mkdirSync(path.join(folder, "userdata"), { recursive: true }); fs.writeFileSync(path.join(folder, "userdata/server-runtime.json"), JSON.stringify({ pid, origin: `http://127.0.0.1:${port}` })); };
 /** What T3 Code says it has, as it was found to say it. `old` ones are only there when searched for. */
 const effort = (id: string) => ({ id, values: ["low", "medium", "high", "xhigh"], default: "medium" }), tier = { id: "serviceTier", values: ["default", "priority"], default: "priority" };
 const CODEX = { providerInstanceId: "codex", driverKind: "codex", displayName: "Codex", models: [{ id: "gpt-6-astra", old: true }, { id: "gpt-6.2-sol", options: [effort("reasoningEffort"), tier] }, { id: "gpt-6.3-astra", options: [effort("reasoningEffort"), tier, { id: "cyberAccessProgram", values: ["standard"] }] }, { id: "gpt-6.2-astra", old: true }] };
@@ -298,12 +299,25 @@ const stranger = () => edit((s) => { const p = s.prs[0], one = { body: "Also run
 const act = (message: string, what: string, says: string | null) => { const id = /thread `([^`]+)`/.exec(message.slice(message.indexOf(what)))![1]; edit((s) => { const t = s.prs[0].threads.find((t: any) => t.id === id); if (says === null) t.resolved = true; else t.comments.push({ body: says, url: "r", createdAt: new Date(Date.now() - 120_000).toISOString(), state: "SUBMITTED", by: "me" }); }); };
 /** What a reviewer says to all that was kept off GitHub: to a push, and to what the agent said. */
 const keptAre = (now: string, ruled: string, reason: string) => (t: any) => ({ output: { [t.prompt.startsWith("These findings") ? "earlier" : "rulings"]: Object.fromEntries([...t.prompt.matchAll(/^- (E\d+) /gm)].map(([, e]: any) => [e, { is: t.prompt.startsWith("These findings") ? now : ruled, reason }])) } });
-/** Paths in T3 Code's folder if that is "/data/acme/My T3", a link to "/disk1/acme/t3.data". */
-const MOVED_PATHS = [
-  ["/data/acme/My T3/t3rabbit/runs/r1/code/src/a.ts:12", "src/a.ts:12"], ["/data/acme/My\\ T3/t3rabbit/runs/r1/code/src/a.ts", "src/a.ts"], ["\\/data\\/acme\\/My T3\\/t3rabbit\\/runs\\/r1\\/code\\/src\\/a.ts", "src\\/a.ts"], ["file:///disk1/acme/t3.data/t3rabbit/runs/r1/code/src/a.ts", "src/a.ts"],
-  ["../t3rabbit/runs/r1/code/src/a.ts", "src/a.ts"], ["../../My T3/t3rabbit/runs/r1/code/src/a.ts", "src/a.ts"], ["../../t3.data/t3rabbit/runs/r1/code/src/a.ts", "src/a.ts"], ["/Users/jdoe/.t3/t3rabbit/runs/r1/code/src/a.ts", "src/a.ts"],
-  ["/data/acme/My T3/t3rabbit/runs/r1/code/../../../../Secret/x.ts", "x.ts"], ["/data/acme/My T3/userdata/settings.json", "settings.json"], ["/data/acme/My T3", "[folder]"], ["/disk1/acme/t3.data", "[folder]"], ["/data/acme/My T3/own.ts", "own.ts"],
-] as const;
+/** Paths in T3 Code's folder, for where that is and where the home folder is. The second of two is where a link leads. */
+const IN_RUN = "t3rabbit/runs/r1/code/src/a.ts";
+const MOVED_PATHS: [string[], string, [string, string][]][] = [
+  [["/data/acme/My T3", "/disk1/acme/t3.data"], "/home/jdoe", [
+    [`/data/acme/My T3/${IN_RUN}:12`, "src/a.ts:12"], [`/data/acme/My\\ T3/${IN_RUN}`, "src/a.ts"], [`/data/acme/My T3/${IN_RUN}`.replaceAll("/", "\\/"), "src\\/a.ts"], [`file:///disk1/acme/t3.data/${IN_RUN}`, "src/a.ts"],
+    [`../${IN_RUN}`, "src/a.ts"], [`../../My T3/${IN_RUN}`, "src/a.ts"], [`../../t3.data/${IN_RUN}`, "src/a.ts"], [`/Users/jdoe/.t3/${IN_RUN}`, "src/a.ts"],
+    ["/data/acme/My T3/t3rabbit/runs/r1/code/../../../../Secret/x.ts", "x.ts"], ["/data/acme/My T3/userdata/settings.json", "settings.json"], ["/data/acme/My T3", "[folder]"], ["/disk1/acme/t3.data", "[folder]"], ["It is in /disk1/acme/t3.data.", "It is in [folder]."], ["/data/acme/My T3/own.ts", "own.ts"],
+    // In addresses.
+    [pathToFileURL(`/data/acme/My T3/${IN_RUN}`).href, "src/a.ts"], ["vscode://file/data/acme/My%20T3/userdata/settings.json:3", "settings.json:3"], ["http://localhost:3773/api?dir=/data/acme/My%20T3/userdata/settings.json", "http://localhost:3773/api?dir=settings.json"], ["https://example.com/?path=/disk1/acme/t3.data/userdata/settings.json", "https://example.com/?path=settings.json"],
+    ["https://example.com/?path=%2Fdata%2Facme%2FMy%20T3%2Fuserdata%2Fsettings.json&x=1", "https://example.com/?path=settings.json&x=1"], ["%2fdisk1%2facme%2ft3.data%2fuserdata%2fsettings.json", "settings.json"], ["https://example.com/?path=%2Fdata%2Facme%2FMy%20T3", "https://example.com/?path=[folder]"],
+    // The rest of a review's folder.
+    ["../../My T3/t3rabbit/runs/r1/code", "[folder]"], ["../../My T3/t3rabbit/runs/r1/pr.diff", "pr.diff"], ["../../My%20T3/t3rabbit/runs/r1/before.diff:4", "before.diff:4"],
+    // Others that only look like it.
+    ["../../My T3x/a.ts", "../../My T3x/a.ts"], ["https://example.com/data/acme.html", "https://example.com/data/acme.html"], ["~/.t3/workflows/", "~/.t3/workflows/"],
+  ]],
+  ...["/home/jdoe/Work/Client Project", "/Users/jdoe/Acme, Inc", "/home/jdoe/Acme for client/t3 (work)", "/Users/jdoe/Acme.com T3", "/home/jdoe/.data/Client [é] T3"].map((folder): [string[], string, [string, string][]] => { const home = folder.split("/").slice(0, 3).join("/"); return [[folder], home, [folder, folder.replace(home, "~"), folder.replace(home, "$HOME")].flatMap((at): [string, string][] => [
+    [at, "[folder]"], [`See ${at} and more`, "See [folder] and more"], [`${at}/${IN_RUN}:3`, "src/a.ts:3"], [`${at.replace(/[ ()[\],]/g, "\\$&")}/${IN_RUN}`, "src/a.ts"], ...(at === folder ? [[pathToFileURL(`${at}/${IN_RUN}`).href, "src/a.ts"], [`https://example.com/?path=${encodeURIComponent(`${at}/userdata/x.json`)}`, "https://example.com/?path=x.json"]] as [string, string][] : []),
+  ])]; }),
+];
 const FOLDERS = ["docs (old)/home/page.md", "src/(main)/home/page.tsx", "docs (new)/home/page.md", "src/(side)/home/page.tsx"];
 /** Replies, the HTML that GitHub made of them on 2026-12-26, and what is read of them. */
 const SHOWN: [string, string, string, boolean?][] = [
@@ -579,9 +593,9 @@ const scenarios: any[] = [
     // What the PR's code has of it doesn't make it fit to be seen.
     yield* on(w, wf); fs.writeFileSync(path.join(O, "src/run.sh"), (written as [string, string][]).map(([at, slash]) => [at, "acme", "own.ts"].join(slash)).join("\n")); push(); yield* go(w, wf); return eq("comment", comments()[0]?.says.split("\n").slice(2), (written as [string, string][]).flatMap(([, slash]) => ["app.ts:4", `src${slash}a.ts`, "[folder]", "own.ts"]));
   }), (s) => s.replace("const MY_HOME = HOME;", `const MY_HOME: string = ${JSON.stringify(home)};`))),
-  test("T3 Code's folder in another place, however it is written", {}, () => ({ review: rev2([{ ...A, problem: MOVED_PATHS.map(([from]) => from).join("\n") }]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); fs.writeFileSync(path.join(O, "src/run.sh"), "/data/acme/My T3/own.ts\n"); push(); yield* go(w, wf); return eq("comment", comments()[0]?.says.split("\n").slice(2), MOVED_PATHS.map(([, to]) => to));
-  }), (s) => s.replace(/^const MY_T3 = [^]*?^\}\)\(\);$/m, 'const MY_T3 = ["/data/acme/My T3", "/disk1/acme/t3.data"];')),
+  ...MOVED_PATHS.map(([folders, home, paths]) => test(`T3 Code's folder in another place, however it is written: ${folders[0]}`, {}, () => ({ review: rev2([{ ...A, problem: paths.map(([from]) => from).join("\n") }]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); fs.writeFileSync(path.join(O, "src/run.sh"), `${folders[0]}/own.ts\n~/.t3/workflows/\n`); push(); yield* go(w, wf); const got = comments()[0]?.says.split("\n").slice(2) ?? []; return paths.flatMap(([from, to], i) => eq(from, got[i], to));
+  }), (s) => s.replace(/^const MY_T3 = [^]*?^\}\)\(\);$/m, () => `const MY_T3: string[] = ${JSON.stringify(folders)};`).replace("const MY_HOME = HOME;", `const MY_HOME: string = ${JSON.stringify(home)};`))),
   test("files of the PR in folders called home: comments go on their lines, and their paths stay", {}, () => ({ review: rev2(FOLDERS.map((name, i) => ({ where: `${i > 1 ? "./" : ""}${name}:2`, problem: `See ./${name} and /home/jdoe/acme/x.ts` }))), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); for (const name of FOLDERS) { fs.mkdirSync(path.join(O, path.dirname(name)), { recursive: true }); fs.writeFileSync(path.join(O, name), lines(3)); } push(); yield* go(w, wf);
     return [...eq("comments", comments().map((c: any) => [c.at, c.says]), FOLDERS.map((name) => [`${name}:2`, `**Minor: T**\n\nSee ./${name} and x.ts`])), ...FOLDERS.flatMap((name) => has("message", said(w)[0] ?? "", `- ${name}:2: **Minor: T**\n\n  See ./${name} and x.ts`))];
@@ -1518,6 +1532,14 @@ const scenarios: any[] = [
     return [...eq("comment", comments().map((c: any) => [c.at, c.says]), [["a.txt:1", "**Minor: T**\n\nSee src/new.ts and x.json"]]), ...eq("reviewer", w.turns[0]?.project, its("scratch")), ...eq("new thread", opened().map((one) => one.project), [its("scratch")]), ...eq("checkout", w.turns[0]?.prompt.includes(`checked out in ${its("t3rabbit/runs/")}`), true),
       ...eq("t3", [...new Set(fs.readFileSync(path.join(F, "folders.log"), "utf8").trim().split("\n"))], [t3Folder]), ...eq("copies", fs.readdirSync(its("t3rabbit/repos")), ["me__app"]), ...eq("old folder", old.sort(), t3Folder === USUAL_FOLDER ? [] : ["userdata", "userdata/environment-id", "userdata/server-runtime.json"])];
   }))))),
+  ...[true, false].map((isThere) => movedTo(path.join(F, "data/Acme T3-link"), () => [`${MOVED}-link`], test(`T3 Code's folder is a link, and T3 Code has "No project" ${isThere ? "where that leads" : "under both names"}: the one where it leads is used`, () => ({ threads: [], projects: [...(isThere ? [] : [{ ...HOME_PROJECT, id: "p9", workspaceRoot: path.join(t3Folder, "scratch") }]), { ...HOME_PROJECT, workspaceRoot: path.join(MOVED, "scratch") }] }), () => ({ review: rev2([A]), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    fs.mkdirSync(path.join(MOVED, "scratch"), { recursive: true }); yield* opens(w, wf); const at = path.join(MOVED, "scratch");
+    return [...eq("reviewer", w.turns[0]?.project, at), ...eq("new thread", opened().map((one) => one.project), [at])];
+  })))),
+  test("another T3 Code runs in the folder that T3Rabbit found: it isn't signed in to", {}, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    answersAt(usual, t3Folder, process.pid + 1); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over);
+    return [...eq("signed in", fs.existsSync(path.join(F, "auth.log")), false), ...eq("turns", turns(w), []), ...eq("asked for its address", fs.existsSync(path.join(F, "folders.log")), false)];
+  })),
   movedTo(path.join(F, "data/Acme T3"), () => [MOVED], world("old review threads are deleted from the database in T3 Code's folder, wherever that is", none, Effect.fn(function* (w: any, wf: any) {
     reset(); database(); const server = yield* t3Server(); const { runId } = yield* wf.start("t3rabbit-cleanup", { scheduledAt: "2026-01-01T00:00:00.000Z" }, { idempotencyKey: `c${++k}` }); const end: any = yield* w.reaches(wf, runId, ...ENDS); server.close();
     return [...eq("said", end.value?.detail, "Deleted 2 old review threads."), ...eq("deleted", server.got.length, 2)];
