@@ -27,11 +27,13 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 - T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
 - The [GitHub CLI](https://cli.github.com), signed in
 - The `sqlite3` command on your `PATH`, version 3.33 or newer for its JSON output. Macs come with it, many Linux systems don't. Without it, old review threads stay, and so do outdated messages that wait in a thread's queue.
-- Codex, Claude and Antigravity set up in T3 Code
+- At least one AI model set up in T3 Code. T3Rabbit looks for Astra, Opus and Neon, which come with Codex, Claude and Antigravity. Without any of them it uses your default model. With two or more, the model that wrote the code isn't the one that reviews it.
 
 ## Install
 
 Copy `t3rabbit.ts` into `~/.t3/workflows/`. T3 Code turns it on as soon as the file is there. PRs that are already open get no review until their next push.
+
+To update, replace the file. T3 Code goes on with the old one until every review that it started is over, which can take 7 days if one waits for a model that doesn't work. To get the new one sooner, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
 
 To stop it, remove the file.
 
@@ -58,6 +60,8 @@ They are at the top of `t3rabbit.ts`.
 | `POST_ON_OTHER_REPOS` | Comment on any other repo | None |
 | `CHECK_EVERY_SECONDS` | How often it checks GitHub | 15 |
 | `REVIEWS_AT_ONCE` | How many reviews run at once | No limit |
+| `REVIEWERS` | The models that review, best first | Astra, Opus, Neon, your default model |
+| `SECURITY_REVIEWERS` | The models that do security reviews, best first | Neon, Astra, Opus, your default model |
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
 
@@ -93,6 +97,16 @@ As comments are all that people get, their PRs are only reviewed in repos where 
 **Bots** don't fix anything, so their PRs go to a thread, like your own PRs without one.
 
 PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `REVIEWS_AT_ONCE`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
+
+Models are named without a version: `"opus"` is the newest Opus you have. T3Rabbit takes the first one that is set up in T3 Code and didn't write the PR. If it fails or is at its usage limit, the next one takes over right away, even if that one wrote the PR. Only when none of them works does it wait and try again. A security review goes to another model than the normal one, if there is one.
+
+These lists also decide who gets to see your code:
+
+- A plain name only runs on the provider that makes the model: Codex, Claude, or Antigravity for Gemini. So Opus runs on Claude, on any account you have there. For one account, or for any other provider, add its id in T3 Code: `"opus@claude-work"`, `"omlx/qwen4@opencode"`.
+- `"default"` is T3 Code's default model. It reviews when none of the others is set up. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. Take it out, and nothing that isn't on the list ever reviews.
+- With just one model on the list, no other takes over.
+
+A reviewer reads code that others may have written, so it shouldn't run just anything. Most providers check that themselves. For those that don't, such as ones from the ACP Registry, T3 Code asks you first, and the review waits for your answer.
 
 ## More than one computer
 

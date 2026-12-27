@@ -114,8 +114,9 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const asked = new Map<string, AgentTurnInput>();
   const agents = WorkflowAgents.of({
     start: Effect.fn("gradeWorkflow.agents.start")(function* (input) {
-      if ((agent as any).unreachable?.(input)) {
-        return yield* new WorkflowAgentError({ reason: "The device did not answer." });
+      const refused = (agent as any).unreachable?.(input);
+      if (refused) {
+        return yield* new WorkflowAgentError({ reason: typeof refused === "string" ? refused : "The device did not answer." });
       }
       if (!asked.has(input.key)) {
         asked.set(input.key, input);
