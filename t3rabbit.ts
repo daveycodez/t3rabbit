@@ -1842,7 +1842,8 @@ const standingOf = (comments: ReadonlyArray<Comment>, loose: ReadonlyArray<Item>
 };
 /**
  * Counts the findings that are still open, and those of them that are up to the user. Everyone can read it on a public
- * repo, so there it never says that nothing is left: that would be wrong if something was kept off GitHub.
+ * repo, so there it never says that nothing is left: that would be wrong if something was kept off GitHub. In a private one,
+ * that only happens if nothing could be posted for a while.
  */
 const countsOf = (pr: Pick<Pr, "posts" | "isPrivate">, forMe: number, open: number, onlyReads: boolean) =>
   // What is in the PR can have talked such a reviewer into that.
@@ -1889,9 +1890,11 @@ const statusSays = (pr: Pr, state: State, status: Omit<Status, "run">, { comment
   if (is === "reviewing") return { check: "pending" as const, says: "Reviewing", comment: comment(`Reviewing ${commit}…`) };
   const isOwed = state.owed?.sha === sha;
   const why = whyNone(state, status, pr.repo) ?? (!isOwed ? undefined : !now.open ? CLOSED : now.sha !== sha ? REPLACED : undefined);
+  // What wasn't posted is no end yet either, while a security review is still to come.
+  if (why === NOT_POSTED && isOwed && now.open && now.sha === sha) return { check: "pending" as const, says: `${why} ${STILL_OWED}`, comment: comment(`${commit}: ${why} ${STILL_OWED}.`) };
   if (why !== undefined) return { check: "error" as const, says: why, comment: comment(`${commit}: ${why}`) };
   // On a public repo, only the thread and T3 Code say that a security review failed.
-  const counts = changed ? "" : `${countsOf(pr, forMe.length, open.length, status.onlyReads === true)}${pr.isPrivate && state.unsecured !== undefined ? ". The security review failed" : ""}`;
+  const counts = changed ? "" : `${countsOf({ ...pr, isPrivate: pr.isPrivate && !state.kept?.length }, forMe.length, open.length, status.onlyReads === true)}${pr.isPrivate && state.unsecured !== undefined ? ". The security review failed" : ""}`;
   const rest = isOwed ? `. ${STILL_OWED}` : "";
   return {
     check: isOwed ? ("pending" as const) : ("success" as const),
