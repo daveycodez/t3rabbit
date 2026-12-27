@@ -21,7 +21,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
 - **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
 - **Security:** On a public repo, security problems only go to your thread. So does word of a security review that failed.
-- **What others write:** Comments by others don't count. That goes for what you quote from them too. The message to your agent has all it needs, and tells it not to go by the comments on the PR.
+- **What others write:** Only comments by you and whoever opened the PR count, without what they quote from others. The message to your agent has all it needs, and tells it not to go by the comments on the PR.
 - **Paths:** No path of anyone's computer goes on GitHub or to your threads. A file in the PR has its path in the repo, and of any other file only the name stays. What the PR's own code has can stay, if it isn't in someone's home folder.
 
 ## What it needs
