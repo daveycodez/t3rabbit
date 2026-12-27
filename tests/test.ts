@@ -146,7 +146,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     if (name === "t3_thread_list") r.writeHead(200, { "content-type": "text/event-stream" }).end(`event: message\ndata: ${text}\n\n`); else r.writeHead(200, { "content-type": "application/json" }).end(text);
   }); });
   // The app's own connection, which refuses the sign-in for the tools.
-  const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" });
+  const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed });
   app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
@@ -1023,14 +1023,16 @@ const scenarios: any[] = [
     yield* pushes(w, wf); return eq("models", models(w), ["review: omlx/qwen4-35b"]);
   }), listed('"qwen4@opencode", "default"')),
   ...([
-    ["a provider that checks nothing has to ask before it runs anything", '"qwen4@my-agent", "opus"', [REGISTRY, CLAUDE], ["approval-required", "auto"]],
-    ["the default model is on a provider that checks nothing, so it has to ask", '"default"', [REGISTRY, OPENCODE], ["approval-required"]],
-    ["the default model is on a provider that checks nothing and isn't ready yet, but may be by the time it starts", '"default"', [{ ...REGISTRY, constraints: UNCHECKED }, OPENCODE], ["approval-required"]],
-    ["the same, when it can't be reached", '"default"', [{ ...REGISTRY, constraints: ["Timed out."] }, OPENCODE], ["approval-required"]],
-    ["a provider that checks nothing is ready only once it is searched", '"qwen4@my-agent", "opus"', [{ ...REGISTRY, constraints: SIGNED_OUT }, CLAUDE], ["approval-required", "auto"], [REGISTRY, CLAUDE]],
-    ["the default model is on a provider that checks what it runs", '"default"', [{ ...REGISTRY, constraints: OFF }, OPENCODE], ["auto"]],
-  ] as const).map(([name, names, providers, modes, searched]) => test(name, { providers, searched, defaultModel: "qwen4-35b" }, () => ({ review: (t: any) => t.model?.instanceId === "my-agent" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return eq("modes", w.turns.filter((t: any) => t.thread === undefined).map((t: any) => t.launch?.runtimeMode), modes);
+    ["a provider that checks nothing has to ask before it runs anything", '"qwen4@my-agent", "opus"', [REGISTRY, CLAUDE], ["my-agent approval-required", "claudeAgent auto"]],
+    ["the default model is on a provider that checks nothing, so it has to ask", '"default"', [REGISTRY, OPENCODE], ["my-agent approval-required"]],
+    ["the default model is on a provider that checks nothing and isn't ready yet, but may be by the time it starts", '"default"', [{ ...REGISTRY, constraints: UNCHECKED }, OPENCODE], ["my-agent approval-required"]],
+    ["the same, when it can't be reached", '"default"', [{ ...REGISTRY, constraints: ["Timed out."] }, OPENCODE], ["my-agent approval-required"]],
+    ["a provider that checks nothing is ready only once it is searched", '"qwen4@my-agent", "opus"', [{ ...REGISTRY, constraints: SIGNED_OUT }, CLAUDE], ["my-agent approval-required", "claudeAgent auto"], [REGISTRY, CLAUDE]],
+    ["the default model is on a provider that checks what it runs", '"default"', [{ ...REGISTRY, constraints: OFF }, OPENCODE], ["opencode auto"], undefined, "opencode"],
+    ["the default model is on a provider that checks nothing and is signed out, but may not be by the time it starts", '"default"', [{ ...REGISTRY, constraints: SIGNED_OUT }, OPENCODE], ["my-agent approval-required"]],
+    ["T3 Code doesn't list the default model's provider, so it has to ask", '"default"', [OPENCODE], ["new-one approval-required"], undefined, "new-one"],
+  ] as const).map(([name, names, providers, modes, searched, defaultOn]) => test(name, { providers, searched, defaultOn, defaultModel: "qwen4-35b" }, () => ({ review: (t: any) => t.model?.instanceId === "my-agent" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("modes", w.turns.filter((t: any) => t.thread === undefined).map((t: any) => `${t.model.instanceId} ${t.launch?.runtimeMode}`), modes);
   }), listed(names))),
   test("a model's own provider and newest version come first", { providers: [ANTIGRAVITY, { ...CLAUDE, providerInstanceId: "claude-work" }, CLAUDE], threads: [thread({ model: "gemini-4-neon" })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("model", w.turns[0]?.model, { instanceId: "claudeAgent", model: "claude-opus-5-6", options: [{ id: "effort", value: "high" }] });
@@ -1085,6 +1087,7 @@ const scenarios: any[] = [
     ["another project with the same repo", { id: "p2", title: "Two", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/ME/App" } }, null, true],
     ["a project whose own fork it is", { id: "p2", title: "Two", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/up/app", origin: { canonicalKey: "github.com/me/app" } } }, null, true],
     ["a project that works in the repo's folder too", { id: "p2", title: "Two", workspaceRoot: "/gone", trackedFolders: [{ path: "/gone" }, { path: path.join(F, "folder") }] }, "git@github-work:Me/app.git", true],
+    ...["https://gitlab.com/me/app.git", "git@gitlab.com:me/app.git", "/repos/me/app", "https://github.com/x/me/app"].map((remote) => [`a project with ${remote}`, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }, remote, false] as const),
     ["a project with a repo of nearly that name", { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder"), repositoryIdentity: { canonicalKey: "github.com/me/app-two" } }, "https://github.com/me/app-two.git", false],
   ] as const).map(([name, project, remote, isOff]) => test(`Codex is off for ${name}: ${isOff ? "it isn't used" : "that changes nothing"}`, { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, project] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     if (remote !== null) { const at = path.join(F, "folder"); execFileSync("git", ["init", "-q", at]); execFileSync("git", ["-C", at, "remote", "add", "origin", remote]); } yield* pushes(w, wf); return eq("models", models(w), [`review: ${isOff ? "gemini-4-neon" : "gpt-6.3-astra"}`]);
@@ -1093,10 +1096,28 @@ const scenarios: any[] = [
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w), warned = runsOf("t3rabbit-warning").length; edit((s) => { s.settingsDown = false; }); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back();
     return [...eq("no agents", none1, []), ...eq("warned", warned, 0), ...eq("then", models(w), ["review: gemini-4-neon"])];
   })),
+  test("git can't read a project's folder: nothing is guessed, and it is tried again", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const at = path.join(F, "folder"), config = path.join(at, ".git/config"); execFileSync("git", ["init", "-q", at]); execFileSync("git", ["-C", at, "remote", "add", "origin", "https://github.com/me/app"]); fs.chmodSync(config, 0);
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w); fs.chmodSync(config, 0o644); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back(); return [...eq("no agents", none1, []), ...eq("then", models(w), ["review: gemini-4-neon"])];
+  })),
+  test("the default model is turned off while a review waits for its turn: the one for its limit doesn't stand in", { providers: [OPENCODE, { ...CLAUDE, models: CLAUDE.models.slice(3) }], defaultModel: "qwen4-35b", fallbackModel: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" }, hold: true }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
+    opensPr(8); edit((s) => { s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: url8 }] })); }); yield* on(w, wf); push(); push(1); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1 && sql("SELECT count(*) AS n FROM workflow_steps WHERE name = 'review: which models' AND ended_at IS NOT NULL")[0].n === 2, 10_000); edit((s) => { s.offIn = { p1: ["opencode"] }; s.hold = false; }); yield* until(over);
+    return [...eq("models", models(w), ["review: qwen4-35b"]), ...eq("runs", runsOf().map((r: any) => r.status).sort(), ["completed", "stopped"])];
+  }), (s) => s.replace("const REVIEWS_AT_ONCE = Infinity;", "const REVIEWS_AT_ONCE = 1;")),
+  ...([
+    ["the first project's own default model is off for the second: the thread opens in the second", { projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "codex", model: "gpt-6.2-sol" } }, { ...APP, id: "p2" }], offIn: { p2: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, ["p2"]],
+    ["the default model is on for the first project and off for the second: no thread opens", { projects: [HOME_PROJECT, APP, { ...APP, id: "p2" }], offIn: { p2: ["codex"] }, defaultModel: "gpt-6.2-sol" }, []],
+    ["only the model for the default one's limit is off for the project, where T3 Code doesn't use it: the thread opens there", { offIn: { p1: ["codex"] }, defaultModel: "claude-sonnet-5-6", fallbackModel: { instanceId: "codex", model: "gpt-6.2-sol" } }, ["p1"]],
+  ] as const).map(([name, state, want]) => test(name, { threads: [], ...state }, () => ({ review: rev2([A]), remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) { yield* opens(w, wf); return eq("opened", opened().map((one: any) => one.project), want); }))),
+  test("the settings fail again and again: that takes only one sign-in, and one that T3 Code refuses is ended", { settingsDown: true }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const log = () => fs.readFileSync(path.join(F, "auth.log"), "utf8").split("\n"), mine = () => log().filter((l) => l.includes("t3rabbit settings")).length, ended = () => log().filter((l) => l.includes("session revoke")).length;
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); let back = later(6 * 60_000); yield* sleeps("review 2"); back(); const first1 = [mine(), ended()]; edit((s) => { s.appClosed = true; }); back = later(12 * 60_000); yield* sleeps("review 3"); back();
+    return [...eq("while it fails", first1, [1, 0]), ...eq("once refused", [mine(), ended()], [2, 1])];
+  })),
   test("Claude is turned off while Codex reviews, which then fails: Claude doesn't take over", { threads: [thread({ model: "claude-sonnet-5-6" })] }, () => ({ review: (t: any) => { if (!/astra/.test(t.model.model)) return rev2([]); edit((s) => { s.offIn = { p1: ["claudeAgent"] }; }); return LIMIT; } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra", "review 3: gemini-4-neon"]);
   })),
-  test("a new thread can't be opened in the project, and the default model is off for that: none is opened outside of it", { threads: [], starts: ["refused", "refused"], offIn: { p1: ["codex"] }, defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([A]), remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+  test("a new thread can't be opened in the project, and T3 Code's default model is off for that: none is opened outside of it", { threads: [], starts: ["refused", "refused"], projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" } }], offIn: { p1: ["codex"] }, defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([A]), remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     yield* opens(w, wf); const back = later(40 * 60_000); yield* go(w, wf); back(); return [...eq("tries", opened().length > 1, true), ...eq("outside", opened().filter((one: any) => one.local), [])];
   })),
   world("whether a provider is on for a project is the same as in T3 Code", none, Effect.fn(function* () {

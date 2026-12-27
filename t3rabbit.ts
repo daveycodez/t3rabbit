@@ -1073,6 +1073,8 @@ const signIn = (ttl: string, flags: ReadonlyArray<string>) =>
     Error
   >;
 
+const signOut = (sessionId: string) => Effect.ignore(sh("t3", ["auth", "session", "revoke", "--base-dir", T3_HOME, sessionId]));
+
 const REFUSED = "T3 Code answered ";
 
 /** Opens T3 Code's tools, the ones its agents have. Returns a function that calls one. */
@@ -1141,6 +1143,7 @@ const withTools = Effect.fn(function* <A>(use: (call: Tools) => Promise<A>) {
   return yield* disk(() => use(call));
 });
 
+const NOT_LET_IN = "T3 Code refused the connection.";
 /** Asks T3 Code something over the connection that its app uses, for what its tools don't have. */
 const askApp = (origin: string, token: string, tag: string, payload: object) =>
   disk(
@@ -1158,7 +1161,7 @@ const askApp = (origin: string, token: string, tag: string, payload: object) =>
         };
         const timer = setTimeout(() => end(new Error("T3 Code didn't answer.")), 2 * MINUTE);
         socket.onopen = () => socket.send(JSON.stringify({ _tag: "Request", id: "0", tag, payload, headers: [] }));
-        socket.onerror = () => end(new Error("T3 Code refused the connection."));
+        socket.onerror = () => end(new Error(NOT_LET_IN));
         socket.onclose = () => end(new Error("T3 Code closed the connection."));
         socket.onmessage = (event: { data: unknown }) => {
           for (const message of [JSON.parse(String(event.data))].flat()) {
@@ -1174,14 +1177,21 @@ let reader: { readonly origin: string; readonly until: number; readonly token: s
 /** T3 Code's settings. The sign-in for its tools doesn't work here, so this has its own, which can only read too. */
 const readSettings = Effect.fn(function* () {
   const origin = yield* t3Origin;
+  const ask = (token: string) => askApp(origin, token, "server.getSettings", {});
   if (reader !== null && reader.origin === origin && Date.now() < reader.until) {
-    const settings = yield* Effect.orElseSucceed(askApp(origin, reader.token, "server.getSettings", {}), () => null);
-    if (settings !== null) return settings;
+    const got = yield* Effect.match(ask(reader.token), { onSuccess: (value) => ({ value }), onFailure: (error) => error });
+    if (!(got instanceof Error)) return got.value;
+    // Only this can be the sign-in's fault.
+    if (got.message !== NOT_LET_IN) return yield* Effect.fail(got);
+    reader = null;
   }
-  const { token } = yield* signIn("1h", ["--scope", "orchestration:read", "--label", "t3rabbit settings"]);
-  const settings = yield* askApp(origin, token, "server.getSettings", {});
+  const { sessionId, token } = yield* signIn("1h", ["--scope", "orchestration:read", "--label", "t3rabbit settings"]);
   reader = { origin, until: Date.now() + 50 * MINUTE, token };
-  return settings;
+  return yield* Effect.tapError(ask(token), ({ message }) => {
+    if (message !== NOT_LET_IN) return Effect.void;
+    if (reader?.token === token) reader = null;
+    return signOut(sessionId);
+  });
 });
 
 /** Every project in T3 Code on this computer. */
@@ -1381,12 +1391,12 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
  * It gets a worktree of the PR's repo, or is in "No project" if T3 Code has no project for that.
  */
 const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, inProject: boolean) {
-  // In "No project" the default model gets it, which the repo's project may not allow.
-  const { defaults, offIn } = yield* providersFor(pr.repo);
-  const off = defaults.map(({ instanceId }) => offIn(instanceId)).find((one) => one !== undefined);
-  const project = !inProject && off === undefined
-    ? undefined
-    : (yield* withTools(listProjects)).find((one) => one.repositoryIdentity?.canonicalKey?.toLowerCase() === `github.com/${pr.repo}`.toLowerCase())?.id as string | undefined;
+  const { projects, home, defaultsOf, offIn } = yield* providersFor(pr.repo);
+  /** The project that turned off a model which T3 Code may start there. It can be another one with the same repo. */
+  const offFor = (one: any) => defaultsOf(one).map(({ instanceId }) => offIn(instanceId)).find((title) => title !== undefined);
+  const isIts = (one: any) => one.repositoryIdentity?.canonicalKey?.toLowerCase() === `github.com/${pr.repo}`.toLowerCase();
+  const off = offFor(home);
+  const project: string | undefined = inProject || off !== undefined ? projects.find((one) => isIts(one) && offFor(one) === undefined)?.id : undefined;
   if (project === undefined && off !== undefined) return yield* Effect.fail(new Error(`${DEFAULT_NAME} is turned off for the project ${off}.`));
   const where = project === undefined ? ["--local"] : ["--worktree", `origin/${(yield* prNow(pr.url)).base}`];
   const { threadId } = yield* shJson("t3", [
@@ -1545,7 +1555,7 @@ const isOut = (constraints: ReadonlyArray<string>) =>
   (constraints.length > 1 && constraints[0] === "Provider executable is not installed.");
 
 /** Whether a provider is on for a project, by the same rules as in T3 Code. */
-const isOnFor = (settings: any, projectId: string, home: string | undefined, instanceId: string): boolean => {
+const isOnFor = (settings: any, projectId: string | undefined, home: string | undefined, instanceId: string): boolean => {
   const chosen = (id: string | undefined) => settings.projectSettingsOverrides[id ?? ""]?.providerInstances?.[instanceId]?.enabled;
   if (chosen(projectId) !== undefined) return chosen(projectId);
   const own = settings.providerInstances[instanceId];
@@ -1555,25 +1565,41 @@ const isOnFor = (settings: any, projectId: string, home: string | undefined, ins
   return ["codex", "claudeAgent"].includes(own?.driver ?? instanceId) || chosen(home) !== true;
 };
 
+const GITHUB = ["github.com", "www.github.com", "ssh.github.com"];
+/** Whether the address of a git remote is that of a repo on GitHub. For SSH, the user can have given GitHub another name. */
+const isAddressOf = Effect.fn(function* (address: string, repo: string) {
+  const full = /^[\w+]+:\/\//.test(address) ? address : address.replace(/^([^:/]+):/, "ssh://$1/");
+  if (!URL.canParse(full)) return false;
+  const { protocol, username, hostname, pathname } = new URL(full);
+  if (pathname.replace(/^\/+|(\.git)?\/*$/g, "").toLowerCase() !== repo.toLowerCase()) return false;
+  if (GITHUB.includes(hostname.toLowerCase())) return true;
+  const to = `${username && `${username}@`}${hostname}`;
+  // One that starts with "-" would be an option. This only prints SSH's settings, and connects to nothing.
+  if (!protocol.includes("ssh") || !/^\w/.test(to) || hostname.startsWith("-")) return false;
+  const settings = yield* sh("ssh", ["-G", to]);
+  return GITHUB.some((host) => settings.split("\n").includes(`hostname ${host}`));
+});
+
 /** Whether a project of T3 Code has a repo, in its own folder or in one of the others it works in. */
 const hasRepo = Effect.fn(function* ({ repositoryIdentity, workspaceRoot, trackedFolders }: any, repo: string) {
-  const isIt = (name: string | undefined) => name?.toLowerCase() === repo.toLowerCase();
   const keys: ReadonlyArray<string | undefined> = [repositoryIdentity?.canonicalKey, repositoryIdentity?.origin?.canonicalKey];
-  if (keys.some((key) => key?.startsWith("github.com/") && isIt(key.slice("github.com/".length)))) return true;
+  if (keys.some((key) => key?.toLowerCase() === `github.com/${repo}`.toLowerCase())) return true;
   for (const folder of [workspaceRoot, ...(trackedFolders ?? []).map(({ path }: any) => path)]) {
     // A folder that is gone or has no repo has no remotes. If git fails in another way, nobody knows. LC_ALL has it say so in English.
     const remotes = yield* Effect.catch(sh("env", ["LC_ALL=C", "git", "-C", folder, "remote", "-v"]), (error) =>
-      error.message.includes(": fatal: ") ? Effect.succeed("") : Effect.fail(error),
+      /fatal: (cannot change to .*: (No such file or directory|Not a directory)|not a git repository)/.test(error.message) ? Effect.succeed("") : Effect.fail(error),
     );
-    const names = remotes.split("\n").map((line) => line.replace(/^.*\t| \((fetch|push)\).*$/g, "").replace(/(\.git)?\/?$/, "").split(/[:/]/).slice(-2).join("/"));
-    if (names.some(isIt)) return true;
+    for (const address of new Set(remotes.split("\n").map((line) => line.replace(/^.*\t| \((fetch|push)\).*$/g, "")))) {
+      if (yield* isAddressOf(address, repo)) return true;
+    }
   }
   return false;
 });
 
 /**
  * What T3 Code's settings say about the providers for a repo. `offIn` names the project that has one turned off, of all
- * those with the repo. `defaults` are T3 Code's default model where reviewers run, and what it uses when that is at its limit.
+ * those with the repo. `defaultsOf` has the models that T3 Code itself starts in a project: its default one, and the one for
+ * when that is at its limit. `home` is "No project", where reviewers run.
  */
 const providersFor = Effect.fn(function* (repo: string) {
   const projects = yield* withTools(listProjects);
@@ -1586,12 +1612,18 @@ const providersFor = Effect.fn(function* (repo: string) {
     // Only where it can matter, as looking into folders takes a moment.
     if (project !== home && (has(project.id, false) || has(home?.id, true)) && (yield* hasRepo(project, repo))) its.push(project);
   }
-  const first = home?.defaultModelSelection ?? settings.defaultModelSelection;
   return {
+    projects,
+    home,
     offIn: (instanceId: string): string | undefined => its.find(({ id }) => !isOnFor(settings, id, home?.id, instanceId))?.title,
-    defaults: (first ? [first, settings.fallbackModelSelection] : [])
-      .filter((one) => one)
-      .map(({ instanceId, model, options }): Model => ({ instanceId, model, options: options ?? [] })),
+    defaultsOf: (project: any): ReadonlyArray<Model> => {
+      const first = project?.defaultModelSelection ?? settings.defaultModelSelection;
+      const second = settings.fallbackModelSelection;
+      // T3 Code only uses the second one where it is on.
+      return [first, first && second && isOnFor(settings, project?.id, home?.id, second.instanceId) ? second : null]
+        .filter((one) => one)
+        .map(({ instanceId, model, options }) => ({ instanceId, model, options: options ?? [] }));
+    },
   };
 });
 
@@ -1599,12 +1631,12 @@ const providersFor = Effect.fn(function* (repo: string) {
  * The models on a list that are set up, best first, without those that are off for the repo's project, which `off` has.
  * `defaults` is what to use when none of them is there. Each comes with every provider that has it, as one can be off for
  * "No project". Those in `last` come after the others, in that order. `unsure` says why T3 Code can't tell just now about a
- * provider that matters to the list, and `none` whether no provider at all can be used. `unguarded` are the providers that
- * may run anything in "auto", also if they aren't ready yet. T3 Code has the others check what they run, or ask, but these
- * don't say which modes they have.
+ * provider that matters to the list, and `none` whether no provider at all can be used. `guarded` are the providers that
+ * T3 Code has check what they run, or ask, in "auto". Any other may run anything there, as it doesn't say which modes it has.
  */
 const modelsFor = Effect.fn(function* (repo: string, list: ReadonlyArray<string>, last: ReadonlyArray<string>) {
-  const { defaults, offIn } = yield* providersFor(repo);
+  const { home, defaultsOf, offIn } = yield* providersFor(repo);
+  const defaults = defaultsOf(home);
   const isAllowed = ({ instanceId }: Model) => offIn(instanceId) === undefined;
   return yield* withTools(async (call) => {
     const entries = list.filter((entry) => !isDefault(entry)).map(entryOf);
@@ -1653,16 +1685,15 @@ const modelsFor = Effect.fn(function* (repo: string, list: ReadonlyArray<string>
         return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
       });
       const models = matches.flatMap(({ its }): ReadonlyArray<ReadonlyArray<Model>> => (its.length === 0 ? [] : [its.map(({ model }) => model)]));
-      const unguarded = [...providers, ...found]
-        .filter(({ canRunChildTask, constraints }) => canRunChildTask || !isOut(constraints))
-        .filter(({ driverKind, runtimeModes }) => !(driverKind in MAKERS) && runtimeModes === undefined)
+      const guarded = [...providers, ...found]
+        .filter(({ driverKind, runtimeModes }) => driverKind in MAKERS || runtimeModes !== undefined)
         .map(({ providerInstanceId }) => providerInstanceId as string);
       const isUsed = (provider: any) =>
         entries.some((entry) => canRun(entry, provider)) || (list.some(isDefault) && provider.providerInstanceId === defaults[0]?.instanceId);
       const off = every
         .filter((provider) => !isOn(provider) && !isOut(provider.constraints) && isUsed(provider))
         .map(({ displayName, providerInstanceId }) => ({ provider: String(displayName ?? providerInstanceId), project: offIn(providerInstanceId)! }));
-      return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, unguarded, off };
+      return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, guarded, off };
     };
     let found = await look(false);
     if (found.unsure !== null) {
@@ -1687,7 +1718,7 @@ const Able = Schema.Struct({
   models: Schema.Array(Schema.Array(Model)),
   unsure: Schema.NullOr(Schema.String),
   none: Schema.Boolean,
-  unguarded: Schema.Array(Schema.String),
+  guarded: Schema.Array(Schema.String),
   defaults: Schema.Array(Model),
   off: Schema.Array(Schema.Struct({ provider: Schema.String, project: Schema.String })),
 });
@@ -1890,8 +1921,8 @@ const review = workflow(
         const failed: Array<string> = [];
         const able = yield* step.try(`${name}: which models${again}`, { returns: Able }, modelsFor(pr.repo, list, last));
         if (able.outcome === "failed") failed.push(able.reason);
-        const { models, unsure, none, unguarded, defaults, off: notHere } =
-          able.outcome === "failed" ? { models: [], unsure: null, none: true, unguarded: [], defaults: [], off: [] } : able.value;
+        const { models, unsure, none, guarded, defaults, off: notHere } =
+          able.outcome === "failed" ? { models: [], unsure: null, none: true, guarded: [], defaults: [], off: [] } : able.value;
         /** The providers that are off for the repo's project. */
         const blocked = [...notHere];
         /** Whether none on the list could even start. Only then the default model does it. */
@@ -1902,11 +1933,13 @@ const review = workflow(
         const off = new Map<string, string>();
         const worn = new Set<string>();
         let over = -1;
-        let usesDefault = false;
+        /** The other default model only stands in for the first one, once that has tried and failed. */
+        let defaultFailed = false;
         for (const { model, entry } of [...models, ...defaults.map((one) => [one])].flatMap((its, entry) => its.map((model) => ({ model, entry })))) {
           // An entry's next provider is only for when the one before is off.
           if (entry === over || off.has(model.instanceId)) continue;
-          if (entry >= models.length && !(usesDefault ||= isMissing && hasDefault)) continue;
+          if (entry === models.length && !(isMissing && hasDefault)) continue;
+          if (entry > models.length && !defaultFailed) continue;
           const key = `${model.instanceId}/${model.model}`;
           if (worn.has(key)) {
             over = entry;
@@ -1929,7 +1962,7 @@ const review = workflow(
                 project: REVIEW_PROJECT,
                 model,
                 // What it reads can be from anyone.
-                runtimeMode: unguarded.includes(model.instanceId) ? "approval-required" : "auto",
+                runtimeMode: guarded.includes(model.instanceId) ? "auto" : "approval-required",
                 title: `${name === "security" ? "Security review" : pr.of === "replies" ? "Replies on" : "Review"} ${label}`,
                 brief,
                 returns,
@@ -1964,6 +1997,7 @@ const review = workflow(
             continue;
           }
           isMissing = false;
+          defaultFailed = entry === models.length;
           over = entry;
           worn.add(key);
           failed.push(`${nameOf(model.model)}: ${why}`);
@@ -3033,7 +3067,7 @@ const cleanup = workflow(
             yield* deleteThread(origin, token, threadId);
             count++;
           }
-        }).pipe(Effect.ensuring(Effect.ignore(sh("t3", ["auth", "session", "revoke", "--base-dir", T3_HOME, sessionId]))));
+        }).pipe(Effect.ensuring(signOut(sessionId)));
         return count;
       }),
     );
