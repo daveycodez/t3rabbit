@@ -10,9 +10,9 @@
 // whole old file until no run of the old version is left.
 import { execFile } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const { workflow, step, agent, ask, within, title, skip, stop, sleep } = T3;
 const { every, Tick, store, start, runs, cancel } = T3;
@@ -1161,7 +1161,16 @@ const askApp = (origin: string, token: string, tag: string, payload: object) =>
         };
         const timer = setTimeout(() => end(new Error("T3 Code didn't answer.")), 2 * MINUTE);
         socket.onopen = () => socket.send(JSON.stringify({ _tag: "Request", id: "0", tag, payload, headers: [] }));
-        socket.onerror = () => end(new Error(NOT_LET_IN));
+        socket.onerror = () => {
+          // That doesn't say why, so this asks whether it is the sign-in.
+          socket.onclose = null;
+          fetch(`${origin}/api/auth/session`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20_000) })
+            .then((response) => response.json())
+            .then(
+              ({ authenticated }: any) => end(new Error(authenticated === false ? NOT_LET_IN : "T3 Code dropped the connection.")),
+              () => end(new Error("T3 Code can't be reached.")),
+            );
+        };
         socket.onclose = () => end(new Error("T3 Code closed the connection."));
         socket.onmessage = (event: { data: unknown }) => {
           for (const message of [JSON.parse(String(event.data))].flat()) {
@@ -1173,25 +1182,32 @@ const askApp = (origin: string, token: string, tag: string, payload: object) =>
       }),
   );
 
-let reader: { readonly origin: string; readonly until: number; readonly token: string } | null = null;
+type Reader = { readonly origin: string; readonly until: number; readonly signedIn: Promise<{ readonly sessionId: string; readonly token: string }> };
+let reader: Reader | null = null;
+/** The sign-in for T3 Code's settings. Reviews that start at the same time share one. */
+const readerFor = (origin: string): Reader => {
+  if (reader !== null && reader.origin === origin && Date.now() < reader.until) return reader;
+  const signedIn = Effect.runPromise(signIn("1h", ["--scope", "orchestration:read", "--label", "t3rabbit settings"]));
+  const mine = (reader = { origin, until: Date.now() + 50 * MINUTE, signedIn });
+  signedIn.catch(() => {
+    if (reader === mine) reader = null;
+  });
+  return mine;
+};
 /** T3 Code's settings. The sign-in for its tools doesn't work here, so this has its own, which can only read too. */
 const readSettings = Effect.fn(function* () {
   const origin = yield* t3Origin;
-  const ask = (token: string) => askApp(origin, token, "server.getSettings", {});
-  if (reader !== null && reader.origin === origin && Date.now() < reader.until) {
-    const got = yield* Effect.match(ask(reader.token), { onSuccess: (value) => ({ value }), onFailure: (error) => error });
-    if (!(got instanceof Error)) return got.value;
-    // Only this can be the sign-in's fault.
-    if (got.message !== NOT_LET_IN) return yield* Effect.fail(got);
-    reader = null;
-  }
-  const { sessionId, token } = yield* signIn("1h", ["--scope", "orchestration:read", "--label", "t3rabbit settings"]);
-  reader = { origin, until: Date.now() + 50 * MINUTE, token };
-  return yield* Effect.tapError(ask(token), ({ message }) => {
-    if (message !== NOT_LET_IN) return Effect.void;
-    if (reader?.token === token) reader = null;
-    return signOut(sessionId);
+  const ask = Effect.gen(function* () {
+    const mine = readerFor(origin);
+    const { sessionId, token } = yield* disk(() => mine.signedIn);
+    return yield* Effect.tapError(askApp(origin, token, "server.getSettings", {}), ({ message }) => {
+      // Another review may have a new one by now.
+      if (message !== NOT_LET_IN || reader !== mine) return Effect.void;
+      reader = null;
+      return signOut(sessionId);
+    });
   });
+  return yield* Effect.retry(ask, { times: 1, while: ({ message }) => message === NOT_LET_IN });
 });
 
 /** Every project in T3 Code on this computer. */
@@ -1391,16 +1407,19 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
  * It gets a worktree of the PR's repo, or is in "No project" if T3 Code has no project for that.
  */
 const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, inProject: boolean) {
-  const { projects, home, defaultsOf, offIn } = yield* providersFor(pr.repo);
-  /** The project that turned off a model which T3 Code may start there. It can be another one with the same repo. */
-  const offFor = (one: any) => defaultsOf(one).map(({ instanceId }) => offIn(instanceId)).find((title) => title !== undefined);
+  const { projects, home, defaultsOf, offIn, isFree } = yield* providersFor(pr.repo);
+  /** The project that turned off the default model of this one. It can be another one with the same repo. */
+  const offFor = (one: any) => defaultsOf(one).slice(0, 1).map(({ instanceId }) => offIn(instanceId))[0];
   const isIts = (one: any) => one.repositoryIdentity?.canonicalKey?.toLowerCase() === `github.com/${pr.repo}`.toLowerCase();
   const off = offFor(home);
-  const project: string | undefined = inProject || off !== undefined ? projects.find((one) => isIts(one) && offFor(one) === undefined)?.id : undefined;
+  const project = inProject || off !== undefined ? projects.find((one) => isIts(one) && offFor(one) === undefined) : undefined;
   if (project === undefined && off !== undefined) return yield* Effect.fail(new Error(`${DEFAULT_NAME} is turned off for the project ${off}.`));
+  // By itself, T3 Code takes another model for one that is hidden or at its limit, which can be on a provider that is off.
+  const [model] = isFree ? [] : defaultsOf(project ?? home);
+  const named = model === undefined ? [] : ["--provider", model.instanceId, "--model", model.model, ...model.options.flatMap(({ id, value }) => ["--option", `${id}=${value}`])];
   const where = project === undefined ? ["--local"] : ["--worktree", `origin/${(yield* prNow(pr.url)).base}`];
   const { threadId } = yield* shJson("t3", [
-    "thread", "start", "--json", "--base-dir", T3_HOME, "--title", title, ...where, project ?? REVIEW_PROJECT,
+    "thread", "start", "--json", "--base-dir", T3_HOME, "--title", title, ...named, ...where, project?.id ?? REVIEW_PROJECT,
     `${message}\n\nNo thread had this PR, so this one is new. Check out the PR's branch before you change anything.`,
   ]);
   return threadId as string;
@@ -1554,15 +1573,16 @@ const isOut = (constraints: ReadonlyArray<string>) =>
   // By itself, this is one that T3 Code hasn't checked since it started.
   (constraints.length > 1 && constraints[0] === "Provider executable is not installed.");
 
+/** The kinds of provider that are off in T3 Code until someone turns them on. */
+const OFF_AT_FIRST = ["cursor", "githubCopilot", "fx", "kiro", "muse", "pi", "opencode", "antigravity"];
 /** Whether a provider is on for a project, by the same rules as in T3 Code. */
-const isOnFor = (settings: any, projectId: string | undefined, home: string | undefined, instanceId: string): boolean => {
-  const chosen = (id: string | undefined) => settings.projectSettingsOverrides[id ?? ""]?.providerInstances?.[instanceId]?.enabled;
-  if (chosen(projectId) !== undefined) return chosen(projectId);
+const isOnFor = (settings: any, projectId: string | undefined, instanceId: string): boolean => {
+  const chosen = settings.projectSettingsOverrides[projectId ?? ""]?.providerInstances?.[instanceId]?.enabled;
+  if (chosen !== undefined) return chosen;
   const own = settings.providerInstances[instanceId];
-  if (own?.enabled === false || own?.config?.enabled === false) return false;
-  if (own?.enabled || own?.config?.enabled) return true;
-  // Nobody set it, so it is as T3 Code comes. A reviewer can only be on one that is off then if "No project" has it on.
-  return ["codex", "claudeAgent"].includes(own?.driver ?? instanceId) || chosen(home) !== true;
+  if (own === undefined) return ["codex", "claudeAgent"].includes(instanceId);
+  if (own.enabled === false || own.config?.enabled === false) return false;
+  return own.enabled ?? own.config?.enabled ?? !OFF_AT_FIRST.includes(own.driver);
 };
 
 const GITHUB = ["github.com", "www.github.com", "ssh.github.com"];
@@ -1580,15 +1600,31 @@ const isAddressOf = Effect.fn(function* (address: string, repo: string) {
   return GITHUB.some((host) => settings.split("\n").includes(`hostname ${host}`));
 });
 
+/** The remotes of a folder's repo. One that is gone or has no repo has none. If it can't be read, nobody knows. */
+const remotesIn = Effect.fn(function* (folder: string) {
+  // Git passes over a repo that it may not read as if it weren't there, so this looks for that first.
+  const isRepo = yield* disk(async () => {
+    for (let at = folder; ; at = dirname(at)) {
+      const why = await access(join(at, ".git/HEAD")).then(() => null, (error) => error);
+      if (why === null) return true;
+      if (!["ENOENT", "ENOTDIR"].includes(why.code)) throw why;
+      if (at === dirname(at)) return false;
+    }
+  });
+  // LC_ALL has git say why in English.
+  return yield* Effect.catch(sh("env", ["LC_ALL=C", "git", "-C", folder, "remote", "-v"]), (error) =>
+    /fatal: cannot change to .*: (No such file or directory|Not a directory)/.test(error.message) || (!isRepo && error.message.includes("fatal: not a git repository ("))
+      ? Effect.succeed("")
+      : Effect.fail(error),
+  );
+});
+
 /** Whether a project of T3 Code has a repo, in its own folder or in one of the others it works in. */
 const hasRepo = Effect.fn(function* ({ repositoryIdentity, workspaceRoot, trackedFolders }: any, repo: string) {
   const keys: ReadonlyArray<string | undefined> = [repositoryIdentity?.canonicalKey, repositoryIdentity?.origin?.canonicalKey];
   if (keys.some((key) => key?.toLowerCase() === `github.com/${repo}`.toLowerCase())) return true;
   for (const folder of [workspaceRoot, ...(trackedFolders ?? []).map(({ path }: any) => path)]) {
-    // A folder that is gone or has no repo has no remotes. If git fails in another way, nobody knows. LC_ALL has it say so in English.
-    const remotes = yield* Effect.catch(sh("env", ["LC_ALL=C", "git", "-C", folder, "remote", "-v"]), (error) =>
-      /fatal: (cannot change to .*: (No such file or directory|Not a directory)|not a git repository)/.test(error.message) ? Effect.succeed("") : Effect.fail(error),
-    );
+    const remotes = yield* remotesIn(folder);
     for (const address of new Set(remotes.split("\n").map((line) => line.replace(/^.*\t| \((fetch|push)\).*$/g, "")))) {
       if (yield* isAddressOf(address, repo)) return true;
     }
@@ -1599,28 +1635,32 @@ const hasRepo = Effect.fn(function* ({ repositoryIdentity, workspaceRoot, tracke
 /**
  * What T3 Code's settings say about the providers for a repo. `offIn` names the project that has one turned off, of all
  * those with the repo. `defaultsOf` has the models that T3 Code itself starts in a project: its default one, and the one for
- * when that is at its limit. `home` is "No project", where reviewers run.
+ * when that is at its limit. `home` is "No project", where reviewers run. With `isFree`, no project with the repo has a say.
  */
 const providersFor = Effect.fn(function* (repo: string) {
   const projects = yield* withTools(listProjects);
   const settings = yield* readSettings();
   const home = projects.find(({ workspaceRoot }) => workspaceRoot === REVIEW_PROJECT);
-  const has = (id: string | undefined, enabled: boolean) =>
-    Object.values<any>(settings.projectSettingsOverrides[id ?? ""]?.providerInstances ?? {}).some((one) => one.enabled === enabled);
-  const its: Array<any> = [];
-  for (const project of projects) {
-    // Only where it can matter, as looking into folders takes a moment.
-    if (project !== home && (has(project.id, false) || has(home?.id, true)) && (yield* hasRepo(project, repo))) its.push(project);
-  }
+  /** Whether a project turns providers on or off by itself. */
+  const sets = (project: any, enabled: boolean) =>
+    Object.values<any>(settings.projectSettingsOverrides[project?.id ?? ""]?.providerInstances ?? {}).some((one) => one.enabled === enabled);
+  const setsAny = (project: any) => sets(project, true) || sets(project, false);
+  const withRepo = (some: ReadonlyArray<any>) => Effect.filter(some, (project) => hasRepo(project, repo));
+  const others = projects.filter((project) => project !== home);
+  // Only those where it can matter, as looking into folders takes a moment.
+  const its = yield* withRepo(others.filter(setsAny));
+  // One that is only on for some is off for the rest.
+  if ([home, ...its].some((project) => sets(project, true))) its.push(...(yield* withRepo(others.filter((project) => !setsAny(project)))));
   return {
     projects,
     home,
-    offIn: (instanceId: string): string | undefined => its.find(({ id }) => !isOnFor(settings, id, home?.id, instanceId))?.title,
+    isFree: its.length === 0,
+    offIn: (instanceId: string): string | undefined => its.find(({ id }) => !isOnFor(settings, id, instanceId))?.title,
     defaultsOf: (project: any): ReadonlyArray<Model> => {
       const first = project?.defaultModelSelection ?? settings.defaultModelSelection;
       const second = settings.fallbackModelSelection;
       // T3 Code only uses the second one where it is on.
-      return [first, first && second && isOnFor(settings, project?.id, home?.id, second.instanceId) ? second : null]
+      return [first, first && second && isOnFor(settings, project?.id, second.instanceId) ? second : null]
         .filter((one) => one)
         .map(({ instanceId, model, options }) => ({ instanceId, model, options: options ?? [] }));
     },

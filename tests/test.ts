@@ -111,14 +111,16 @@ const capabilities = ({ search, refresh }: any) => {
 const HOME_PROJECT = { id: "p0", title: "No project", workspaceRoot: path.join(process.env.HOME!, ".t3/scratch") }, APP = { id: "p1", title: "Client app", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/Me/app" } };
 /** T3 Code's settings: the default model on whichever provider has it, and the providers that `offIn` has off, by project. */
 const settings = () => {
-  const { defaultModel, defaultOn, fallbackModel = null, offIn = {}, providers = [CODEX, CLAUDE, ANTIGRAVITY], refreshed = [] } = read();
+  const { defaultModel, defaultOn, fallbackModel = null, offIn = {}, providers = [CODEX, CLAUDE, ANTIGRAVITY], refreshed = [], onIn = {}, instances } = read();
   const on = defaultOn ?? [...providers, ...refreshed].find(({ models }: any) => models.some(({ id }: any) => id === defaultModel))?.providerInstanceId ?? "opencode";
-  const off = Object.entries<string[]>(offIn).map(([id, all]) => [id, { providerInstances: Object.fromEntries(all.map((one) => [one, { enabled: false }])) }]);
-  return { defaultModelSelection: defaultModel === undefined ? null : { instanceId: on, model: defaultModel }, fallbackModelSelection: fallbackModel, providerInstances: {}, projectSettingsOverrides: Object.fromEntries(off) };
+  const all = [...new Set([...Object.keys(offIn), ...Object.keys(onIn)])].map((id) => [id, { providerInstances: Object.fromEntries([...(offIn[id] ?? []).map((one: string) => [one, { enabled: false }]), ...(onIn[id] ?? []).map((one: string) => [one, { enabled: true }])]) }]);
+  const own = Object.fromEntries([...providers, ...refreshed].map((one: any) => [one.providerInstanceId, { driver: one.driverKind, enabled: true }]));
+  return { defaultModelSelection: defaultModel === undefined ? null : { instanceId: on, model: defaultModel }, fallbackModelSelection: fallbackModel, providerInstances: { ...own, ...instances }, projectSettingsOverrides: Object.fromEntries(all) };
 };
 const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise(async () => {
   const calls: any[] = [];
   const server = http.createServer((q, r) => { let b = ""; q.on("data", (d) => b += d).on("end", async () => {
+    if (q.url === "/api/auth/session") { r.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ authenticated: q.headers.authorization === "Bearer tok-app" && !read().appClosed })); return; }
     const m = JSON.parse(b); if (broken || read().signedOut) { edit((s) => { s.signedOut = false; }); r.writeHead(401).end("no"); return; }
     if (m.method === "initialize") { r.writeHead(200, { "content-type": "application/json", "mcp-session-id": "s1" }).end(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} })); return; }
     if (q.headers["mcp-session-id"] !== "s1" || q.headers.authorization !== "Bearer tok-1") { r.writeHead(400).end("no session"); return; }
@@ -146,7 +148,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     if (name === "t3_thread_list") r.writeHead(200, { "content-type": "text/event-stream" }).end(`event: message\ndata: ${text}\n\n`); else r.writeHead(200, { "content-type": "application/json" }).end(text);
   }); });
   // The app's own connection, which refuses the sign-in for the tools.
-  const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed });
+  const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed && !read().appDrops });
   app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
@@ -1096,23 +1098,39 @@ const scenarios: any[] = [
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w), warned = runsOf("t3rabbit-warning").length; edit((s) => { s.settingsDown = false; }); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back();
     return [...eq("no agents", none1, []), ...eq("warned", warned, 0), ...eq("then", models(w), ["review: gemini-4-neon"])];
   })),
-  test("git can't read a project's folder: nothing is guessed, and it is tried again", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    const at = path.join(F, "folder"), config = path.join(at, ".git/config"); execFileSync("git", ["init", "-q", at]); execFileSync("git", ["-C", at, "remote", "add", "origin", "https://github.com/me/app"]); fs.chmodSync(config, 0);
-    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w); fs.chmodSync(config, 0o644); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back(); return [...eq("no agents", none1, []), ...eq("then", models(w), ["review: gemini-4-neon"])];
+  ...([
+    ["its settings", (at: string) => { fs.chmodSync(path.join(at, ".git/config"), 0); return () => fs.chmodSync(path.join(at, ".git/config"), 0o644); }],
+    ["its .git folder, from a folder in it", (at: string) => { fs.chmodSync(path.join(at, ".git"), 0); return () => fs.chmodSync(path.join(at, ".git"), 0o755); }, "sub"],
+    ["the repo that its worktree belongs to", (at: string) => { fs.renameSync(path.join(at, ".git"), path.join(F, "real")); fs.writeFileSync(path.join(at, ".git"), `gitdir: ${F}/gone`); return () => fs.writeFileSync(path.join(at, ".git"), `gitdir: ${F}/real`); }],
+  ] as const).map(([what, breaks, sub = ""]) => test(`git can't read a project's repo, ${what}: nothing is guessed, and it is tried again`, { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder", sub) }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const at = path.join(F, "folder"); execFileSync("git", ["init", "-q", at]); fs.mkdirSync(path.join(at, "sub")); execFileSync("git", ["-C", at, "remote", "add", "origin", "https://github.com/me/app"]); const mend = breaks(at);
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w); mend(); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back(); return [...eq("no agents", none1, []), ...eq("then", models(w), ["review: gemini-4-neon"])];
+  }))),
+  test("a project's folder has no repo, only an empty .git: that changes nothing", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    fs.mkdirSync(path.join(F, "folder/.git"), { recursive: true }); yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
   })),
   test("the default model is turned off while a review waits for its turn: the one for its limit doesn't stand in", { providers: [OPENCODE, { ...CLAUDE, models: CLAUDE.models.slice(3) }], defaultModel: "qwen4-35b", fallbackModel: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" }, hold: true }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
     opensPr(8); edit((s) => { s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: url8 }] })); }); yield* on(w, wf); push(); push(1); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1 && sql("SELECT count(*) AS n FROM workflow_steps WHERE name = 'review: which models' AND ended_at IS NOT NULL")[0].n === 2, 10_000); edit((s) => { s.offIn = { p1: ["opencode"] }; s.hold = false; }); yield* until(over);
     return [...eq("models", models(w), ["review: qwen4-35b"]), ...eq("runs", runsOf().map((r: any) => r.status).sort(), ["completed", "stopped"])];
   }), (s) => s.replace("const REVIEWS_AT_ONCE = Infinity;", "const REVIEWS_AT_ONCE = 1;")),
   ...([
-    ["the first project's own default model is off for the second: the thread opens in the second", { projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "codex", model: "gpt-6.2-sol" } }, { ...APP, id: "p2" }], offIn: { p2: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, ["p2"]],
+    ["the first project's own default model is off for the second: the thread opens in the second", { projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "codex", model: "gpt-6.2-sol" } }, { ...APP, id: "p2" }], offIn: { p2: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, ["p2 claudeAgent claude-sonnet-5-6"]],
     ["the default model is on for the first project and off for the second: no thread opens", { projects: [HOME_PROJECT, APP, { ...APP, id: "p2" }], offIn: { p2: ["codex"] }, defaultModel: "gpt-6.2-sol" }, []],
-    ["only the model for the default one's limit is off for the project, where T3 Code doesn't use it: the thread opens there", { offIn: { p1: ["codex"] }, defaultModel: "claude-sonnet-5-6", fallbackModel: { instanceId: "codex", model: "gpt-6.2-sol" } }, ["p1"]],
-  ] as const).map(([name, state, want]) => test(name, { threads: [], ...state }, () => ({ review: rev2([A]), remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) { yield* opens(w, wf); return eq("opened", opened().map((one: any) => one.project), want); }))),
-  test("the settings fail again and again: that takes only one sign-in, and one that T3 Code refuses is ended", { settingsDown: true }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    const log = () => fs.readFileSync(path.join(F, "auth.log"), "utf8").split("\n"), mine = () => log().filter((l) => l.includes("t3rabbit settings")).length, ended = () => log().filter((l) => l.includes("session revoke")).length;
-    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); let back = later(6 * 60_000); yield* sleeps("review 2"); back(); const first1 = [mine(), ended()]; edit((s) => { s.appClosed = true; }); back = later(12 * 60_000); yield* sleeps("review 3"); back();
-    return [...eq("while it fails", first1, [1, 0]), ...eq("once refused", [mine(), ended()], [2, 1])];
+    ["nothing is off: T3 Code picks the model", { defaultModel: "claude-sonnet-5-6" }, ["p1"]],
+    ["something is off for the project: the default model is named, with its options, so that T3 Code doesn't take another for a hidden one or for its limit", { offIn: { p1: ["codex"] }, projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5-6", options: [{ id: "effort", value: "high" }, { id: "fastMode", value: true }] } }], fallbackModel: { instanceId: "codex", model: "gpt-6.2-sol" } }, ["p1 claudeAgent claude-sonnet-5-6 effort=high fastMode=true"]],
+    ["only \"No project\" is left, and something is off for a project that works in the repo's folder too: the default model is named there too", { projects: [HOME_PROJECT, { ...APP, repositoryIdentity: { canonicalKey: "github.com/up/app", origin: { canonicalKey: "github.com/me/app" } } }], offIn: { p1: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, [`${HOME_PROJECT.workspaceRoot} claudeAgent claude-sonnet-5-6`]],
+    ["a provider that is off in T3 Code is on for the first project only: it doesn't get the thread", { projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "codex", model: "gpt-6.2-sol" } }, { ...APP, id: "p2" }], instances: { codex: { driver: "codex", enabled: false } }, onIn: { p1: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, ["p2 claudeAgent claude-sonnet-5-6"]],
+    ["the same with one that is off until someone turns it on, also if another is off for the second project", { projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "opencode", model: "qwen4-35b" } }, { ...APP, id: "p2" }], onIn: { p1: ["opencode"] }, offIn: { p2: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, ["p2 claudeAgent claude-sonnet-5-6"]],
+    ["the model for the default one's limit is off until someone turns it on, and off for a project: the default model gets the thread", { offIn: { p1: ["opencode"] }, defaultModel: "claude-sonnet-5-6", fallbackModel: { instanceId: "opencode", model: "qwen4-35b" } }, ["p1 claudeAgent claude-sonnet-5-6"]],
+  ] as const).map(([name, state, want]) => test(name, { threads: [], ...state }, () => ({ review: rev2([A]), remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) { yield* opens(w, wf); return eq("opened", opened().map((one: any) => [one.project, ...(one.model ? [one.model] : [])].join(" ")), want); }))),
+  test("the settings fail, and then T3 Code drops the connection: the sign-in is kept, and only one that it refuses is ended", { settingsDown: true }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const log = () => fs.readFileSync(path.join(F, "auth.log"), "utf8").trim().split("\n"), mine = () => log().flatMap((l, i) => l.includes("t3rabbit settings") ? [`sess-${i + 1}`] : []), ended = () => log().filter((l) => l.includes("session revoke")).map((l) => l.split(" ").at(-1));
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const first1 = [mine().length, ended()]; edit((s) => { s.appDrops = true; }); let back = later(6 * 60_000); yield* sleeps("review 2"); back(); const dropped = [mine().length, ended()]; edit((s) => { s.appDrops = false; s.appClosed = true; }); back = later(12 * 60_000); yield* sleeps("review 3"); back();
+    return [...eq("while it fails", first1, [1, []]), ...eq("once dropped", dropped, [1, []]), ...eq("once refused", mine().length, 2), ...eq("ended", ended(), mine())];
+  })),
+  test("two reviews start at the same time: they share a sign-in for the settings", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    opensPr(8); edit((s) => { s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: url8 }] })); }); yield* on(w, wf); push(); push(1); yield* tick2(w, wf); yield* until(over);
+    return [...eq("reviews", said(w, "review").length, 2), ...eq("sign-ins", fs.readFileSync(path.join(F, "auth.log"), "utf8").split("\n").filter((l) => l.includes("t3rabbit settings")).length, 1)];
   })),
   test("Claude is turned off while Codex reviews, which then fails: Claude doesn't take over", { threads: [thread({ model: "claude-sonnet-5-6" })] }, () => ({ review: (t: any) => { if (!/astra/.test(t.model.model)) return rev2([]); edit((s) => { s.offIn = { p1: ["claudeAgent"] }; }); return LIMIT; } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra", "review 3: gemini-4-neon"]);
@@ -1121,14 +1139,13 @@ const scenarios: any[] = [
     yield* opens(w, wf); const back = later(40 * 60_000); yield* go(w, wf); back(); return [...eq("tries", opened().length > 1, true), ...eq("outside", opened().filter((one: any) => one.local), [])];
   })),
   world("whether a provider is on for a project is the same as in T3 Code", none, Effect.fn(function* () {
-    const source = /const isOnFor = [\s\S]*?\n};/.exec(fs.readFileSync(FILE, "utf8"))![0], isOnFor = new Function(`${stripTypeScriptTypes(source)}; return isOnFor;`)();
+    const text = fs.readFileSync(FILE, "utf8"), source = /const OFF_AT_FIRST = [\s\S]*?\nconst isOnFor = [\s\S]*?\n};/.exec(text)![0], isOnFor = new Function(`${stripTypeScriptTypes(source)}; return isOnFor;`)();
     const flags = [undefined, true, false], wrong: string[] = []; let compared = 0;
-    for (const [id, driver] of [["codex", "codex"], ["claudeAgent", "claudeAgent"], ["opencode", "opencode"], ["work", "codex"], ["antigravity", "antigravity"]]) for (const here of flags) for (const home of flags) for (const own of [null, ...flags]) for (const config of own === null ? [undefined] : flags) {
-      const of = (enabled?: boolean) => ({ providerInstances: enabled === undefined ? {} : { [id!]: { enabled } } });
-      const s: any = { providerInstances: own === null ? {} : { [id!]: { driver, ...(own === undefined ? {} : { enabled: own }), config: config === undefined ? {} : { enabled: config } } }, projectSettingsOverrides: { p1: of(here), p0: of(home) } };
-      // One that "No project" doesn't have can't review, so it doesn't matter what is said of it.
-      if (!resolveProjectProviderInstanceEnabled(s, "p0" as any, id as any)) continue;
-      compared++; if (isOnFor(s, "p1", "p0", id) !== resolveProjectProviderInstanceEnabled(s, "p1" as any, id as any)) wrong.push(JSON.stringify(s));
+    // Its list of those that are off at first isn't exported, so these are all that it knows.
+    const drivers = ["codex", "claudeAgent", "cursor", "githubCopilot", "fx", "kiro", "muse", "pi", "opencode", "antigravity", "acpRegistry", "new-one"];
+    for (const [id, driver] of [...drivers.map((one) => [one, one]), ["work", "codex"], ["work", "opencode"]]) for (const here of flags) for (const own of [null, ...flags]) for (const config of own === null ? [undefined] : flags) {
+      const s: any = { providerInstances: own === null ? {} : { [id!]: { driver, ...(own === undefined ? {} : { enabled: own }), config: config === undefined ? {} : { enabled: config } } }, projectSettingsOverrides: { p1: { providerInstances: here === undefined ? {} : { [id!]: { enabled: here } } } } };
+      compared++; if (isOnFor(s, "p1", id) !== resolveProjectProviderInstanceEnabled(s, "p1" as any, id as any)) wrong.push(JSON.stringify(s));
     }
     return yield* Effect.succeed([...eq("wrong", wrong, []), ...eq("compared", compared > 100, true)]);
   })),
