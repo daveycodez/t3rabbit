@@ -151,7 +151,9 @@ const Draft = Schema.Struct({
   run: Schema.String,
   id: Schema.NullOr(Schema.String),
   comments: Schema.Array(Schema.String),
-  /** Whether every finding is in it. */
+  /** The comment that GitHub was asked for last, until it is known what became of it. */
+  asked: Schema.NullOr(Schema.Struct({ path: Schema.String, line: Schema.NullOr(Schema.Number), start: Schema.NullOr(Schema.Number), body: Schema.String })),
+  /** Whether every finding is in it. One that no file could take only comes with the text that it is submitted with. */
   isWhole: Schema.Boolean,
 });
 type Draft = typeof Draft.Type;
@@ -885,26 +887,33 @@ const resolve = (thread: string) =>
 /** Whether a comment stays, and the reviewer's word on it. */
 type Verdict = { readonly comment: Comment; readonly is: "fixed" | "dropped" | "insisted" | "left open"; readonly reason: string } & Notes;
 /** What it has to remember or forget about the repo, from here on. */
-type Notes = { readonly remember?: ReadonlyArray<string> | undefined; readonly forget?: ReadonlyArray<string> | undefined };
+type Notes = {
+  readonly remember?: ReadonlyArray<string> | undefined;
+  readonly forget?: ReadonlyArray<string> | undefined;
+  /** The replies that say so, as they were when it was saved. */
+  readonly from?: ReadonlyArray<Note> | undefined;
+};
 const SAYS = { fixed: "Fixed: ", dropped: "Dropped: ", insisted: "Still needed: ", "left open": "" };
 const KIND = { fixed: "fix", dropped: "drop", insisted: "insist", "left open": "answer" };
 /**
  * Puts what a reviewer said about earlier comments under them. One that got an answer from this review already gets no
- * second. Returns why it may not, if so.
+ * second. Returns why it may not, if so, and the comments that have to be read again first.
  */
+const Answered = Schema.Struct({ gone: Schema.String, changed: Schema.Array(Schema.String) });
 const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, by: string, verdicts: ReadonlyArray<Verdict>) {
   const gone = yield* mayNotWrite(pr);
-  if (gone !== "" || verdicts.length === 0) return gone;
+  if (gone !== "" || verdicts.length === 0) return { gone, changed: [] };
   const { comments: now, computer } = yield* readComments(pr);
   /** Those where a reply was changed or deleted since. An answer could repeat what somebody took back, so only the user hears what was saved. */
   const changed: Array<string> = [];
-  for (const { comment: { id, url, replies }, is, reason, remember = [], forget = [] } of verdicts) {
+  for (const { comment: { id, url, replies }, is, reason, remember = [], forget = [], from = [] } of verdicts) {
     const comment = now.find((one) => one.id === id);
-    const isThere = (one: Comment["replies"][number]) => comment?.replies.some(({ at, by, says }) => at === one.at && by === one.by && says === one.says);
+    const isThere = (one: { readonly at: string; readonly says: string; readonly by?: string }) =>
+      comment?.replies.some(({ at, by, says }) => at === one.at && by === (one.by ?? "agent") && says === one.says);
     const isAnswered = comment?.replies.some(({ run }) => run === runId);
     const noted = [...forget.map((one) => `Forgotten for ${pr.repo}: ${one}`), ...remember.map((rule) => `Remembered for ${pr.repo}: ${rule}`)];
     const isDone = is === "fixed" || is === "dropped";
-    if (comment === undefined || (!isAnswered && !replies.every((one) => one.by === "reviewer" || isThere(one)))) {
+    if (comment === undefined || (!isAnswered && ![...replies.filter(({ by }) => by !== "reviewer"), ...from].every(isThere))) {
       changed.push(id);
       if (comment !== undefined && !comment.resolved && comment.canResolve && is === "fixed") yield* resolve(id);
       if (noted.length > 0) {
@@ -931,7 +940,7 @@ const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], run
     // The next look then reads again what is left there.
     ...(changed.length > 0 ? { again: runId } : { latest }),
   }));
-  return "";
+  return { gone: "", changed };
 });
 
 /** The files a diff changes, and the lines of each that a comment can go on. */
@@ -1001,7 +1010,7 @@ const REVIEWS = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { id pullRequest(number: $number) {
     id
     reviews(last: 100) { nodes { id url body state lastEditedAt author { ... on User { id } } } }
-    drafts: reviews(last: 1, states: PENDING) { nodes { id body lastEditedAt comments(first: 100) { pageInfo { hasNextPage } nodes { id body lastEditedAt } } } }
+    drafts: reviews(last: 1, states: PENDING) { nodes { id body lastEditedAt comments(first: 100) { pageInfo { hasNextPage } nodes { id body path line startLine lastEditedAt } } } }
   } }
 }`;
 /** The most comments of a draft that can be looked at. */
@@ -1012,29 +1021,33 @@ const reviewsOn = Effect.fn(function* (pr: Pr, runId: string) {
   const { id, reviews, drafts } = repository.pullRequest;
   const computer = yield* computerIn(repository, viewer);
   /** The run that a note is from, if it is one of this kind from this computer that nobody has changed. */
-  const runOf = ({ body, lastEditedAt }: any, kind: "review" | "comment") => {
+  const runOf = ({ body, lastEditedAt }: any, kind: "review" | "draft" | "comment") => {
     const its = MARK.exec(body);
     return lastEditedAt === null && its?.[1] === kind && COMPUTER.exec(body)?.[1] === computer ? its[2]! : null;
   };
   const known = Option.getOrUndefined(yield* stateOf(pr.url).get)?.draft;
+  const isKnown = ({ id }: any) => known?.run === runId && id === known.id;
+  const isPosted = (one: any) => runOf(one, "review") === runId;
   // The user can submit a draft too, and write something else in it.
-  const isIts = (one: any) => runOf(one, "review") === runId || (known?.run === runId && one.id === known.id);
-  const done = reviews.nodes.find((one: any) => one.state !== "PENDING" && one.author?.id === viewer.id && isIts(one));
+  const done = reviews.nodes.find((one: any) => one.state !== "PENDING" && one.author?.id === viewer.id && (isPosted(one) || isKnown(one)));
   const [draft] = drafts.nodes;
-  const comments: ReadonlyArray<{ readonly id: string; readonly run: string | null }> =
-    draft === undefined ? [] : draft.comments.nodes.map((one: any) => ({ id: one.id, run: runOf(one, "comment") }));
+  const comments: ReadonlyArray<{ readonly id: string; readonly run: string | null } & NonNullable<Draft["asked"]>> =
+    draft === undefined
+      ? []
+      : draft.comments.nodes.map((one: any) => ({ id: one.id, run: runOf(one, "comment"), path: one.path, line: one.line ?? null, start: one.startLine ?? null, body: one.body }));
   return {
     id: id as string,
     computer,
-    done: done === undefined ? undefined : { url: done.url as string, isWhole: known?.run !== runId || known.isWhole },
+    done: done === undefined ? undefined : { url: done.url as string, isWhole: isPosted(done) || known?.isWhole === true },
     draft: draft === undefined ? undefined : {
       id: draft.id as string,
-      isIts: isIts(draft),
+      isIts: runOf(draft, "draft") === runId || isKnown(draft),
       comments,
       /** Whether all of it is as T3Rabbit left it. The user can add to it, change it and delete from it on GitHub, and then it is theirs. */
       isOurs:
         known !== undefined &&
-        runOf(draft, "review") === known.run &&
+        known.asked === null &&
+        runOf(draft, "draft") === known.run &&
         !draft.comments.pageInfo.hasNextPage &&
         (known.id ?? draft.id) === draft.id &&
         comments.length === known.comments.length &&
@@ -1066,41 +1079,49 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   }
   const keep = (change: (last: Draft) => Partial<Draft>) =>
     note(pr.url, (state) => (state.draft?.run === runId ? { ...state, draft: { ...state.draft, ...change(state.draft) } } : state));
-  /** Asks GitHub for more in the draft. If its answer gets lost, looks what is there, as the user can change that until the next try. */
+  /**
+   * Asks GitHub for more in the draft. If its answer gets lost, looks what became of it, as the user can change that until
+   * the next try. If that can't be told, the draft is left to them.
+   */
   const asking = (query: string, variables: Parameters<typeof graphql>[1]) =>
     Effect.tapError(graphql(query, variables), () =>
       Effect.ignore(
-        Effect.flatMap(reviewsOn(pr, runId), ({ draft }) =>
-          keep(({ id, comments }) => {
+        Effect.flatMap(Effect.retry(reviewsOn(pr, runId), { times: 2 }), ({ draft }) =>
+          keep(({ id, comments, asked }) => {
             if (draft?.isIts !== true) return {};
             const more = draft.comments.filter((one) => !comments.includes(one.id));
-            return { id: draft.id, comments: id !== null && more.length === 1 && more[0]!.run === runId ? [...comments, more[0]!.id] : comments };
+            if (more.length === 0) return { id: draft.id, asked: null };
+            const [one] = more;
+            const isIt = more.length === 1 && one!.run === runId && one!.path === asked?.path && one!.line === asked.line && one!.start === asked.start && one!.body.trim() === asked.body.trim();
+            return isIt ? { comments: [...comments, one!.id], asked: null } : {};
           }),
         ),
       ),
     );
-  yield* note(pr.url, (state) => ({ ...state, draft: { run: runId, id: null, comments: [], isWhole: false } }));
+  yield* note(pr.url, (state) => ({ ...state, draft: { run: runId, id: null, comments: [], asked: null, isWhole: false } }));
   const review = (yield* asking(
     `mutation($pr: ID!, $commit: GitObjectID!, $body: String!) {
       addPullRequestReview(input: { pullRequestId: $pr, commitOID: $commit, body: $body }) { pullRequestReview { id } }
     }`,
-    { pr: id, commit: pr.sha, body: `${says}${mark(runId, "review", computer)}` },
+    { pr: id, commit: pr.sha, body: `${says}${mark(runId, "draft", computer)}` },
   )).addPullRequestReview.pullRequestReview.id as string;
   yield* keep(() => ({ id: review }));
   /** What each comment says, by its thread. */
   const posted: Record<string, string> = {};
   /** Returns whether GitHub took it. It says nothing about why not, as when the file isn't in the PR any more. */
   const add = Effect.fn(function* ({ path, from, to }: Place, body: string) {
+    const start = from === to ? null : from;
+    yield* keep(() => ({ asked: { path, line: to, start, body } }));
     const { thread } = (yield* asking(
       `mutation($review: ID!, $path: String!, $body: String!, $line: Int, $start: Int, $on: PullRequestReviewThreadSubjectType!) {
         addPullRequestReviewThread(input: { pullRequestReviewId: $review, path: $path, body: $body, line: $line, startLine: $start, side: RIGHT, subjectType: $on }) {
           thread { id comments(first: 1) { nodes { id } } }
         }
       }`,
-      { review, path, body, line: to, start: from === to ? null : from, on: to === null ? "FILE" : "LINE" },
+      { review, path, body, line: to, start, on: to === null ? "FILE" : "LINE" },
     )).addPullRequestReviewThread;
+    yield* keep(({ comments }) => ({ comments: thread === null ? comments : [...comments, thread.comments.nodes[0].id], asked: null }));
     if (thread === null) return false;
-    yield* keep(({ comments }) => ({ comments: [...comments, thread.comments.nodes[0].id] }));
     posted[thread.id] = wordsOf(body);
     return true;
   });
@@ -1128,7 +1149,7 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   }
   // Before anyone else can see and edit them, and even if GitHub's answer to what follows gets lost.
   yield* note(pr.url, (state) => ({ ...state, posted: { ...state.posted, ...posted } }));
-  yield* keep(() => ({ isWhole: true }));
+  yield* keep(() => ({ isWhole: loose.length === 0 }));
   const gone = yield* mayNotWrite(pr);
   if (gone !== "") return { url: "", gone };
   const now = (yield* reviewsOn(pr, runId)).draft;
@@ -2080,10 +2101,10 @@ const review = workflow(
         for (const rule of [...now, ...next]) if (now.includes(rule) !== next.includes(rule)) changed.set(rule, comment.id);
         now = next;
       }
-      const noted: Record<string, { readonly remember: Array<string>; readonly forget: Array<string> }> = {};
+      const noted: Record<string, { readonly remember: Array<string>; readonly forget: Array<string>; readonly from: ReadonlyArray<Note> }> = {};
       for (const [rule, id] of changed) {
         if (now.includes(rule) === rules.includes(rule)) continue;
-        const its = (noted[id] ??= { remember: [], forget: [] });
+        const its = (noted[id] ??= { remember: [], forget: [], from: notes.filter((one) => one.id === id) });
         (now.includes(rule) ? its.remember : its.forget).push(rule);
       }
       return noted;
@@ -2184,24 +2205,26 @@ const review = workflow(
         by[name] = its;
       }
       const noted = yield* noting();
-      const rulings = open.map(({ name, ...one }) => ({ ...one, ...ruled[name]! }));
+      const all = open.map(({ name, ...one }) => ({ ...one, ...ruled[name]! }));
       const names = [...new Set(Object.values(by).filter((one) => one !== ""))].map(nameOf).join(" and ");
-      const insisted = rulings.filter(({ is }) => is === "still needed");
-      /** Without those on GitHub if someone else opened the PR, who has the answer there. */
-      const forThread = (all: typeof rulings) => all.filter(({ comment }) => pr.by === undefined || comment === null);
-      const onGitHub = forThread(insisted).flatMap(({ comment }) => (comment === null ? [] : [comment]));
-      const inThread = insisted.filter(({ comment }) => comment === null);
-      const gone = yield* step(
+      const answer = yield* step(
         "answer",
-        { returns: Schema.String },
+        { returns: Answered },
         answerOn(
           pr,
           run.id,
           nameOf(by.replies),
-          rulings.flatMap(({ comment, is, reason }) => (comment === null ? [] : [{ comment, is: is === "still needed" ? "insisted" as const : is, reason, ...noted[comment.id] }])),
+          all.flatMap(({ comment, is, reason }) => (comment === null ? [] : [{ comment, is: is === "still needed" ? "insisted" as const : is, reason, ...noted[comment.id] }])),
         ),
       );
-      if (gone !== "") return yield* skip(gone);
+      if (answer.gone !== "") return yield* skip(answer.gone);
+      /** Without those that have to be read again first, as the agent would make changes that nobody may want any more. */
+      const rulings = all.filter(({ comment }) => comment === null || !answer.changed.includes(comment.id));
+      const insisted = rulings.filter(({ is }) => is === "still needed");
+      /** Without those on GitHub if someone else opened the PR, who has the answer there. */
+      const forThread = (some: typeof rulings) => some.filter(({ comment }) => pr.by === undefined || comment === null);
+      const onGitHub = forThread(insisted).flatMap(({ comment }) => (comment === null ? [] : [comment]));
+      const inThread = insisted.filter(({ comment }) => comment === null);
       if (rulings.some(({ comment }) => comment === null)) {
         yield* step(
           "remember",
@@ -2337,9 +2360,9 @@ const review = workflow(
 
     const verdicts = open.map((one) => ({ ...one, ...(earlier[one.name] ?? { is: "still needed", reason: "" }) }));
     const noted = yield* noting();
-    const gone = yield* step(
+    const { gone } = yield* step(
       "answer",
-      { returns: Schema.String },
+      { returns: Answered },
       answerOn(
         pr,
         run.id,
