@@ -1932,11 +1932,11 @@ const Same = (names: ReadonlyArray<string>) =>
     same: Schema.Array(Schema.Array(Schema.Literals([...names]))).annotate({ description: "A list for each problem that more than one of these findings is about, with the names of those. Empty if there is none." }),
   }) as unknown as Schema.Codec<{ readonly same: ReadonlyArray<ReadonlyArray<string>> }>;
 type Found = Point & { readonly title: string; readonly severity: "major" | "minor"; readonly isSecurity: boolean };
-/** A finding with the names of those who found it. One model can do both reviews, so `of` tells who of them it is from. */
-type Finding = Found & { readonly by: string; readonly of: number };
+/** A finding with the names of those who found it. One model can do both reviews, so `of` tells who of them it is from, and `fromSecurity` whether that did the security review. */
+type Finding = Found & { readonly by: string; readonly of: number; readonly fromSecurity: boolean };
 /**
  * Puts findings of different reviewers about the same problem together, in the words of the one that takes it most
- * seriously, or of one that takes it for a security problem. `same` has the places in the list of those that belong
+ * seriously. The security review goes before that, and then whoever takes it for a security problem. `same` has the places in the list of those that belong
  * together. Two of the same reviewer are never the same.
  */
 const merged = (all: ReadonlyArray<Finding>, same: ReadonlyArray<ReadonlyArray<number>>) => {
@@ -1952,8 +1952,8 @@ const merged = (all: ReadonlyArray<Finding>, same: ReadonlyArray<ReadonlyArray<n
     if (its.length < 2) continue;
     const points = its.map((at) => all[at]!);
     const major = (some: typeof points) => some.find(({ severity }) => severity === "major") ?? some[0];
-    // Whoever takes it for a security problem says more about that than one who doesn't.
-    const worst = major(points.filter(({ isSecurity }) => isSecurity)) ?? major(points)!;
+    const worst =
+      major(points.filter(({ fromSecurity }) => fromSecurity)) ?? major(points.filter(({ isSecurity }) => isSecurity)) ?? major(points)!;
     found[its[0]!] = {
       ...worst,
       severity: major(points)!.severity,
@@ -2720,15 +2720,15 @@ const review = workflow(
               const why = yield* Effect.promise(() => asked);
               if (why === null || went !== null) return;
               reason = why;
-              // Others may have taken over by now.
+              // Others may have taken over by now, or one be free again as it failed.
               const at = yield* step(
                 "security: who reviews",
                 { returns: Schema.Array(Schema.String) },
                 Effect.map(turnsOf(run.id).get, (all) => (Option.getOrUndefined(all)?.[`review ${round}`] ?? first).filter(({ is }) => is === "on").map(({ model }) => model.model)),
               );
-              const isSame = at.every((one) => expected.includes(one));
+              const isSame = at.length === expected.length && at.every((one, index) => one === expected[index]);
               const now = securityJob(at);
-              went = yield* goRound(now, isSame ? securityReady : yield* readyFor({ ...now, name: "security, after others took over" }));
+              went = yield* goRound(now, isSame ? securityReady : yield* readyFor({ ...now, name: "security, after a change" }));
             });
             // Nothing else can ask once these are done.
             const its = Effect.tap(reviews, () => Effect.sync(() => answer(null)));
@@ -2756,7 +2756,7 @@ const review = workflow(
 
     /** All that was found, by whom, the first reviewer's first. */
     const each: ReadonlyArray<Finding> = [...reviews, ...secured].flatMap(({ value, by }, of) =>
-      value.points.map((point: Found) => ({ ...point, isSecurity: point.isSecurity || of >= reviews.length, by: nameOf(by), of })),
+      value.points.map((point: Found) => ({ ...point, isSecurity: point.isSecurity || of >= reviews.length, fromSecurity: of >= reviews.length, by: nameOf(by), of })),
     );
     const all = yield* Effect.gen(function* () {
       if (new Set(each.map(({ of }) => of)).size < 2) return each;
@@ -2765,7 +2765,8 @@ const review = workflow(
       // In a thread that knows nothing of the PR, so that nothing in there can have it hide what another reviewer found.
       const job: Job = {
         name: "which are the same",
-        list: rule.from,
+        // What a security review found only goes to models that may do one.
+        list: each.some(({ fromSecurity }) => fromSecurity) ? security.from : rule.from,
         use: 1,
         last: writers,
         timeout: "10 minutes",
