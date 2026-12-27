@@ -280,10 +280,10 @@ const State = Schema.Struct({
   /** The thread that had the PR last. */
   author: Schema.optional(Author),
   /**
-   * Whether GitHub was told that a security review won't come any more, as the PR closed. That has to change if it is opened
-   * again, also if no look has seen it closed.
+   * Whether the check or the comment has to be shown again once a look finds the PR open here, also if none has seen it closed:
+   * GitHub was told that a security review won't come any more, or the check was taken over under another name of the repo.
    */
-  saidClosed: Schema.optional(Schema.Boolean),
+  stale: Schema.optional(Schema.Boolean),
   /** When the PR closed. Kept for a while, so that reopening it is not taken for a push. */
   closed: Schema.optional(Schema.Number),
   /** What the last review covered, and where the PR branched off then. */
@@ -1733,28 +1733,36 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
 });
 
 /**
- * Takes the check of a commit off what is noted of the PR under another name of its repo, as the commit has a newer one now.
- * So nothing that is still to come from there writes over it. GitHub is only asked if there is such a PR.
+ * The PR under other names that its repo had, if a check of this commit is noted there. GitHub is only asked if there can be
+ * one, and it fails if GitHub can't tell just now.
  */
-const takeOver = Effect.fn(function* ({ url, number, sha }: Pr) {
+const othersWithCheck = Effect.fn(function* ({ url, number, sha }: Pr) {
+  const others: Array<string> = [];
   for (const { key, value } of yield* store.entries(PRS, State)) {
     const other = key.slice(PRS.length);
     const hasIt = [value.status, ...(value.pending ?? [])].some((one) => one?.sha === sha && one.check !== undefined);
     if (!hasIt || other === url || !other.endsWith(`/${number}`)) continue;
-    const now = Option.getOrUndefined(yield* Effect.option(prNow(other)));
-    if (now?.repo.toLowerCase() !== repoOf(url).toLowerCase()) continue;
-    yield* note(other, ({ status, pending, ...state }) => ({
-      ...state,
-      status: status?.sha === sha ? { ...status, check: undefined } : status,
-      pending: pending?.filter((one) => one.sha !== sha),
-    }));
+    const repo = yield* Effect.catch(Effect.map(prNow(other), (now) => now.repo), (error) => (error.message.includes("Could not resolve") ? Effect.succeed("") : Effect.fail(error)));
+    if (repo.toLowerCase() === repoOf(url).toLowerCase()) others.push(other);
   }
+  return others;
 });
-/** Puts a check on a commit. All of them go through here. */
+/**
+ * Puts a check on a commit. All of them go through here. If the commit has one that is noted under another name of the repo,
+ * that is taken off there, so nothing that is still to come from there writes over this one.
+ */
 const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", description: string, link = pr.url) {
   if (!pr.checks) return;
+  const others = yield* othersWithCheck(pr);
   yield* gh(`repos/${pr.repo}/statuses/${pr.sha}`, { state, context: NAME, description: description.slice(0, 140), target_url: link });
-  yield* takeOver(pr);
+  for (const other of others) {
+    yield* note(other, ({ status, pending, ...last }) => ({
+      ...last,
+      stale: true,
+      status: status?.sha === pr.sha ? { ...status, check: undefined } : status,
+      pending: pending?.filter(({ sha }) => sha !== pr.sha),
+    }));
+  }
 });
 /** Shows on a commit how its review is going. Nothing depends on it, so a failure is let go. */
 const showCheck = (...check: Parameters<typeof putCheck>) => Effect.ignore(Effect.retry(putCheck(...check), { times: 2 }));
@@ -1784,7 +1792,7 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
   const next = { is, says: is === "error" ? says : `Reviewed${is === "pending" ? `. ${STILL_OWED}` : ""}` };
   yield* note(pr.url, ({ pending = [], ...state }) => ({
     ...state,
-    ...(says === CLOSED && state.owed?.sha === pr.sha ? { saidClosed: true } : {}),
+    ...(says === CLOSED && state.owed?.sha === pr.sha ? { stale: true } : {}),
     pending: pending.flatMap((one) =>
       one.sha !== pr.sha ? [one]
       : !isUp ? [{ ...one, next, tries: one.tries + 1, notBefore: retryAt(one.tries + 1) }]
@@ -1979,7 +1987,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       const onPr: OnPr = (isAllowed && gets && read) || NOTHING_ON_PR;
       read = undefined;
       const { check, says, comment } = statusSays({ ...pr, isPrivate: now.isPrivate }, state, status, onPr, changed, now);
-      if (says === CLOSED && status.is === "reviewed" && !state.saidClosed) yield* note(pr.url, (state) => ({ ...state, saidClosed: true }));
+      if (says === CLOSED && status.is === "reviewed" && !state.stale) yield* note(pr.url, (state) => ({ ...state, stale: true }));
       const isSame = (now: Status) => contentOf(now) === contentOf(status);
       // A review from before can have more in it than may be told now.
       const link = changed ? pr.url : status.link;
@@ -4861,7 +4869,7 @@ const look = Effect.fn(function* () {
   const open = new Map(prs.map(({ pr }) => [pr.url, pr]));
   for (const [url, state] of states) {
     if (open.has(url)) {
-      if (state.closed !== undefined || state.saidClosed) yield* note(url, ({ closed: _, saidClosed: __, ...rest }) => showsOwed(rest));
+      if (state.closed !== undefined || state.stale) yield* note(url, ({ closed: _, stale: __, ...rest }) => showsOwed(rest));
     } else if (state.closed === undefined) {
       // GitHub said that there is no such repo, or that the user can't see it any more. Or it has another name now: then a
       // check that is pending still has to end.
