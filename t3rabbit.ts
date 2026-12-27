@@ -534,9 +534,11 @@ const START = new RegExp(
 );
 /** A sign of a name in a path. Brackets are part of it if they close in it. No text fits in two ways, as that takes forever. */
 const IN_NAME = String.raw`(?!&(?:quot|apos|[lg]t|#\w+);)[^\s\\/"'\x60<>|?:;,()[\]{}…]|(?<=\w)'(?=\w)|\([^\s()]*(?:\)|[^\S\n][^()\n]*\)(?=[\\/]))|[[{][^\s[\]{}]*(?:[\]}]|[^\S\n][^[\]{}\n]*[\]}](?=[\\/]))`;
-/** The rest of a path from there. */
-const restOf = (slash: string, escaped: string, first = "") => {
-  const word = `(?:${IN_NAME}${escaped})+`;
+/** Where the next value of an address starts, as in "&line=3". The "&" of a folder such as "A&B" has no "=" like that. */
+const NEXT_VALUE = String.raw`&[\w.+%*$[\]-]+=`;
+/** The rest of a path from there, up to `stop` if that isn't "". */
+const restOf = (stop: string, slash: string, escaped: string, first = "") => {
+  const word = `(?:${stop && `(?!${stop})`}(?:${IN_NAME}${escaped}))+`;
   // A folder can have spaces in its name, which only shows as a slash follows: "My Clients/x". It isn't one if it goes on
   // like a sentence, or with a folder that most repos have.
   const isText = String.raw`(?:[^\s/]+ ){0,3}(?:src|libs?|apps?|packages|tests?|docs|dist|scripts|components|pages|public)/|(?:and|or|but|in|into|is|are|was|to|from|with|at|on|for|as|has|does|not|then|so|because|which|that|it|via|by|when|while|if|since|than|before|after) (?!\p{Lu})|&&`;
@@ -545,13 +547,15 @@ const restOf = (slash: string, escaped: string, first = "") => {
 };
 /** Any slash. A backslash before what no name starts with, such as a quote, isn't one. */
 const EITHER = String.raw`(?:\\*/|\\+(?=${IN_NAME}))+`;
-const REST = {
+const restsUpTo = (stop: string) => ({
   // A backslash there makes a sign part of a name, such as a space.
-  unix: restOf(SLASH, String.raw`|\\[ ()&'[\]]`),
-  windows: restOf(String.raw`[\\/]{1,2}`, ""),
+  unix: restOf(stop, SLASH, String.raw`|\\[ ()&'[\]]`),
+  windows: restOf(stop, String.raw`[\\/]{1,2}`, ""),
   // It only does that here where it can't be a slash.
-  both: restOf(EITHER, String.raw`|\\(?!${IN_NAME})[ ()&'[\]]`, `(?:${EITHER})?`),
-};
+  both: restOf(stop, EITHER, String.raw`|\\(?!${IN_NAME})[ ()&'[\]]`, `(?:${EITHER})?`),
+});
+const REST = restsUpTo("");
+const REST_OF_VALUE = restsUpTo(NEXT_VALUE);
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
 /**
  * One in someone's home folder, or in T3 Code's here. What follows is what it has there, if anything. One like "~/.config/x" is nobody's, as
@@ -584,36 +588,41 @@ const isFile = (name: string, folder: string) =>
 const eachPath = (words: string, change: (path: string, isLine: boolean) => string) => {
   let out = "";
   let done = 0;
-  /** Where the last address stopped, as a path follows. */
+  /** From where on it is still the same address, if it stopped as a value of it is a path. */
   let query = words.length;
   START.lastIndex = 0;
   for (let start = START.exec(words); start !== null; start = START.exec(words)) {
     const from = START.lastIndex;
     if (start.groups!.address !== undefined) {
-      query = from;
+      query = words[from] === "=" ? from : words.length;
       continue;
     }
+    // Looks at each part of the text once, however many paths there are.
+    const isValue = start.index > query && /^[^\s<>"'`),;|\]]*=$/.test(words.slice(query, start.index));
+    const rests = isValue ? REST_OF_VALUE : REST;
     const endOf = (rest: RegExp) => {
       rest.lastIndex = from;
       rest.exec(words);
       return Math.max(from, rest.lastIndex);
     };
-    let end = endOf(start.groups!.unix === undefined ? REST.windows : REST.unix);
+    let end = endOf(start.groups!.unix === undefined ? rests.windows : rests.unix);
     // It can go on with the other slash, and lead out of the checkout.
-    if (words[end] !== undefined && IN_CHECKOUT.test(words.slice(start.index, end))) end = Math.max(end, endOf(REST.both));
+    if (words[end] !== undefined && IN_CHECKOUT.test(words.slice(start.index, end))) end = Math.max(end, endOf(rests.both));
     // In quotes it goes on to the end of them, unless it is a command or a message.
     const quote = QUOTES[words[start.index - 1] ?? ""];
     const quoted = quote === undefined ? "" : words.slice(from, from + 500).split(quote, 2);
     if (quoted.length === 2 && !/ -| &&|[|;\n]|^\S*\.\w{1,8}[\s:]/.test(quoted[0]!)) end = Math.max(end, from + quoted[0]!.replace(/:\d[\d:-]*$/, "").length);
-    // In an address it ends where the next value starts, or a "#" that no other folder follows.
-    if (start.index > query && /^[^\s<>"'`]*=$/.test(words.slice(query, start.index))) {
-      const next = words.slice(from, end).search(/&(?=[\w.-]+=)|#(?![^\s&]*[\\/])/);
-      if (next >= 0) end = from + next;
+    if (isValue) {
+      // A "#" in the last name is where the address goes on to a part of the page. In a folder's name it is part of that.
+      const value = words.slice(from, end);
+      const hash = value.indexOf("#", Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
+      if (hash >= 0) end = from + hash;
     }
     // What ends a sentence or bold text isn't part of it.
     const path = words.slice(start.index, end).replace(/(?:(?<![.!*'’&=~])[.!*'’&=~]+|(?<=\.[a-z0-9]{1,8})_+)$/i, "");
     out += words.slice(done, start.index) + change(path, /^:\d/.test(words.slice(start.index + path.length, start.index + path.length + 2)));
     done = START.lastIndex = Math.max(start.index + path.length, start.index + 1);
+    query = isValue ? done : words.length;
   }
   return out + words.slice(done);
 };
