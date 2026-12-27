@@ -2115,13 +2115,15 @@ const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<
         return { entry, its };
       });
       const none = !providers.some(({ canRunChildTask }) => canRunChildTask);
+      /** Whether T3 Code doesn't list the provider of a default model at all. */
+      const isDefaultUnknown = defaults.some((one) => isAllowed(one) && !every.some(({ providerInstanceId }) => providerInstanceId === one.instanceId));
       const unsure = providers.flatMap((provider) => {
         const { displayName, providerInstanceId, driverKind, canRunChildTask, constraints, models } = provider;
         // Once a model is found, only its maker can have it on another account.
         const matters =
           matches.some(({ entry, its }) => canRun(entry, provider) && (its.length === 0 || its.some((one) => one.driverKind === driverKind))) ||
           // The default model may be on any.
-          (none && list.some(isDefault)) ||
+          (none && list.some(isDefault) && (repo !== null || isDefaultUnknown)) ||
           (repo === null && list.some(isDefault) && defaults.some(({ instanceId }) => instanceId === providerInstanceId));
         const why = !matters ? null : canRunChildTask ? (models.length === 0 ? "It lists no models." : null) : isOut(constraints) ? null : constraints.join(" ");
         return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
@@ -2222,6 +2224,24 @@ const setUpOneOf = (list: ReadonlyArray<string>) => {
   const named = list.filter((entry) => !isDefault(entry));
   return named.length === 0 ? "Choose a default model there." : `Set up one of these there: ${named.join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""}`;
 };
+const OTHERS = "all other repos";
+/** The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model. */
+const reviewerLists = () => {
+  const keys = Object.keys(REVIEWERS);
+  const reviewed = [...REVIEW.filter((one) => !one.startsWith("!")), ...keys.filter((key) => key.startsWith("!")).map((key) => key.slice(1))].filter((one) => has(REVIEW, one));
+  const isLeftOut = (repos: string) =>
+    REVIEW.findLast((one) => matches(one, repos))?.startsWith("!") === true && !reviewed.some((one) => entryFor(keys, one) === repos);
+  const lists = Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (repos.startsWith("!") || isLeftOut(repos) ? [] : [{ repos, from }]));
+  return reviewed.every((one) => has(keys, one)) ? lists : [...lists, { repos: OTHERS, from: ["default"] }];
+};
+/** Says that a list has no model that can review, or takes that back. Each list has its own message, as T3 Code may not be able to tell about another. */
+const reportNoModel = (repos: string, details: ReadonlyArray<string>) =>
+  reportTrouble(
+    `models/${encodeURIComponent(repos)}`,
+    reviewerLists().length === 1 ? NO_MODEL : `No model that can review PRs of ${repos} is set up in T3 Code.`,
+    details,
+    0,
+  );
 
 // ---- One review --------------------------------------------------------------------------------
 
@@ -2681,7 +2701,7 @@ const review = workflow(
             { returns: Schema.Void },
             why === ALL_OFF
               ? reportTrouble(`off/${pr.repo}`, `T3Rabbit can't review ${pr.repo}, as the models that could are turned off for its project.`, details, 0)
-              : reportTrouble("models", NO_MODEL, details, 0),
+              : reportNoModel(entryFor(Object.keys(REVIEWERS), pr.repo) ?? OTHERS, details),
           );
           return { did, failed: why };
         }
@@ -3453,7 +3473,7 @@ const OPTIONAL: ReadonlyArray<string> = ["private", "default"] satisfies Readonl
 
 /** Warns once a day while something keeps failing, or just once about models and what someone may do without, and takes it back once it works. */
 const reportTrouble = Effect.fn(function* (
-  kind: Need | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}`,
+  kind: Exclude<Need, "models"> | `models/${string}` | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}`,
   problem: string,
   details: ReadonlyArray<string>,
   wait = TROUBLE_WAIT,
@@ -3467,7 +3487,7 @@ const reportTrouble = Effect.fn(function* (
     }
     return;
   }
-  const once = kind === "models" || OPTIONAL.includes(kind) || kind.startsWith("off/");
+  const once = kind.startsWith("models/") || OPTIONAL.includes(kind) || kind.startsWith("off/");
   const now = Date.now();
   // Several reviews can find out at once.
   const began = Option.getOrElse(yield* entry.update((since) => Option.getOrElse(since, () => now)), () => now);
@@ -3611,23 +3631,20 @@ const needsOfGitHub = Effect.fn(function* (why: string) {
   } as Needs;
 });
 
-/** The lists of reviewers, by the repos that go by each. Repos that none matches have only the default model. */
-const reviewerLists = () => {
-  const keys = Object.keys(REVIEWERS);
-  const lists = Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (repos.startsWith("!") ? [] : [{ repos, from }]));
-  const reviewed = [...REVIEW.filter((one) => !one.startsWith("!")), ...keys.filter((key) => key.startsWith("!")).map((key) => key.slice(1)).filter((one) => has(REVIEW, one))];
-  return reviewed.every((repos) => has(keys, repos)) ? lists : [...lists, { repos: "all other repos", from: ["default"] }];
-};
-
 /** Asks the user for what is missing, and takes that back once it is there. */
 const askFor = Effect.fn(function* (needs: Needs) {
   for (const kind of ALL_NEEDS) {
+    // Those are asked for by list.
+    if (kind === "models") continue;
     const details = needs[kind];
     if (details !== undefined) yield* reportTrouble(kind, NEEDS[kind], details, 0);
   }
   return needs;
 });
 
+const NO_MODELS = "t3rabbit/trouble/models/";
+/** The lists that the user was told of. */
+const listsWithoutModel = Effect.suspend(() => Effect.map(store.entries(NO_MODELS, Schema.Number), (all) => all.map(({ key }) => decodeURIComponent(key.slice(NO_MODELS.length)))));
 const TOO_SLOW = "It took too long to answer.";
 /** Does so for all that T3 Code needs. What is known first is asked for first, as finding out about the models can take minutes. */
 const checkT3 = Effect.fn(function* () {
@@ -3655,20 +3672,22 @@ const checkT3 = Effect.fn(function* () {
         onFailure: ({ message }) => message,
       });
       if (typeof able === "string") unsure.push(able);
-      else if (able.models.length > 0 || (able.defaults.length > 0 && !able.none)) return;
+      else if (able.models.length > 0 || (able.defaults.length > 0 && !able.none)) yield* reportNoModel(repos, []);
       else if (able.unsure !== null) unsure.push(able.unsure);
       else {
-        missing.push(
-          `${lists.length === 1 ? "" : `For ${repos}: `}${setUpOneOf(from)}`,
+        missing.push(repos);
+        yield* reportNoModel(repos, [
+          setUpOneOf(from),
           ...(first !== undefined && from.some(isDefault) ? [`The default model now is ${nameOf(first.model)}, whose provider is off, signed out or not installed.`] : []),
           ...able.off.map(({ provider, project }) => `${provider} is off for the project ${project}.`),
-        );
+        ]);
       }
     }),
     { concurrency: "unbounded", discard: true },
   );
-  const models = missing.length === 0 && unsure.length > 0 ? {} : yield* askFor({ models: [...new Set(missing)] });
-  return { needs: { ...needs, ...models }, unsure: [...new Set(unsure)] };
+  // A list can be gone from the settings.
+  for (const repos of yield* listsWithoutModel) if (!lists.some((one) => one.repos === repos)) yield* reportNoModel(repos, []);
+  return { needs: { ...needs, ...(missing.length === 0 && unsure.length > 0 ? {} : { models: missing }) }, unsure: [...new Set(unsure)] };
 });
 
 /**
@@ -3992,7 +4011,7 @@ const watch = workflow(
           0,
         );
         const isNew = Option.isNone(yield* wasReady.get);
-        const asked = yield* Effect.filter([...ALL_NEEDS, "setup"] as const, (kind) => Effect.map(troubleOf(kind).get, Option.isSome));
+        const asked = [...(yield* Effect.filter([...ALL_NEEDS, "setup"], (kind) => Effect.map(troubleOf(kind).get, Option.isSome))), ...(yield* listsWithoutModel)];
         const why = looked.outcome === "failed" ? looked.reason : "";
         const needs = isNew || asked.length > 0 || why !== "" ? yield* checkNeeds(why) : {};
         // The user was just asked for what this needs.

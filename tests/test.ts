@@ -1113,9 +1113,9 @@ const scenarios: any[] = [
     ["no model can review", { providers: [{ ...CODEX, constraints: MISSING }, { ...CLAUDE, constraints: SIGNED_OUT }, { ...ANTIGRAVITY, constraints: OFF }] }, NO_MODEL, "Set up one of these there: astra, opus, neon. Or choose a default model."],
     ["the only model that can review is off for No project", { providers: [CLAUDE], offIn: { p0: ["claudeAgent"] } }, NO_MODEL, "Claude is off for the project No project."],
     ["the default model's provider is signed out, and only one that isn't on the list works", { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, OPENCODE] }, NO_MODEL, "The default model now is Claude Sonnet 5.6, whose provider is off, signed out or not installed."],
-    ["a repo that no list matches has only the default model, whose provider is signed out", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, NO_MODEL, "For all other repos: Choose a default model there.", setting("REVIEWERS", '{ "me/*": { from: ["astra"] } }')],
-    ["the same for one that a list leaves out", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, NO_MODEL, "For all other repos: Choose a default model there.", setting("REVIEWERS", '{ "*": { from: ["astra"] }, "!me/app": { from: [] } }')],
-    ["one of two lists has no model", { providers: [CLAUDE] }, NO_MODEL, "For me/*: Set up one of these there: neon.", setting("REVIEWERS", '{ "*": { from: ["opus"] }, "me/*": { from: ["neon"] } }')],
+    ["a repo that no list matches has only the default model, whose provider is signed out", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, NO_MODEL.replace("PRs", "PRs of all other repos"), "Choose a default model there.", setting("REVIEWERS", '{ "me/*": { from: ["astra"] } }')],
+    ["the same for one that a list leaves out", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, NO_MODEL.replace("PRs", "PRs of all other repos"), "Choose a default model there.", setting("REVIEWERS", '{ "*": { from: ["astra"] }, "!me/app": { from: [] } }')],
+    ["one of two lists has no model", { providers: [CLAUDE] }, NO_MODEL.replace("PRs", "PRs of me/*"), "Set up one of these there: neon.", setting("REVIEWERS", '{ "*": { from: ["opus"] }, "me/*": { from: ["neon"] } }')],
     ["T3 Code has no default model", { defaultModel: null }, NEED_DEFAULT, "Choose one in T3 Code, under Settings → Threads."],
     ["the t3 command isn't installed", { gone: ["t3"] }, NEED_T3, "install it under Settings → About."],
   ] as [string, any, string, string, ((source: string) => string)?][]).map(([name, state, says, fix, change]) => test(`setup: ${name}: the first run says so, and takes it back once it is fixed`, state, () => ({}), Effect.fn(function* (w: any, wf: any) {
@@ -1128,6 +1128,23 @@ const scenarios: any[] = [
     yield* sees(w, wf); const first1 = warnings().sort(); yield* gotIt(wf); yield* sees(w, wf); return [...eq("warned", first1, [`waiting: ${NO_MODEL}`, `waiting: ${NEED_DEFAULT}`]), ...eq("on", welcomes(), [])];
   }), setting("REVIEWERS", "{}")),
   test("setup: every repo that is reviewed has a list: the default model isn't asked for as a reviewer", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* sees(w, wf); return [...eq("warned", warnings(), []), ...eq("on", welcomes().length, 1)]; }), both(setting("REVIEWERS", '{ "me/*": { from: ["astra"] } }'), (s) => s.replace('const REVIEW = ["*"];', 'const REVIEW = ["me/app"];'))),
+  ...[false, true].map((isSeen) => test(`setup: T3 Code can only tell later that a second list has no model: that gets a message of its own${isSeen ? ", also if the user has seen the first" : ""}`, { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, { ...CODEX, constraints: ["Timed out while checking Codex."] }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    const says = (repos: string) => NO_MODEL.replace("PRs", `PRs of ${repos}`); yield* sees(w, wf); const first1 = warnings(); if (isSeen) yield* gotIt(wf); edit((s) => { s.providers = [CLAUDE, { ...CODEX, constraints: SIGNED_OUT }]; }); yield* sees(w, wf); const second = warnings(), before = welcomes(); edit((s) => { s.providers = [CLAUDE, CODEX]; }); yield* sees(w, wf);
+    const end1 = `${isSeen ? "completed" : "cancelled"}: ${says("me/*")}`; return [...eq("first", first1, [`waiting: ${says("me/*")}`]), ...eq("second", second, [end1, `waiting: ${says("you/*")}`]), ...eq("not on yet", before, []), ...eq("then", warnings(), [end1, `cancelled: ${says("you/*")}`]), ...eq("on", welcomes().length, 1)];
+  }), both(setting("REVIEWERS", '{ "me/*": { from: ["opus"] }, "you/*": { from: ["astra"] } }'), (s) => s.replace('const REVIEW = ["*"];', 'const REVIEW = ["me/*", "you/*"];')))),
+  test("setup: a list that had no model is gone from the settings: nothing of it is left", {}, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    sql(`INSERT INTO workflow_store (key, value_json, updated_at) VALUES ('t3rabbit/trouble/models/old%2F*', '1', '2026-01-01T00:00:00.000Z')`); yield* sees(w, wf); return eq("left", stored("t3rabbit/trouble/"), []);
+  })),
+  ...([
+    ["repos that REVIEW leaves out again need no reviewers", '["me/app", "other/app", "!other/*"]', '{ "me/*": { from: ["astra"] } }', []],
+    ["nor does a list for them", '["*", "!other/*"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', []],
+    ["but one of them that is reviewed after all does", '["*", "!other/*", "other/app"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', ["other/*"]],
+  ] as const).map(([name, review, reviewers, lacks]) => test(`setup: ${name}`, { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); return [...eq("warned", warnings(), lacks.map((one) => `waiting: ${NO_MODEL.replace("PRs", `PRs of ${one}`)}`)), ...eq("on", welcomes().length, lacks.length === 0 ? 1 : 0)];
+  }), both(setting("REVIEWERS", reviewers), (s) => s.replace('const REVIEW = ["*"];', `const REVIEW = ${review};`)))),
+  test("setup: the default model's provider is signed out, and another that no list needs can't be reached: it says so right away", { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, { ...OPENCODE, constraints: ["Timed out while checking OpenCode."] }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); return [...eq("warned", warnings(), [`waiting: ${NO_MODEL}`]), ...eq("nothing else", stored("t3rabbit/trouble/").length, 1)];
+  }), setting("REVIEWERS", "{}")),
   test("setup: the default model's provider can't be reached for a moment: nobody is asked for a model", { providers: [{ ...CLAUDE, constraints: ["Timed out while checking Claude."] }, OPENCODE] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); const first1 = [warnings(), welcomes()]; edit((s) => { s.providers = [CLAUDE]; }); yield* sees(w, wf); return [...eq("at first", first1, [[], []]), ...eq("then", [warnings(), welcomes().length], [[], 1])];
   })),
