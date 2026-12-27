@@ -257,6 +257,8 @@ const Ask = Schema.Struct({
 type Ask = typeof Ask.Type;
 /** Whether someone asked for a review of just what the PR is now. */
 const isFor = (ask: Ask, { sha, base }: { readonly sha: string; readonly base: string }) => ask.sha === sha && ask.base === base;
+/** Whether it still waits as it did when these were read. */
+const isStill = (read: ReadonlyArray<Ask>, ask: Ask) => ask.run === undefined && read.some(({ id, at }) => id === ask.id && at === ask.at);
 
 /** Where one message about a review went. */
 const Told = Schema.Struct({
@@ -3178,12 +3180,13 @@ const checkOut = Effect.fn(function* (pr: Reviewing, runId: string) {
   const folder = runFolder(runId);
   const repo = repoFolder(pr.repo);
   const files = { code: join(folder, "code"), diff: join(folder, "pr.diff"), base: "", into: "", gone: "", paths: [] as ReadonlyArray<string> };
-  const at = Date.now();
+  // The PR can have got another base branch since someone asked for this. So those who ask while GitHub is asked aren't taken for the same.
+  const isIts = (ask: Ask) => ask.sha === pr.sha && (ask.run === runId || ask.run === undefined);
+  yield* changeAsks(pr.url, (asks) => asks.map((ask) => (isIts(ask) ? { ...ask, base: undefined } : ask)));
   const now = yield* prNow(pr.url);
+  yield* changeAsks(pr.url, (asks) => asks.map((ask) => (isIts(ask) && ask.base === undefined ? { ...ask, base: now.base } : ask)));
   const gone = yield* whyNot(pr, now);
   if (gone !== "") return { ...files, gone };
-  // The PR can have got another base branch since someone asked for this. Whoever asks from here on goes by what it is then.
-  yield* changeAsks(pr.url, (asks) => asks.map((ask) => (ask.sha === pr.sha && (ask.run === runId || (ask.run === undefined && ask.at < at)) ? { ...ask, base: now.base } : ask)));
 
   yield* disk(() => rm(folder, { recursive: true, force: true }));
   yield* disk(() => mkdir(folder, { recursive: true }));
@@ -4914,8 +4917,7 @@ const look = Effect.fn(function* () {
       const head = yield* Effect.option(prNow(pr.url));
       if (Option.isNone(head) || head.value.sha !== pr.sha || head.value.base !== pr.base) continue;
       // One that came in the meantime can be for something newer.
-      const hasMoved = (ask: Ask) => ask.run === undefined && moved.some(({ id, at }) => id === ask.id && at === ask.at);
-      asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.map((ask) => (hasMoved(ask) ? { ...ask, sha: pr.sha, base: pr.base, ...(isPatient(ask) ? { at: now } : {}) } : ask))))?.asks ?? [];
+      asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.map((ask) => (isStill(moved, ask) ? { ...ask, sha: pr.sha, base: pr.base, ...(isPatient(ask) ? { at: now } : {}) } : ask))))?.asks ?? [];
     }
     // Anyone who can have GitHub ask can do so over and over. The commit doesn't get another review for that.
     const isNeedless = (ask: Ask) => ask.run === undefined && ask.from === "request" && isFor(ask, pr) && latestState?.finished?.includes(`${pr.sha} ${pr.base}`) === true;
@@ -4932,11 +4934,12 @@ const look = Effect.fn(function* () {
       yield* changeAsks(pr.url, (last) => last.map((ask) => (ask.run === undefined && isFor(ask, pr) ? { ...ask, run: run.id } : ask)));
       asks = [];
     }
-    asks = asks.filter((ask) => ask.run === undefined);
+    const waiting = asks.filter((ask) => ask.run === undefined);
+    asks = waiting.filter((ask) => isFor(ask, pr));
     /** Whether a review that someone asked for can start. */
     const isAsked = asks.length > 0 && run === undefined;
     /** Whether the settings don't matter to what goes on for it, as someone asked for that. */
-    const isWanted = asks.length > 0 || run?.key.includes(ASKED) === true;
+    const isWanted = waiting.length > 0 || run?.key.includes(ASKED) === true;
     if (!isOn && !isAsked) {
       // Once it is on the list, its next push counts.
       if (!isWanted) yield* pass(pr, state, seen);
@@ -5053,7 +5056,7 @@ const look = Effect.fn(function* () {
         { key: `${key}/started`, subject: pr.url },
       );
     }
-    yield* changeAsks(pr.url, (last) => last.map((ask) => (asks.some((one) => one.id === ask.id) && ask.run === undefined ? { ...ask, run: id } : ask)));
+    yield* changeAsks(pr.url, (last) => last.map((ask) => (isStill(asks, ask) ? { ...ask, run: id } : ask)));
     yield* note(pr.url, ({ next: _, ...last }) => ({ ...last, sha: pr.sha, latest, ...(author === null ? {} : { author }) }));
     started++;
   }
