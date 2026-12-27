@@ -428,6 +428,8 @@ const Untold = Schema.Struct({
   nth: Schema.optional(Schema.Number),
   /** Whether it is for the thread that is to make the changes, in case the message that says so doesn't get there. */
   isBackup: Schema.optional(Schema.Boolean),
+  /** Where the thread that asked is or was. What another message did there counts for this one too, also once that thread is archived or has moved. */
+  homes: Schema.optional(Schema.Array(Schema.Struct({ threadId: Schema.String, environment: Schema.optional(Schema.String) }))),
   /** Whether nobody looks at the PR any more after this, so that no answer to it is read. */
   isOnce: Schema.optional(Schema.Boolean),
   /** The review it is about. */
@@ -4241,7 +4243,7 @@ const review = workflow(
       const all = [...forMe.map(linked), ...kept.map((point) => cutTo(itemOf(point).slice(2), Math.floor((MESSAGE_ROOM * 0.1) / kept.length)))];
       return all.length === 0 ? "" : `\n\nThe user decides on ${all.length === 1 ? "this one, so leave it" : "these, so leave them"} as ${all.length === 1 ? "it is" : "they are"}:\n\n${all.map((one) => `- ${NEEDS_ME} ${one}`).join("\n\n")}`;
     };
-    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "nth" | "isBackup"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
+    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "nth" | "isBackup" | "homes"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
       // Its id comes first, as only that tells it from what an earlier review said. See `hasMessage`.
       const itsId = `> **${NAME}** · Review \`${run.id}\``;
       const careful = says.replace(`> **${NAME}**`, () => itsId).replace("\n\n", () => `\n\n${CAREFUL}\n\n`);
@@ -4711,7 +4713,7 @@ const review = workflow(
     // Also for the taker, as its own message doesn't count any more once someone pushes. It only gets this if that one didn't get there.
     for (const [at, to] of asked.entries()) {
       const { says, more } = report();
-      yield* tell(says, { ...more, to, ...(hasOthers ? { nth: at + (isTold ? 1 : 0) } : {}), ...(to === taker && !isReport ? { isBackup: true } : {}) });
+      yield* tell(says, { ...more, to, ...(hasOthers ? { nth: at + (isTold ? 1 : 0), homes: [{ threadId: to }] } : {}), ...(to === taker && !isReport ? { isBackup: true } : {}) });
     }
     yield* title(`${label}: ${counts}`);
     // Last, as a review that breaks off before this has to be there for the next request.
@@ -5705,7 +5707,15 @@ const look = Effect.fn(function* () {
   }
 
   const failed: Array<string> = [];
-  for (const { url, message } of untold) {
+  for (const { url, message: read } of untold) {
+    // The one that asked, if it is still there.
+    const asker = read.to === undefined ? null : all.nowAt(read.to);
+    let message = read;
+    if (asker !== null && read.homes !== undefined && !read.homes.some((one) => isAt(one, asker))) {
+      const homes = [...read.homes, { threadId: asker.threadId, ...(asker.environment === undefined ? {} : { environment: asker.environment }) }];
+      message = { ...read, homes };
+      yield* untoldOf(url, read).update((last) => (Option.isSome(last) && last.value.about === read.about ? { ...last.value, homes } : Option.getOrUndefined(last)));
+    }
     if (unseen.has(url) && !message.isReport) continue;
     // What is only a report doesn't need the PR to be as it was.
     const pr = open.get(url) ?? (message.isReport ? { url, repo: repoOf(url), number: message.number, sha: message.sha, title: "", by: "" } : undefined);
@@ -5723,8 +5733,6 @@ const look = Effect.fn(function* () {
       continue;
     }
     const owner = all.whoHas(url, states.get(url)?.author);
-    // The one that asked, if it is still there.
-    const asker = message.to === undefined ? null : all.nowAt(message.to);
     const author = asker ?? owner;
     const to = author?.threadId ?? null;
     const noted = Effect.map(stateOf(url).get, (state) => (Option.getOrUndefined(state)?.told ?? []).filter(({ about }) => about === message.about));
@@ -5770,8 +5778,13 @@ const look = Effect.fn(function* () {
       yield* forget;
       continue;
     }
-    /** Whether the user has to allow a message first. A yes is for one thread, or for a new one. */
-    const isBarredAt = ({ careful, isClean, allowed }: Untold) => careful === true && !isClean && (allowed === undefined || allowed.to !== to);
+    const isRefused = (yield* noted).some((one) => one.isRefused);
+    /**
+     * Whether the user has to allow a message first. A yes is for one thread, or for a new one. One that has nothing new
+     * doesn't need it, unless the user said no to another one about the review and this one's thread is gone.
+     */
+    const isBarredAt = ({ careful, isClean, allowed, isReport, to: by }: Untold) =>
+      careful === true && !(isClean && !(isRefused && isReport && by !== undefined && all.nowAt(by) === null)) && (allowed === undefined || allowed.to !== to);
     const isBarred = isBarredAt(message);
     if (message.isReport && message.nth !== undefined) {
       // Two that asked can be for the same thread by now, as when one moved or is the helper of the other. That gets just one.
@@ -5784,7 +5797,7 @@ const look = Effect.fn(function* () {
       const isActive = (one: typeof Told.Type) => one.going !== undefined && going.includes(one.going);
       const told = yield* noted;
       // What became of the message that a backup is for counts wherever that went, as its thread can be archived since.
-      const here = told.filter((one) => isAt(one, author) || (message.isBackup && one.nth === 0));
+      const here = told.filter((one) => isAt(one, author) || message.homes?.some((home) => isAt(one, home)) || (message.isBackup && one.nth === 0));
       // A no is for all that the review found, also if this one alone wouldn't need a yes.
       let isToo = here.some((one) => (one.isRefused ? message.allowed?.to !== to : one.unsure === undefined));
       let waits = here.some(isActive);
