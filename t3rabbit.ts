@@ -419,23 +419,24 @@ const START = new RegExp(
   String.raw`(?<address>${ADDRESS})|(?:(?<![\p{L}\p{N}./\\~$%}\]@#]|/\([^()\s]{1,99}\))|(?<=/@fs)|(?<=(?:^|\s)-[A-Za-z]))(?:file:(?://[\w.-]*(?=/))?|[a-z][\w+.-]{0,30}://(?:file)?(?=/))?(?:(?<unix>${UNIX})|${WINDOWS})`,
   "gu",
 );
+/** A sign of a name in a path. Brackets are part of it if they close in it. */
+const IN_NAME = String.raw`(?!&(?:quot|apos|[lg]t|#\w+);)[^\s\\/"'\x60<>|?:;,()[\]{}…]|(?<=\w)'(?=\w)|[[({][^()[\]{}\n]*[\])}](?=[\\/])|[[({][^\s()[\]{}]*[\])}]`;
 /** The rest of a path from there. */
-const restOf = (slash: string, escaped: string) => {
-  // Brackets are part of a name if they close in it.
-  const word = String.raw`(?:(?!&(?:quot|apos|[lg]t|#\w+);)[^\s\\/"'\x60<>|?:;,()[\]{}…]|(?<=\w)'(?=\w)|\([^()\n]*\)(?=[\\/])|[[({][^\s()[\]{}]*[\])}]${escaped})+`;
+const restOf = (slash: string, escaped: string, first = "") => {
+  const word = `(?:${IN_NAME}${escaped})+`;
   // A folder can have spaces in its name, which only shows as a slash follows: "My Clients/x". It isn't one if it goes on
   // like a sentence, or with a folder that most repos have.
   const isText = String.raw`(?:[^\s/]+ ){0,3}(?:src|libs?|apps?|packages|tests?|docs|dist|scripts|components|pages|public)/|(?:and|or|but|in|into|is|are|was|to|from|with|at|on|for|as|has|does|not|then|so|because|which|that|it|via|by|when|while|if|since|than|before|after) (?!\p{Lu})|&&`;
   const spaced = String.raw`${word}(?:(?<!\.\w{0,8})(?<!/s?bin/[^\s/]*) (?!${isText})(?=[\p{L}\p{N}_(&+.])${word}){0,4}`;
-  return new RegExp(`(?:${spaced}${slash})*(?:${word})?`, "uy");
+  return new RegExp(`${first}(?:${spaced}${slash})*(?:${word})?`, "uy");
 };
-/** What a backslash makes part of a name on Unix, such as a space. */
-const ESCAPED = String.raw`|\\[ ()&'[\]]`;
+/** Any slash. A backslash before what no name starts with, such as a quote, isn't one. */
+const EITHER = String.raw`(?:\\?/|\\+(?=${IN_NAME}))+`;
 const REST = {
-  unix: restOf(SLASH, ESCAPED),
+  // A backslash there makes a sign part of a name, such as a space.
+  unix: restOf(SLASH, String.raw`|\\[ ()&'[\]]`),
   windows: restOf(String.raw`[\\/]{1,2}`, ""),
-  // With either slash. A backslash before anything else, such as a quote, isn't one.
-  both: restOf(String.raw`(?:\\?/|\\{1,2}(?=[^\s\\/"'\x60<>|?:;,()&[\]{}…]|\([^()\s]*\)[\\/]))+`, ESCAPED),
+  both: restOf(EITHER, String.raw`|\\ `, `(?:${EITHER})?`),
 };
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
 /**
@@ -495,7 +496,8 @@ const pathsIn = (code: string) => {
 const goesUp = (path: string) => /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(path);
 /** What stays of a path of a computer: a file's name, and nothing of a folder. */
 const nameIn = (path: string, isLine = false) => {
-  const names = path.replace(/\\(?=[ ()&'[\]])/g, "").split(/(?:[\\/]|%2F|%5C)+/i);
+  // A backslash is only sure not to be a slash before what no name starts with.
+  const names = path.replace(/\\(?=[ )\]])/g, "").split(/(?:[\\/]|%2F|%5C)+/i);
   const name = names.at(-1)!;
   return name !== "" && names.length > 1 && (isLine || isFile(name.replace(/#L?\d.*$/, ""), names.at(-2)!)) ? name : A_FOLDER;
 };
