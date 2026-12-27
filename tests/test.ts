@@ -324,7 +324,7 @@ const scenarios: any[] = [
   test("a repo that is gone doesn't stop the others", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { edit((s) => { s.prs.push({ ...s.prs[0], url: url8, number: 8 }); }); yield* on(w, wf); edit((s) => { s.prs[1].state = "CLOSED"; s.prs[1].gone = true; }); push(); yield* go(w, wf); return eq("turns", turns(w), ["review", "tell@T-author"]); })),
   test("a PR that GitHub can't show just then is not taken for closed", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); edit((s) => { s.prs[0].hidden = true; }); const said1 = yield* tick2(w, wf); edit((s) => { s.prs[0].hidden = false; }); push(); yield* go(w, wf); return [...has("look", said1, "GitHub listed 0 of 1"), ...eq("turns", turns(w), ["review", "tell@T-author"])]; })),
   test("back at a commit that was only half reviewed", {}, () => ({ review: () => read().works ? rev2([]) : { ending: "failed", detail: "limit" } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); const one = push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "waiting" && said(w, "review").length >= 1); yield* Effect.sleep(300); push(); const back = later(6 * 60_000); yield* until(over, 40_000); const how = runsOf()[0]; edit((s) => { s.prs[0].sha = one; s.works = true; }); yield* go(w, wf); back();
+    yield* on(w, wf); const one = push(); yield* tick2(w, wf); yield* sleeps("review"); push(); const back = later(6 * 60_000); yield* until(over, 40_000); const how = runsOf()[0]; edit((s) => { s.prs[0].sha = one; s.works = true; }); yield* go(w, wf); back();
     return [...eq("first", [how.status, how.detail], ["skipped", "A newer push replaced this one."]), ...eq("reviewed after all", checks(one).at(-1), "success: Nothing found")];
   })),
 
@@ -588,9 +588,25 @@ const scenarios: any[] = [
   test("Antigravity's own model in capitals is still its own", { providers: [{ ...ANTIGRAVITY, models: [{ id: "Gemini-4-Neon" }] }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("models", models(w), ["review: Gemini-4-Neon"]);
   })),
-  test("a list can name what is before the slash too", { providers: [{ ...OPENCODE, models: [{ id: "openrouter/qwen4-90b" }, { id: "omlx/qwen4-35b" }] }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return eq("models", models(w), ["review: omlx/qwen4-35b"]);
-  }), listed('"omlx/qwen4@opencode"')),
+  ...([["omlx/qwen4", "OMLX/qwen4-35b", ["openrouter/qwen4-90b", "openrouter/omlx/qwen4-90b", "cloud-omlx/qwen4-90b", "openrouter/omlx-qwen4-90b", "omlx-qwen4-90b"]], ["anthropic/claude-opus", "anthropic/claude-opus-5-5", ["openrouter/anthropic/claude-opus-5-6"]]] as const).map(([name, own, others]) => test(`a list can name what is before the slash too: ${name}`, { providers: [{ ...OPENCODE, models: [...others, own].map((id) => ({ id })) }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const first = models(w); edit((s) => { s.providers[0].models.pop(); }); push(); yield* go(w, wf); return [...eq("models", first, [`review: ${own}`]), ...eq("without it", models(w).length, 1), ...eq("status", runsOf().at(-1).status, "stopped")];
+  }), listed(`"${name}@opencode"`))),
+  ...([["opus", CLAUDE, "claude-opus-5-6", CODEX, ["claude-opus-5-7", "opus-5-7"]], ["astra", CODEX, "gpt-6.3-astra", CLAUDE, ["gpt-6.4-astra", "astra"]], ["neon", ANTIGRAVITY, "gemini-4-neon", CLAUDE, ["gemini-5-neon"]]] as const).map(([name, maker, own, other, ids]) => test(`${name} on ${other.displayName}, which doesn't make it, is only used if the list says so`, { providers: [{ ...other, models: [...ids, "qwen4-35b"].map((id) => ({ id })) }, maker] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const first = models(w); edit((s) => { s.providers[1].constraints = SIGNED_OUT; }); push(); yield* go(w, wf); return [...eq("models", first, [`review: ${own}`]), ...eq("signed out", models(w).length, 1), ...eq("status", runsOf().at(-1).status, "stopped")];
+  }), listed(`"${name}", "qwen4"`))),
+  ...([
+    ["one is off for the project and one signed out", '"opus", "neon"', { providers: [CLAUDE, { ...ANTIGRAVITY, constraints: SIGNED_OUT }, { ...CODEX, constraints: ["Timed out while checking Codex."] }], offHere: ["claudeAgent"] }],
+    ["the only one is signed out", '"opus"', { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, { ...CODEX, constraints: ["Timed out while checking Codex."] }] }],
+  ] as const).map(([name, names, state]) => test(`${name}, and one that isn't on the list can't be reached: one message says so, and it ends`, state, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), []), ...eq("status", `${runsOf()[0].status}: ${runsOf()[0].detail}`, "stopped: No model that can review PRs is set up in T3 Code."), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
+  }), listed(names))),
+  test("only the default model is on the list, and T3 Code has only just started: it is asked to look again", { providers: [{ ...CODEX, constraints: UNCHECKED }], refreshed: [CODEX], defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: default"]), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+  }), listed('"default"')),
+  test("only the default model is on the list, and its provider can't be reached: it is tried again", { providers: [{ ...CODEX, constraints: ["Timed out while checking Codex."] }], defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); let back = later(6 * 60_000); yield* sleeps("review 2"); back(); back = later(12 * 60_000); yield* sleeps("review 3"); back(); const none1 = turns(w), warned = runsOf("t3rabbit-warning").length; edit((s) => { s.providers = [CODEX]; }); back = later(80 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); back();
+    return [...eq("no agents", none1, []), ...eq("warned", warned, 0), ...eq("then", models(w), ["review: default"])];
+  }), listed('"default"')),
   test("the default model in capitals, with spaces: not a model of that name", { providers: [{ ...OPENCODE, models: [{ id: "default" }] }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", w.turns[0]?.model, undefined), ...eq("status", runsOf()[0].status, "completed")];
   }), listed('"astra", " Default "')),

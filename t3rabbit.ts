@@ -1038,8 +1038,12 @@ const Model = Schema.Struct({
 });
 type Model = typeof Model.Type;
 
-/** The providers that make models, and which of theirs they make. Any other one is only used if the list names it. */
-const MAKERS: Record<string, RegExp> = { codex: /./, claudeAgent: /./, antigravity: /^gemini-/i };
+/** The providers that make models, and the words that theirs go by. Any other one is only used if the list names it. */
+const MAKERS: Record<string, RegExp> = {
+  codex: /^(gpt|codex|o\d|astra|sol|terra|luna)$/,
+  claudeAgent: /^(claude|opus|sonnet|haiku|fable)$/,
+  antigravity: /^(gemini|neon|argon|carbon|hydrogen)$/,
+};
 /** Whether an entry of a list is T3 Code's default model. */
 const isDefault = (entry: string) => entry.trim().toLowerCase() === "default";
 /** The model that any other entry names, and the provider it has to run on, if it says. */
@@ -1050,12 +1054,21 @@ const entryOf = (entry: string) => {
 /** What providers call how long a model thinks. */
 const EFFORTS = ["reasoningEffort", "effort", "thought_level", "thinking", "variant"];
 
-const wordsIn = (model: string, isWhole = false) =>
-  model.toLowerCase().replace(isWhole ? "" : /^.*\//, "").split(/[^a-z0-9]+/).filter(Boolean);
-/** Whether a model is the one that a list calls `name`, in any version. What is before a "/" counts if the name has one. */
+const wordsIn = (model: string) => model.toLowerCase().replace(/^.*\//, "").split(/[^a-z0-9]+/).filter(Boolean);
+/** The provider that makes a model, or nothing if its name doesn't tell. */
+const makerOf = (model: string) => {
+  const makers = Object.keys(MAKERS).filter((driverKind) => wordsIn(model).some((word) => MAKERS[driverKind]!.test(word)));
+  return makers.length === 1 ? makers[0] : undefined;
+};
+/** Whether a model is the one that a list calls `name`, in any version. */
 const isNamed = (name: string, model: string) => {
-  const words = wordsIn(name, true);
-  return words.length > 0 && `-${wordsIn(model, name.includes("/")).join("-")}-`.includes(`-${words.join("-")}-`);
+  const words = wordsIn(name);
+  return words.length > 0 && `-${wordsIn(model).join("-")}-`.includes(`-${words.join("-")}-`);
+};
+/** Whether a model comes from where a list says it has to, which is all that is before the last "/" in `name`. */
+const isFrom = (name: string, model: string) => {
+  const [from, its] = [name, model].map((one) => one.toLowerCase().slice(0, Math.max(0, one.lastIndexOf("/"))));
+  return from === "" || from === its;
 };
 /** A model's version, as in [5, 6]. A date, which some end with, is not part of it. */
 const versionOf = (model: string) => wordsIn(model).filter((word) => /^\d{1,3}$/.test(word)).map(Number);
@@ -1096,15 +1109,15 @@ const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
       // Without a search it leaves out older models, and most of a long list.
       const found = (await Promise.all(entries.map(({ name }) => (name === "" ? [] : ask({ search: name }))))).flat();
       const usable = [...providers, ...found].filter(({ canRunChildTask }) => canRunChildTask);
-      const canRun = ({ from }: ReturnType<typeof entryOf>, { providerInstanceId, driverKind }: any) =>
-        from === undefined ? driverKind in MAKERS : providerInstanceId === from;
+      const canRun = ({ name, from }: ReturnType<typeof entryOf>, { providerInstanceId, driverKind }: any) =>
+        from === undefined ? driverKind in MAKERS && driverKind === (makerOf(name) ?? driverKind) : providerInstanceId === from;
       const matches = entries.map((entry) => {
         const { name, from } = entry;
         const its = usable
           .filter((provider) => canRun(entry, provider))
           .flatMap(({ providerInstanceId, driverKind, models }) =>
             models
-              .filter(({ id }: any) => isNamed(name, id) && (from !== undefined || MAKERS[driverKind]!.test(id)))
+              .filter(({ id }: any) => isNamed(name, id) && isFrom(name, id) && (from !== undefined || makerOf(id) === driverKind))
               .map(({ id, options }: any) => ({
                 model: { instanceId: providerInstanceId, model: id, options: optionsFor(options) },
                 // "gemini-pro-orchestrator-neon" is not quite Neon.
@@ -1119,15 +1132,19 @@ const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
           .filter(({ model }, at, all) => all.findIndex((other) => other.model.instanceId === model.instanceId) === at);
         return { entry, its };
       });
+      const none = !providers.some(({ canRunChildTask }) => canRunChildTask);
       const unsure = providers.flatMap((provider) => {
         const { displayName, providerInstanceId, driverKind, canRunChildTask, constraints, models } = provider;
         // Once a model is found, only its maker can have it on another account.
-        const matters = matches.some(({ entry, its }) => canRun(entry, provider) && (its.length === 0 || its.some((one) => one.driverKind === driverKind)));
+        const matters =
+          matches.some(({ entry, its }) => canRun(entry, provider) && (its.length === 0 || its.some((one) => one.driverKind === driverKind))) ||
+          // The default model may be on any.
+          (none && list.some(isDefault));
         const why = !matters ? null : canRunChildTask ? (models.length === 0 ? "It lists no models." : null) : isOut(constraints) ? null : constraints.join(" ");
         return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
       });
       const models = matches.flatMap(({ its }): ReadonlyArray<ReadonlyArray<Model>> => (its.length === 0 ? [] : [its.map(({ model }) => model)]));
-      return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none: !providers.some(({ canRunChildTask }) => canRunChildTask) };
+      return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none };
     };
     let found = await look(false);
     if (found.unsure !== null) {
