@@ -2225,14 +2225,18 @@ const setUpOneOf = (list: ReadonlyArray<string>) => {
   return named.length === 0 ? "Choose a default model there." : `Set up one of these there: ${named.join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""}`;
 };
 const OTHERS = "all other repos";
-/** An owner or a repo's name that both of these can stand for, if there is one. No name on GitHub has a "~", so that is none in the settings. */
-const nameOfBoth = (a: string, b: string) => {
+/** Names of an owner or a repo that both of these can stand for, if there are any. No name on GitHub has a "~", so that is none in the settings. */
+const namesOfBoth = (a: string, b: string) => {
   // If one has all that the other can stand for, only the other matters.
-  if (matches(a, b)) return b.replaceAll("*", "~");
-  if (matches(b, a)) return a.replaceAll("*", "~");
+  if (matches(a, b)) return [b.replaceAll("*", "~")];
+  if (matches(b, a)) return [a.replaceAll("*", "~")];
   const [one, other] = [a.split("*"), b.split("*")];
   const longer = (x = "", y = "") => (x.length > y.length ? x : y);
-  return [longer(one[0], other[0]), ...one.slice(1, -1), ...other.slice(1, -1), longer(one.at(-1), other.at(-1))].join("~");
+  const [start, end] = [longer(one[0], other[0]), longer(one.at(-1), other.at(-1))];
+  const middle = [...one.slice(1, -1), ...other.slice(1, -1)];
+  // "api-*" and "*-v1" also have "api-v1", where the "-" is part of both.
+  const shared = middle.length > 0 ? [] : [...end].flatMap((_, at) => (start.endsWith(end.slice(0, at + 1)) ? [start + end.slice(at + 1)] : []));
+  return [[start, ...middle, end].join("~"), ...shared];
 };
 /**
  * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
@@ -2246,10 +2250,11 @@ const reviewerLists = () => {
   };
   const others = [...keys, "*"].map(partsOf);
   const tried = REVIEW.map(partsOf).flatMap((one) =>
-    others.flatMap((other) => {
-      const repo = `${nameOfBoth(one.owner, other.owner)}/${nameOfBoth(one.name, other.name)}`;
-      return matches(one.entry, repo) && matches(other.entry, repo) ? [repo] : [];
-    }),
+    others.flatMap((other) =>
+      namesOfBoth(one.owner, other.owner)
+        .flatMap((owner) => namesOfBoth(one.name, other.name).map((name) => `${owner}/${name}`))
+        .filter((repo) => matches(one.entry, repo) && matches(other.entry, repo)),
+    ),
   );
   const repos = [...new Set(tried)].filter((repo) => has(REVIEW, repo));
   const used = new Set(repos.map((repo) => entryFor(keys, repo)));
