@@ -121,7 +121,7 @@ const database = Effect.fn(function* (use = rows as readonly (typeof rows)[numbe
 /** What T3 Code's tools say of a thread is what the database had at first, or what `says` has for it. They list those in the database and `more`, but no subagents if that isn't asked for. */
 const t3Server = (says: Record<string, any> = {}, more: () => any[] = () => []) => Effect.promise(async () => {
   const got: any[] = [], file = path.join(t3Folder, "userdata/statev2.sqlite"), at = new Map<string, any>();
-  const db = fs.existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null; try { for (const { id, idle, payload, gone } of db?.prepare("SELECT thread_id AS id, updated_at AS idle, payload_json AS payload, deleted_at AS gone FROM orchestration_v2_projection_threads").all() as any[]) at.set(id, { threadId: id, updatedAt: idle, parentThreadId: JSON.parse(payload).lineage?.parentThreadId ?? null, gone }); } catch {} db?.close();
+  const db = fs.existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null; try { for (const { id, idle, payload, gone } of db?.prepare("SELECT thread_id AS id, updated_at AS idle, payload_json AS payload, deleted_at AS gone FROM orchestration_v2_projection_threads").all() as any[]) at.set(id, { threadId: id, status: "completed", updatedAt: idle, parentThreadId: JSON.parse(payload).lineage?.parentThreadId ?? null, gone }); } catch {} db?.close();
   const answer = (name: string, { threadId: id, archived, includeSubagents }: any) => {
     // The archived ones are on a page of their own.
     if (name === "t3_thread_list") return { structuredContent: { threads: [...[...at.values()].filter(({ gone }) => !gone).map(({ gone: _, ...one }) => one), ...more()].filter((_, i) => (i % 3 === 0) === !!archived).filter((one) => includeSubagents || !one.parentThreadId), nextCursor: null } };
@@ -1893,6 +1893,14 @@ const scenarios: any[] = [
     const server = yield* t3Server({ "old-review": goBack }), end = yield* cleans(wf); server.close();
     return [...eq("deleted", server.deleted(), ["old-security"]), ...eq("said", end?.detail, "Deleted 1 old review thread.")];
   }))),
+  ...([["running", { status: "running" }], ["in a state that nobody knows", { status: "pondering" }], ["waiting for an answer", { waitingForInput: true }], ["waiting for another thread", { blockedOnThreadWait: true }], ["with something left running", { pendingBackgroundTasks: [{ taskId: "t", kind: "command" }] }]] as const).flatMap(([what, more]) => ["old-review", "under"].map((id) => world(`only the last list has ${id === "under" ? "the one under a thread" : "a thread"} as ${what}: it stays`, none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(rows, (db) => putThread(db, "under", 31, { under: "old-review" })); const server = yield* t3Server({}, () => signedInToDelete() ? [{ threadId: id, status: "completed", updatedAt: ago(400), parentThreadId: id === "under" ? "old-review" : null, ...more }] : []), end = yield* cleans(wf); server.close();
+    return [...eq("signed in to delete", signedInToDelete(), true), ...eq("deleted", server.deleted(), ["old-security"]), ...eq("said", end?.detail, "Deleted 1 old review thread.")];
+  })))),
+  world("the sign-in to delete is about to end once a thread has been checked: it is left for the next day", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(); let asked = 0, back = () => {}; const server = yield* t3Server({ "old-security": (name: string) => { if (name === "t3_queue" && ++asked === 2) back = later(4 * 60_000 + 1000); return {}; } }), end = yield* cleans(wf); back(); server.close();
+    return [...eq("asked", asked, 2), ...eq("deleted", server.deleted(), ["old-review"]), ...eq("said", end?.detail, "Deleted 1 old review thread.")];
+  })),
   world("a thread gets one under it that T3 Code lists and its database doesn't have yet, after it was found: it stays", none, Effect.fn(function* (_w: any, wf: any) {
     reset(); yield* database(); const server = yield* t3Server({}, () => signedInToDelete() ? [{ threadId: "new", updatedAt: ago(0), parentThreadId: "old-review" }] : []), end = yield* cleans(wf); server.close();
     return [...eq("signed in to delete", signedInToDelete(), true), ...eq("deleted", server.deleted(), []), ...eq("said", end?.detail, "Deleted 0 old review threads.")];

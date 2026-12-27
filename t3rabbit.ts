@@ -4624,8 +4624,17 @@ const REVIEW_THREADS = `
     AND thread.deleted_at IS NULL AND thread.updated_at < $before`;
 const PARENT = "json_extract(thread.payload_json, '$.lineage.parentThreadId')";
 
-/** Whether the database is as T3Rabbit knows it, and has every thread that T3 Code itself lists now, just as it lists it. */
-const knowsAll = Effect.fn(function* (origin: string) {
+/** Whether T3 Code says of a thread, listed or read by itself, that nothing in it goes on or waits. */
+const isIdle = (thread: any): boolean => {
+  const { pendingBackgroundTasks: left = [] } = thread;
+  return ["idle", ...OVER].includes(thread.status) && Array.isArray(left) && left.length === 0 && !isWaiting(thread);
+};
+
+/**
+ * Whether the database is as T3Rabbit knows it, and has every thread that T3 Code itself lists now, just as it lists it.
+ * Those of `family` also have to be listed as idle.
+ */
+const knowsAll = Effect.fn(function* (origin: string, family: ReadonlyArray<string> = []) {
   // T3 Code's word comes first, so that the database can only be ahead of it.
   const listed = yield* withTools(async (call) => {
     const its = { includeSubagents: true };
@@ -4641,8 +4650,10 @@ const knowsAll = Effect.fn(function* (origin: string) {
       {},
     )).map((row) => [row.id as string, row]),
   );
-  return [...all.values()].every((row) => row.isKnown === 1) && listed.every(({ threadId, parentThreadId, updatedAt }) => {
+  return [...all.values()].every((row) => row.isKnown === 1) && listed.every((thread) => {
+    const { threadId, parentThreadId, updatedAt } = thread;
     const row = all.get(threadId);
+    if (family.includes(threadId) && !isIdle(thread)) return false;
     return row?.deletedAt === null && row.parent === (parentThreadId ?? null) && typeof updatedAt === "string" && Date.parse(row.at) >= Date.parse(updatedAt);
   });
 });
@@ -4681,7 +4692,7 @@ const isSurelyOld = Effect.fn(function* (threadId: string, origin: string) {
   const family = yield* idleFamily(threadId);
   if (family === null) return false;
   const isOld = (time: unknown) => typeof time === "string" && Date.parse(time) < Date.parse(cutoff());
-  const isIdle = yield* withTools(async (call) => {
+  const areIdle = yield* withTools(async (call) => {
     for (const id of family) {
       const read = await call("t3_thread_read", { threadId: id, limit: 1, runLimit: 50 }).catch((error: Error) => {
         // Deleted meanwhile, or T3 Code never had it.
@@ -4690,9 +4701,7 @@ const isSurelyOld = Effect.fn(function* (threadId: string, origin: string) {
       });
       if (read === null) return false;
       const { thread, recentRuns } = read;
-      const { pendingBackgroundTasks: left = [] } = thread;
-      if (thread.threadId !== id || !["idle", ...OVER].includes(thread.status) || !isOld(thread.updatedAt)) return false;
-      if (thread.pendingRequestCount !== 0 || !Array.isArray(left) || left.length > 0 || isWaiting(thread)) return false;
+      if (thread.threadId !== id || !isIdle(thread) || thread.pendingRequestCount !== 0 || !isOld(thread.updatedAt)) return false;
       // Those that aren't over are always among these. One can have ended before it started.
       if (!recentRuns.every((run: any) => OVER.includes(run.status) && isOld(run.requestedAt) && (run.startedAt == null || isOld(run.startedAt)) && isOld(run.completedAt))) return false;
       if ((await queueOf(call, {}, id)).length > 0) return false;
@@ -4700,7 +4709,7 @@ const isSurelyOld = Effect.fn(function* (threadId: string, origin: string) {
     return true;
   }, origin);
   // The user may have gone back to one of them meanwhile, or there may be a new one under it.
-  return isIdle && (yield* knowsAll(origin)) && String(yield* idleFamily(threadId)) === String(family);
+  return areIdle && (yield* knowsAll(origin, family)) && String(yield* idleFamily(threadId)) === String(family);
 });
 
 /** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
@@ -4748,17 +4757,17 @@ const cleanup = workflow(
           if (old.length < 200 && (yield* isSurelyOld(id, origin))) old.push(id);
         }
         if (old.length === 0) return 0;
+        const began = Date.now();
         // T3 Code's app may delete threads, so the sign-in for it ends right after.
         const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "t3rabbit cleanup"]);
         let count = 0;
         yield* Effect.gen(function* () {
-          const began = Date.now();
           for (const threadId of old) {
-            // The rest can wait for the next day, as the sign-in ends soon.
-            if (Date.now() - began > 4 * MINUTE) break;
             // Much can change while others are deleted, and while T3 Code is asked.
             if (!(yield* isSurelyOld(threadId, origin))) continue;
             if ((yield* surelyOwnOrigin(run.id)) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed, so T3Rabbit deletes no more."));
+            // The rest can wait for the next day, as the sign-in ends soon.
+            if (Date.now() - began > 4 * MINUTE) break;
             yield* deleteThread(origin, token, threadId);
             count++;
           }
