@@ -10,7 +10,7 @@
 // whole old file until no run of the old version is left.
 import { execFile } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -1596,7 +1596,7 @@ const isAddressOf = Effect.fn(function* (address: string, repo: string) {
   const full = /^[\w+]+:\/\//.test(address) ? address : address.replace(/^([^:/]+):/, "ssh://$1/");
   if (!URL.canParse(full)) return false;
   const { protocol, username, hostname, pathname } = new URL(full);
-  if (pathname.replace(/^\/+|(\.git)?\/*$/g, "").toLowerCase() !== repo.toLowerCase()) return false;
+  if (pathname.replace(/^\/+|(\.git)?\/*$/gi, "").toLowerCase() !== repo.toLowerCase()) return false;
   if (GITHUB.includes(hostname.toLowerCase())) return true;
   const to = `${username && `${username}@`}${hostname}`;
   // One that starts with "-" would be an option. This only prints SSH's settings, and connects to nothing.
@@ -1607,15 +1607,18 @@ const isAddressOf = Effect.fn(function* (address: string, repo: string) {
 
 /** The remotes of a folder's repo. One that is gone or has no repo has none. If it can't be read, nobody knows. */
 const remotesIn = Effect.fn(function* (folder: string) {
-  const isGone = ({ code }: { readonly code: string }) => ["ENOENT", "ENOTDIR"].includes(code);
+  /** Does the second when what the first looks for isn't there. */
+  const orElse = <A, B>(work: Promise<A>, other: () => B) =>
+    work.catch((error) => (["ENOENT", "ENOTDIR"].includes(error.code) ? other() : Promise.reject(error)));
   const place = yield* disk(async () => {
-    const real = await realpath(folder).catch((error) => (isGone(error) ? null : Promise.reject(error)));
+    const real = await orElse(realpath(folder), () => null);
     // There can be a file by now where the folder was.
     if (real === null || !(await stat(real)).isDirectory()) return null;
     for (let at = real; ; at = dirname(at)) {
-      // In a worktree it is a file. An empty folder is no repo.
-      const inIt = await readdir(join(at, ".git")).catch((error) => (isGone(error) ? (error.code === "ENOENT" ? [] : [".git"]) : Promise.reject(error)));
-      if (inIt.length > 0 || at === dirname(at)) return { real, repo: inIt.length > 0 ? at : null };
+      const place = join(at, ".git");
+      // In a worktree it is a file. It can also be a link to nowhere, which git can't read. An empty folder is no repo.
+      const isRepo = await orElse(readdir(place).then((all) => all.length > 0), () => orElse(lstat(place).then(() => true), () => false));
+      if (isRepo || at === dirname(at)) return { real, repo: isRepo ? at : null };
     }
   });
   if (place === null) return "";
@@ -1900,6 +1903,7 @@ const REPLACED = "A newer push replaced this one.";
 const MOVED = "The repo has another name now.";
 const CHANGED = "It is reviewed again, as what may be posted in the repo changed.";
 const OFF_LIST = "No review, as the settings leave this one out.";
+const STOPPED = "You stopped the reviewer.";
 
 /** Writes the diff the PR had at an earlier review, and returns its file. There is none once git has cleaned up its commits. */
 const diffAt = (runId: string, code: string, name: string, base: string | undefined, sha: string | undefined) => {
@@ -1934,7 +1938,9 @@ const review = workflow(
         yield* Effect.ignore(git(repoFolder(pr.repo), ["worktree", "prune"]));
         if (end.outcome === "completed") return;
         // It never got to say how it went. One of a commit that is replaced says so on that one.
-        yield* showCheck(pr, "error", end.reason ?? "The review was cancelled.");
+        // Anyone may read that, and an error can have a folder on this computer or the name of another project in it.
+        const isError = end.outcome === "stopped" && ![ALL_OFF, NO_MODEL, STOPPED].includes(end.reason ?? "");
+        yield* showCheck(pr, "error", isError ? "The review failed." : (end.reason ?? "The review was cancelled."));
         // The PR may come back to this commit, or be opened again. If something changed, the next look starts another one.
         if ([REPLACED, CLOSED, CHANGED].includes(end.reason ?? "")) {
           yield* note(pr.url, ({ latest: _, ...state }) => ({
@@ -2040,7 +2046,7 @@ const review = workflow(
           }
           const why = got.reason as string;
           // One that ran out of time was stopped too, but not by the user.
-          if (why.includes("turn was stopped") && !why.includes("it was not done after")) return yield* stop("You stopped the reviewer.");
+          if (why.includes("turn was stopped") && !why.includes("it was not done after")) return yield* stop(STOPPED);
           if (/is disabled for project/.test(why)) {
             off.set(model.instanceId, why);
             continue;

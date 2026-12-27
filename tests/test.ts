@@ -1089,6 +1089,7 @@ const scenarios: any[] = [
     ["another project with the same repo", { id: "p2", title: "Two", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/ME/App" } }, null, true],
     ["a project whose own fork it is", { id: "p2", title: "Two", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/up/app", origin: { canonicalKey: "github.com/me/app" } } }, null, true],
     ["a project that works in the repo's folder too", { id: "p2", title: "Two", workspaceRoot: "/gone", trackedFolders: [{ path: "/gone" }, { path: path.join(F, "folder") }] }, "git@github-work:Me/app.git", true],
+    ["a project whose remote ends in .GIT", { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }, "https://github.com/me/app.GIT", true],
     ...["https://gitlab.com/me/app.git", "git@gitlab.com:me/app.git", "/repos/me/app", "https://github.com/x/me/app"].map((remote) => [`a project with ${remote}`, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }, remote, false] as const),
     ["a project with a repo of nearly that name", { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder"), repositoryIdentity: { canonicalKey: "github.com/me/app-two" } }, "https://github.com/me/app-two.git", false],
   ] as const).map(([name, project, remote, isOff]) => test(`Codex is off for ${name}: ${isOff ? "it isn't used" : "that changes nothing"}`, { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, project] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
@@ -1102,12 +1103,17 @@ const scenarios: any[] = [
     ["its settings", (at: string) => { fs.chmodSync(path.join(at, ".git/config"), 0); return () => fs.chmodSync(path.join(at, ".git/config"), 0o644); }],
     ["its .git folder, from a folder in it", (at: string) => { fs.chmodSync(path.join(at, ".git"), 0); return () => fs.chmodSync(path.join(at, ".git"), 0o755); }, "sub"],
     ["the repo that its worktree belongs to", (at: string) => { fs.renameSync(path.join(at, ".git"), path.join(F, "real")); fs.writeFileSync(path.join(at, ".git"), `gitdir: ${F}/gone`); return () => fs.writeFileSync(path.join(at, ".git"), `gitdir: ${F}/real`); }],
+    ["as its .git links to nowhere", (at: string) => { fs.renameSync(path.join(at, ".git"), path.join(F, "real")); fs.symlinkSync(path.join(F, "gone"), path.join(at, ".git")); return () => fs.renameSync(path.join(F, "real"), path.join(F, "gone")); }],
     ["which lost its HEAD", (at: string) => { fs.renameSync(path.join(at, ".git/HEAD"), path.join(F, "head")); return () => fs.renameSync(path.join(F, "head"), path.join(at, ".git/HEAD")); }],
     ["its HEAD, and it is in another repo", (at: string) => { execFileSync("git", ["init", "-q", F]); execFileSync("git", ["-C", F, "remote", "add", "origin", "https://github.com/me/other"]); fs.chmodSync(path.join(at, ".git/HEAD"), 0); return () => fs.chmodSync(path.join(at, ".git/HEAD"), 0o644); }],
   ] as const).map(([what, breaks, sub = ""]) => test(`git can't read a project's repo, ${what}: nothing is guessed, and it is tried again`, { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder", sub) }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     const at = path.join(F, "folder"); execFileSync("git", ["init", "-q", at]); fs.mkdirSync(path.join(at, "sub")); execFileSync("git", ["-C", at, "remote", "add", "origin", "https://github.com/me/app"]); const mend = breaks(at);
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w); mend(); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back(); return [...eq("no agents", none1, []), ...eq("then", models(w), ["review: gemini-4-neon"])];
   }))),
+  test("git can't read a project's repo until the review gives up: GitHub isn't told which folder that is", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    fs.mkdirSync(path.join(F, "folder")); fs.writeFileSync(path.join(F, "folder/.git"), `gitdir: ${F}/gone`); yield* pushes(w, wf); const [run] = runsOf();
+    return [...eq("status", run.status, "stopped"), ...has("T3 Code says which", run.detail, F), ...eq("check", checks().at(-1), "error: The review failed."), ...eq("on GitHub", hub().includes(F), false)];
+  }), (s) => s.replace("const FOREVER = GIVE_UP / (60 * MINUTE);", "const FOREVER = 1;")),
   test("there is a file where a project's folder was: that changes nothing", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     fs.writeFileSync(path.join(F, "folder"), ""); yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
   })),
