@@ -13,9 +13,11 @@
 // whole old file until no run of the old version is left.
 import { execFile } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve as fullPath } from "node:path";
+import { parseArgs } from "node:util";
 
 const { workflow, step, agent, ask, within, title, skip, stop, sleep } = T3;
 const { every, Tick, store, start, runs, cancel } = T3;
@@ -116,7 +118,15 @@ const KEEP_REVIEWS_DAYS = 30;
 const T3_PROTOCOL = 2;
 
 const HOME = homedir();
-const T3_HOME = join(HOME, ".t3");
+/**
+ * T3 Code's folder. Workflows run inside T3 Code's server, so this sees the `--base-dir` or T3CODE_HOME that it was started
+ * with, and reads them as T3 Code does.
+ */
+const T3_HOME = (() => {
+  const { values } = parseArgs({ args: process.argv.slice(2), options: { "base-dir": { type: "string" } }, strict: false });
+  const folder = String(values["base-dir"] ?? process.env.T3CODE_HOME ?? "").trim();
+  return folder === "" ? join(HOME, ".t3") : fullPath(folder.replace(/^~(?:$|[\\/])/, () => `${HOME}/`));
+})();
 /** Reviewers run in T3 Code's "No project", and read the PR from a checkout of its own. */
 const REVIEW_PROJECT = join(T3_HOME, "scratch");
 const CHECKOUTS = join(T3_HOME, "t3rabbit");
@@ -413,18 +423,32 @@ const NOBODY = String.raw`(?:runner|node|vscode|codespace|circleci|vagrant|jovya
 const literally = (words: string) => words.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 /** This computer's own home folder, which can be anywhere. */
 const MY_HOME = HOME;
+/** T3 Code's folder, which can be anywhere too. If it is a link, commands may say where that leads. */
+const MY_T3 = (() => {
+  try {
+    return [T3_HOME, realpathSync.native(T3_HOME)];
+  } catch {
+    return [T3_HOME];
+  }
+})();
 const isWindows = /^[a-z]:/i.test(MY_HOME);
 /** Between two folders. JSON can have it as "\/" and "\\". */
 const SLASH = String.raw`(?:\\?/)+`;
-/** That folder however it is written. On Windows the kind of slash and the case of letters make no difference. */
-const HOME_HERE = (() => {
-  const names = MY_HOME.split(/[\\/]+/).filter(Boolean).map(literally);
+/** A folder's name. A command can have a backslash before a space. */
+const folderName = (name: string) => literally(name).replaceAll(" ", String.raw`\\? `);
+/** A folder however it is written. On Windows the kind of slash and the case of letters make no difference. */
+const writtenAs = (folder: string) => {
+  const names = folder.split(/[\\/]+/).filter(Boolean).map(folderName);
   if (isWindows) return String.raw`(?:[\\/]{2,4}[?.][\\/]{1,2})?/?${names.join(String.raw`[\\/]+`).replace(/\p{L}/gu, (one) => `[${one.toUpperCase()}${one.toLowerCase()}]`)}(?![\w.-])`;
   // With none, it matches nothing.
-  return MY_HOME.startsWith("/") && names.length > 0 ? String.raw`${SLASH}${names.join(SLASH)}(?![\w.-])` : "(?!)";
-})();
+  return folder.startsWith("/") && names.length > 0 ? String.raw`${SLASH}${names.join(SLASH)}(?![\w.-])` : "(?!)";
+};
+/** The start of a path in one of those two. */
+const FOLDER_HERE = `(?:${[...MY_T3, MY_HOME].map(writtenAs).join("|")})`;
+/** What T3 Code's folder is called, on another computer too if it is where it usually is. */
+const T3_NAME = `(?:${[...new Set([".t3", ...MY_T3.map((folder) => basename(folder))])].map(folderName).join("|")})`;
 /** The checkout that a reviewer reads, from the folder that it runs in. */
-const checkoutHere = (slash: string) => String.raw`(?:(?:\.\.?${slash})+(?:\.t3${slash})?|\.t3${slash})t3rabbit${slash}runs${slash}[^\\/\s]+${slash}code${slash}`;
+const checkoutHere = (slash: string) => String.raw`(?:(?:\.\.?${slash})+(?:${T3_NAME}${slash})?|${T3_NAME}${slash})t3rabbit${slash}runs${slash}[^\\/\s]+${slash}code${slash}`;
 /** An address on the web, which can look like it has a path of a computer. It ends where it really has one. */
 const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]))[^\s<>"'\x60),;|\]])*`;
 /** How a path of a Mac or Linux computer starts, up to the first name that can be anybody's. */
@@ -432,7 +456,7 @@ const UNIX = [
   // Someone's home folder. With `<name>` or `$USER` it is nobody's.
   String.raw`${SLASH}(?:(?:private|usr|var|export|nfs|data|mnt)${SLASH})?(?:Users|home)${SLASH}(?![<$%{*[.\s])(?=\S)`,
   String.raw`${SLASH}[a-z]${SLASH}[Uu]sers${SLASH}(?=\S)`,
-  ...(isWindows ? [] : [String.raw`${HOME_HERE}(?:${SLASH})?`]),
+  ...(isWindows ? [] : [String.raw`${FOLDER_HERE}(?:${SLASH})?`]),
   checkoutHere(SLASH),
   // A folder that another computer shares.
   String.raw`file://[\w.-]+/(?=\S)`,
@@ -443,7 +467,7 @@ const UNIX = [
 ].join("|");
 /** The same for Windows: a drive, a computer in the network, or a variable. */
 const WINDOWS = [
-  ...(isWindows ? [String.raw`${HOME_HERE}[\\/]*`] : []),
+  ...(isWindows ? [String.raw`${FOLDER_HERE}[\\/]*`] : []),
   checkoutHere(String.raw`[\\/]+`),
   String.raw`(?:\\{2,4}[?.]\\{1,2})?/?(?:[A-Z]:(?:\\{1,2}(?=\w[\w .\\-])|/(?=[\w.]))|[a-z]:\\{1,2}(?=\w[\w .\\-])|[a-z]:/(?=[Uu]sers/))`,
   String.raw`\\\\[\w.$-]{2,}\\(?!\\)(?=\w\w)|\\{4}[\w.$-]{2,}\\\\(?=\w\w)`,
@@ -479,15 +503,15 @@ const REST = {
 };
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
 /**
- * One in someone's home folder. What follows is what it has there, if anything. One like "~/.config/x" is nobody's, as
+ * One in someone's home folder, or in T3 Code's here. What follows is what it has there, if anything. One like "~/.config/x" is nobody's, as
  * it is where a program has its files on any computer.
  */
 const SOMEONES = new RegExp(
-  String.raw`^(?:file://[\w.-]*(?=/)|[a-z][\w+.-]{0,30}:/{0,3}(?:file(?=/))?)?(?:${HOME_HERE}|~[\w.-]+|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)(?=[\\/]+[^.\\/])|(?:[\\/]+(?:private|usr|var|export|nfs|data|(?:(?:mnt|cygdrive)[\\/]+)?[a-z]|mnt)|[\\/?.]*[A-Za-z]:|\\{2,}[\w.$-]+\\+[\w.$-]+)?[\\/]+(?:Users|users|home)[\\/]+(?!${NOBODY})[^\\/]+)[\\/]*(.*)$`,
+  String.raw`^(?:file://[\w.-]*(?=/)|[a-z][\w+.-]{0,30}:/{0,3}(?:file(?=/))?)?(?:${FOLDER_HERE}|~[\w.-]+|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)(?=[\\/]+[^.\\/])|(?:[\\/]+(?:private|usr|var|export|nfs|data|(?:(?:mnt|cygdrive)[\\/]+)?[a-z]|mnt)|[\\/?.]*[A-Za-z]:|\\{2,}[\w.$-]+\\+[\w.$-]+)?[\\/]+(?:Users|users|home)[\\/]+(?!${NOBODY})[^\\/]+)[\\/]*(.*)$`,
   "s",
 );
 /** One in a checkout that a reviewer reads, on any computer. */
-const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]\.t3[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+code(?:[\\/]+|$)|^${checkoutHere(String.raw`[\\/]+`)})(.*)$`, "s");
+const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]${T3_NAME}[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+code(?:[\\/]+|$)|^${checkoutHere(String.raw`[\\/]+`)})(.*)$`, "s");
 /** A file's name, as opposed to a folder's. "acme.com" is more likely the folder of a client. */
 const isFile = (name: string, folder: string) =>
   /^s?bin$/.test(folder) ||
