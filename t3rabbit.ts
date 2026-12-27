@@ -261,6 +261,8 @@ const State = Schema.Struct({
   asks: Schema.optional(Schema.Array(Ask)),
   /** When someone last asked for a review, on a PR that is only known for that. Nobody looks at it in between. */
   onlyAsked: Schema.optional(Schema.Number),
+  /** Where the last messages went: of which review, and for which thread that asked, or null for the one that has the PR. */
+  told: Schema.optional(Schema.Array(Schema.Struct({ about: Schema.String, for: Schema.NullOr(Schema.String), threadId: Schema.String, environment: Schema.optional(Schema.String) }))),
   /** Whether it is the user's own in a repo that REVIEW leaves out, and gets reviews since they asked for one. */
   isFollowed: Schema.optional(Schema.Boolean),
   /** A newer commit that waits for its review. */
@@ -4926,10 +4928,18 @@ const look = Effect.fn(function* () {
     const author = asker ?? owner;
     const to = author?.threadId ?? null;
     /** Two that asked can be for the same thread by now, as when one moved or is the helper of the other. That gets just one. */
+    const told = message.others?.length ? (Option.getOrUndefined(yield* stateOf(url).get)?.told ?? []).filter(({ about }) => about === message.about) : [];
     const isToo = (message.others ?? []).some((one) => {
-      const other = (one === null ? null : all.nowAt(one)) ?? owner;
+      const isLeft = untold.some((other) => other.url === url && other.message.about === message.about && (other.message.to ?? null) === one);
+      // What became of that thread since doesn't matter if it got its own. If the user said no to that, it went nowhere.
+      const went = told.findLast((other) => other.for === one);
+      if (went === undefined && !isLeft) return false;
+      const other = went ?? (one === null ? null : all.nowAt(one)) ?? owner;
       return other?.threadId === author?.threadId && other?.environment === author?.environment;
     });
+    /** Notes which thread gets it. */
+    const goesTo = ({ threadId, environment }: Omit<Author, "model">) =>
+      note(url, (last) => ({ ...last, told: [...(last.told ?? []).slice(-9), { about: message.about, for: message.to ?? null, threadId, ...(environment === undefined ? {} : { environment }) }] }));
     if (isToo) {
       yield* forget;
       continue;
@@ -4983,7 +4993,7 @@ const look = Effect.fn(function* () {
               ? untoldOf(url, message).update((last) => (Option.isSome(last) && last.value.about !== message.about ? last.value : undefined))
               : // Its model is read from the thread itself.
                 Effect.andThen(
-                  note(url, (last) => ({ ...last, author: { threadId, model: "" } })),
+                  Effect.andThen(goesTo({ threadId }), note(url, (last) => ({ ...last, author: { threadId, model: "" } }))),
                   change({ sent: { threadId, arrived: true }, ...(message.allowed === undefined ? {} : { allowed: { to: threadId } }) }),
                 ),
           onFailure: (error) => {
@@ -5009,6 +5019,7 @@ const look = Effect.fn(function* () {
     }
     const { failed: _, ...rest } = its;
     const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
+    yield* goesTo(author);
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key: `${url}@${message.about}/${message.tries}${suffixOf(message)}`, subject: url });
     yield* forget;
     // One that only hears of it doesn't have the PR.

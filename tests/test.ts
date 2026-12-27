@@ -503,6 +503,11 @@ const scenarios: any[] = [
     yield* on(w, wf); yield* asksFor(w, wf, url, "T-boss"); yield* asksFor(w, wf, url, "T-help"); yield* go(w, wf); const once = mayIt(); yield* allow(w, wf); yield* go(w, wf); yield* allow(w, wf); yield* go(w, wf);
     return [...eq("asked", [once, mayIt()], [["waiting"], ["completed"]]), ...eq("told", turns(w), isGone ? [] : ["tell@T-boss"]), ...eq("opened", opened().length, isGone ? 1 : 0), ...eq("left", stored("t3rabbit/untold").length, isGone ? 1 : 0)];
   }))),
+  ...["Send it", "Don't"].map((choice) => test(`two threads ask for a review of someone else's PR, and the first is archived after the user says "${choice}" to it: the other, which has the PR, still gets its own once`, { ...FOREIGN, threads: [ASKER, thread()] }, () => ({ tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* asksFor(w, wf, url, "T-asks"); yield* asksFor(w, wf, url, "T-author"); yield* go(w, wf); const once = mayIt(), [one] = runsOf("t3rabbit-permission").filter((r: any) => r.key.endsWith(" T-asks"));
+    yield* wf.signal({ runId: one!.id, wait: "may it?" }, { choice }, { id: `m${++k}` }); yield* w.reaches(wf, one!.id, ...ENDS); yield* go(w, wf, 2); const first1 = turns(w); edit((s) => { s.threads[0].archived = true; }); yield* go(w, wf, 2); yield* allow(w, wf); yield* go(w, wf, 3);
+    return [...eq("asked", [once, mayIt()], [["waiting", "waiting"], ["completed", "completed"]]), ...eq("first", first1, choice === "Don't" ? [] : ["tell@T-asks"]), ...eq("told", turns(w), [...first1, "tell@T-author"]), ...eq("left", stored("t3rabbit/untold"), [])];
+  }))),
   test("the thread that has the PR asks too, after another one did: both hear of it, and one makes the changes", { threads: [thread(), ASKER], hold: true }, () => ({ review: { ...rev2([A]), held: () => read().hold === true }, tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); yield* asksFor(w, wf, url, "T-asks"); yield* tick2(w, wf); yield* until(() => w.turns.length > 0); yield* asksFor(w, wf, url, "T-author"); yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
     return [...eq("turns", turns(w).sort(), ["review", "tell@T-asks", "tell@T-author"]), ...eq("makes the changes", w.turns.filter((t: any) => t.prompt.includes(FIX)).map((t: any) => t.thread), ["T-asks"])];
