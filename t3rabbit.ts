@@ -237,7 +237,7 @@ const State = Schema.Struct({
   full: Schema.optional(Schema.String),
   /** Whether someone who wasn't trusted then has pushed to it, or GitHub couldn't say who did. That is still in there, so this stays. */
   strangers: Schema.optional(Schema.Boolean),
-  /** Since when GitHub can't tell for a commit whether all who pushed are trusted, by the first full review that ended for that. */
+  /** Since when GitHub can't tell for a commit whether its people are trusted, by the first full review that ended for that. */
   unsure: Schema.optional(Schema.Struct({ sha: Schema.String, since: Schema.Number })),
   /** When the reviewer that can only read was last started. */
   readOnly: Schema.optional(Schema.Array(Schema.Number)),
@@ -1151,16 +1151,18 @@ const whyNot = Effect.fn(function* (pr: Reviewing, now: PrNow) {
   const by = yield* reviewerBySettings(now.opener, pr.repo, now.permission, true);
   const { full, strangers } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
   const taint = note(pr.url, (state) => ({ ...state, strangers: true }));
+  // If GitHub can't tell just now, the watcher waits for that a little, and then has the other reviewer do it.
+  const noteUnsure = note(pr.url, (state) => (state.unsure?.sha === pr.sha ? state : { ...state, unsure: { sha: pr.sha, since: Date.now() } }));
   // The watcher may not have seen a newer push yet, and their access can be back by the time it does.
   if (!strangers && [pr.sha, now.sha].some((sha) => isByStranger(by, sha, full))) yield* taint;
   if (by.gets === null) return yield* Effect.fail(new Error(`GitHub can't tell just now whether ${now.opener.name} can push to ${pr.repo}.`));
   if (by.gets === "none") return OFF_LIST;
   if (pr.reviewer === "full") {
+    if (by.trusted === null) yield* noteUnsure;
     if (by.gets === "readOnly" || strangers) return NOT_TRUSTED;
     const pushed = yield* whoPushed(now.opener, now.head, pr.sha, full, pr.repo, now.permission, true);
     if (pushed === "strangers" || pushed === "unknown") yield* taint;
-    // If GitHub can't tell just now, the watcher waits for that a little, and then has the other reviewer do it.
-    if (pushed === "unsure") yield* note(pr.url, (state) => (state.unsure?.sha === pr.sha ? state : { ...state, unsure: { sha: pr.sha, since: Date.now() } }));
+    if (pushed === "unsure") yield* noteUnsure;
     if (pushed !== "trusted") return NOT_TRUSTED;
   }
   return whatChanged(pr, now) || (now.sha === pr.sha ? "" : REPLACED);
@@ -3067,6 +3069,8 @@ const review = workflow(
         yield* disk(() => rm(runFolder(end.id), { recursive: true, force: true }));
         yield* disk(() => rm(privateFolder(end.id), { recursive: true, force: true }));
         yield* Effect.ignore(git(repoFolder(pr.repo), ["worktree", "prune"]));
+        // GitHub could tell all along.
+        if (end.outcome === "completed" && pr.reviewer === "full") yield* note(pr.url, ({ unsure: _, ...state }) => state);
         if (end.outcome === "completed" || end.reason === LATER) return;
         // It never got to say how it went. One of a commit that is replaced says so on that one.
         const why = REASONS.find((reason) => reason === end.reason) ?? (end.outcome === "cancelled" ? "The review was cancelled." : "The review failed.");
@@ -3461,8 +3465,10 @@ const review = workflow(
       );
     });
     const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
-      // After the line that says who it is from.
-      const message = cutTo(onlyReads ? says.replace("\n\n", () => `\n\n${CAREFUL}\n\n`) : says, MESSAGE_ROOM);
+      // Its id comes first, as only that tells it from what an earlier review said. See `hasMessage`.
+      const itsId = `> **${NAME}** · Review \`${run.id}\``;
+      const careful = says.replace(`> **${NAME}**`, () => itsId).replace("\n\n", () => `\n\n${CAREFUL}\n\n`);
+      const message = cutTo(onlyReads ? careful : says, MESSAGE_ROOM);
       // The user only said yes to what they saw, so the reminder has nothing that was cut off here.
       const comments = more.comments.filter(({ item }) => message.includes(item));
       return step(
@@ -4321,9 +4327,13 @@ const look = Effect.fn(function* () {
     const who = gets === "readOnly" || state?.strangers ? null : yield* Effect.orElseSucceed(whoPushed(opener, head, pr.sha, state?.full, pr.repo, permission), () => "down" as const);
     if (who === "strangers" || who === "unknown") yield* change(pr.url, { strangers: true });
     // GitHub can say yes here and fail each time a review asks again. So that only goes on for as long, however often it starts.
-    const isUnsure = state?.unsure?.sha === pr.sha && state.full !== pr.sha && now - state.unsure.since >= PUSHER_WAIT;
+    const isUnsure = state?.unsure?.sha === pr.sha && now - state.unsure.since >= PUSHER_WAIT;
     const reviewer: Reviewer | null =
-      who === "trusted" ? isUnsure ? "readOnly" : "full" : who === "down" || (who === "unsure" && isPushed && now - since < PUSHER_WAIT) ? null : "readOnly";
+      who === "down" ? null
+      : isUnsure ? "readOnly"
+      : who === "trusted" ? "full"
+      : who === "unsure" && isPushed && now - since < PUSHER_WAIT ? null
+      : "readOnly";
     const isSpent = reviewer === "readOnly" && startsOf(state).length >= READ_ONLY_A_DAY;
     if (isPushed) {
       const run = yield* reviewOf(pr.url);
@@ -4480,10 +4490,10 @@ const look = Effect.fn(function* () {
     if (all.isOff(author)) continue;
     let its = message;
     if (isBarred) {
-      // It can be the new one that the user said yes to, if T3 Code never said that it was opened. Another one can have the same title.
-      const isIt = message.opened !== undefined && message.allowed?.to === null ? yield* Effect.option(hasMessage(author, message.message, message.since)) : Option.some(false);
-      if (Option.isNone(isIt)) continue;
-      if (!isIt.value) {
+      // It can be the new one that the user said yes to, if T3 Code never said that it was opened. Another one can have the
+      // same title, but not the id of this review. New ones are only opened here, not on other devices.
+      const canBe = message.opened !== undefined && message.allowed?.to === null && author.environment === undefined;
+      if (!canBe || !(yield* Effect.orElseSucceed(hasMessage(author, message.message, message.since), () => false))) {
         yield* askFirst();
         continue;
       }

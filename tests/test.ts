@@ -1058,6 +1058,13 @@ const scenarios: any[] = [
     test(`GitHub can't say any more, once the review starts, whether someone who pushed is on the team, and ${what}`, { threads: [], can: { mona: [...can] }, reads: { codex: { points: [] } } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
       yield* on(w, wf); yield* settled(w, wf, 0, "mona"); for (const minutes of [7.2, 10, 13, 20]) { const back = later(minutes * 60_000); yield* go(w, wf, 2); back(); } return eq("reviews", [turns(w), tools2().length], want);
     }), TEAM)),
+  ...([["yes between, but fails for each review: the one that can only read does it", [...Array.from({ length: 12 }, (_, i) => (i % 2 ? null : "write")), "write"], [[], 1]], ["yes a moment later: the full one does it", ["write", null, "write"], [["review"], 0]]] as const).map(([what, can, want]) =>
+    test(`GitHub can't say any more, once the review starts, whether who opened the PR is on the team, and says ${what}`, { ...THEIRS, can: { octocat: [...can] }, reads: { codex: { points: [] } } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+      yield* on(w, wf); yield* settled(w, wf); for (const minutes of [7.2, 10, 13, 20]) { const back = later(minutes * 60_000); yield* go(w, wf, 2); back(); } return eq("reviews", [turns(w), tools2().length], want);
+    }), READS)),
+  test("GitHub couldn't say for a moment whether who opened the PR is on the team, and the full one did it: that one also answers a later reply", { ...THEIRS, can: { octocat: ["write", null, "write"] }, reads: { codex: { points: [] } } }, () => ({ review: rev2([A]), replies: { output: { rulings: { E1: { is: "left open", reason: "So." } } } } }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* settled(w, wf); let back = later(7.2 * 60_000); yield* go(w, wf, 2); back(); reply(0, "Why?", { by: "octocat" }); back = later(20 * 60_000); yield* go(w, wf, 2); back(); return eq("reviews", [turns(w), tools2().length], [["review", "replies"], 0]);
+  }), READS),
   test("GitHub can't say whether someone who pushed is on the team: it waits a little, and then the one that can only read does it", { threads: [], can: {}, reads: { codex: { points: [] } } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); const was = pr().sha, sha = push(); edit((s) => { s.prs[0].activity = [{ by: "mona", before: was, after: sha }, { type: "branch_creation", by: "me", after: was }]; }); yield* tick2(w, wf); let back = later(61_000); yield* go(w, wf, 2); back(); const early = tools2().length; back = later(6 * 60_000); yield* go(w, wf); back(); edit((s) => { s.can = { mona: "write" }; }); yield* settled(w, wf, 20, "me");
     return [...eq("early", early, 0), ...eq("then", [turns(w), tools2().length], [["review"], 1])];
@@ -1122,6 +1129,14 @@ const scenarios: any[] = [
     yield* on(w, wf); yield* settled(w, wf); let back = later(20 * 60_000); yield* go(w, wf, 2); yield* allow(w, wf); yield* go(w, wf, 2); const tried = opened().length; edit((s) => { s.threads.push(thread({ threadId: "T-other", title: "Fix 1 finding: me/app#7", pullRequests: [] })); }); back(); back = later(40 * 60_000); yield* go(w, wf, 2); const then = [mayIt(), said(w)]; yield* allow(w, wf); yield* go(w, wf, 2); back();
     return [...eq("tried", tried, 1), ...eq("then", then, [["completed", "waiting"], []]), ...eq("after another yes", turns(w), ["tell@T-other"])];
   }), READS),
+  ...(["queue", "messages"] as const).map((where) =>
+    test(`a new thread that the user said yes to can't be opened, and another one has an older message in its ${where} that starts the same: the user is asked again`, { threads: [], starts: ["refused"], pr: { by: "dependabot[bot]" }, reads: { codex: { points: [A] } } }, () => ({ tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
+      yield* on(w, wf); yield* settled(w, wf); let back = later(20 * 60_000); yield* go(w, wf, 2); yield* allow(w, wf); yield* go(w, wf, 2); const [{ message, about }] = stored("t3rabbit/untold");
+      // The same up to what was found, but for the id.
+      const old = message.replace(about, "x".repeat(about.length)).replace(A.problem, "Something else."), isSame = message.slice(0, 500).replace(about, "") === old.slice(0, 500).replace(/x{9,}/, "");
+      edit((s) => { s.threads.push(thread({ threadId: "T-other", title: "Fix 1 finding: me/app#7", pullRequests: [] })); if (where === "queue") s.queue = { "T-other": [["q1", old]] }; else s.items = [{ type: "user_message", text: old, updatedAt: new Date(Date.now()).toISOString() }]; }); back(); back = later(40 * 60_000); yield* go(w, wf, 2); back();
+      return [...eq("starts the same", [isSame, old === message], [true, false]), ...eq("asked", mayIt(), ["completed", "waiting"]), ...eq("told", w.turns.filter((t: any) => t.prompt.includes(A.problem)).length, 0)];
+    }), READS)),
   test("the new thread that the user said yes to was opened, but T3 Code never said so: there is only one, and one question", { threads: [], starts: ["lost"], pr: { by: "dependabot[bot]" }, reads: { codex: { points: [A] } } }, () => ({ remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); yield* settled(w, wf); let back = later(20 * 60_000); yield* go(w, wf, 2); yield* allow(w, wf); yield* go(w, wf, 2); back(); back = later(40 * 60_000); yield* go(w, wf, 3); back(); return [...eq("opened", opened().length, 1), ...eq("asked", mayIt(), ["completed"]), ...eq("turns", turns(w), ["remind@T-new1"])];
   }), READS),
