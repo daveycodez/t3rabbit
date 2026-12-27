@@ -662,6 +662,12 @@ const scenarios: any[] = [
   ...([["omlx/qwen4", "OMLX/qwen4-35b", ["openrouter/qwen4-90b", "openrouter/omlx/qwen4-90b", "cloud-omlx/qwen4-90b", "openrouter/omlx-qwen4-90b", "omlx-qwen4-90b"]], ["anthropic/claude-opus", "anthropic/claude-opus-5-5", ["openrouter/anthropic/claude-opus-5-6"]]] as const).map(([name, own, others]) => test(`a list can name what is before the slash too: ${name}`, { providers: [{ ...OPENCODE, models: [...others, own].map((id) => ({ id })) }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); const first = models(w); edit((s) => { s.providers[0].models.pop(); }); push(); yield* go(w, wf); return [...eq("models", first, [`review: ${own}`]), ...eq("without it", models(w).length, 1), ...eq("status", runsOf().at(-1).status, "stopped")];
   }), listed(`"${name}@opencode"`))),
+  ...([
+    ["another one with the same name, from elsewhere, reviews", "omlx/qwen4-35b", ["omlx/qwen4", "openrouter/qwen/qwen4-coder"], ["openrouter/qwen/qwen4-coder-90b", "omlx/qwen4-35b"]],
+    ["that one on another provider comes last too", "claude-opus-5-6", ["anthropic/claude-opus", "omlx/qwen4"], ["omlx/qwen4-35b", "anthropic/claude-opus-5-5"]],
+  ] as const).map(([name, wrote, names, [other, own]]) => test(`${wrote} wrote the PR: ${name}`, { providers: [{ ...OPENCODE, models: [{ id: own }, { id: other }] }], threads: [thread({ model: wrote })] }, () => ({ review: (t: any) => t.model.model === other ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), [`review: ${other}`, `review 2: ${own}`]);
+  }), listed(names.map((one) => `"${one}@opencode"`).join(", ")))),
   ...([["opus", CLAUDE, "claude-opus-5-6", CODEX, ["claude-opus-5-7", "opus-5-7"]], ["astra", CODEX, "gpt-6.3-astra", CLAUDE, ["gpt-6.4-astra", "astra"]], ["neon", ANTIGRAVITY, "gemini-4-neon", CLAUDE, ["gemini-5-neon"]]] as const).map(([name, maker, own, other, ids]) => test(`${name} on ${other.displayName}, which doesn't make it, is only used if the list says so`, { providers: [{ ...other, models: [...ids, "qwen4-35b"].map((id) => ({ id })) }, maker] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); const first = models(w); edit((s) => { s.providers[1].constraints = SIGNED_OUT; }); push(); yield* go(w, wf); return [...eq("models", first, [`review: ${own}`]), ...eq("signed out", models(w).length, 1), ...eq("status", runsOf().at(-1).status, "stopped")];
   }), listed(`"${name}", "qwen4"`))),

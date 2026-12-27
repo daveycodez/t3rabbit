@@ -1215,8 +1215,10 @@ const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
         return found;
       });
     }
+    /** One without a "/" may be the same model on its maker's own provider. */
+    const isSame = (name: string, one: string) => isNamed(name, one) && (!one.includes("/") || isFrom(name, one));
     const place = ([best]: ReadonlyArray<Model>) =>
-      last.findLastIndex((one) => entries.some(({ name }) => isNamed(name, one) && isNamed(name, best!.model)));
+      last.findLastIndex((one) => entries.some(({ name }) => isSame(name, one) && isNamed(name, best!.model) && isFrom(name, best!.model)));
     return { ...found, models: found.models.toSorted((a, b) => place(a) - place(b)) };
   });
 const Able = Schema.Struct({ models: Schema.Array(Schema.Array(Model)), unsure: Schema.NullOr(Schema.String), none: Schema.Boolean });
