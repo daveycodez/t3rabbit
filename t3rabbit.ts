@@ -1193,22 +1193,32 @@ const whatChanged = (pr: Pr, now: PrNow) =>
   now.repo.toLowerCase() !== pr.repo.toLowerCase() ? MOVED
   : now.isPrivate !== pr.isPrivate || postsOn(now.permission, now.repo) !== pr.posts ? CHANGED
   : "";
+/** Why nothing is posted on a PR any more, in words that can be on its check, or nothing. */
+const whyOff = (pr: Pr, now: PrNow) => (whatChanged(pr, now) === MOVED ? MOVED : postsOn(now.permission, now.repo) ? "" : NOT_POSTED);
 /** A PR with the reviewer that its review has. */
 type Reviewing = Pr & { readonly reviewer: Reviewer };
+/**
+ * Which reviewer a PR gets now, asked afresh. It fails if GitHub can't tell. If its opener isn't trusted just now, that is
+ * noted for good, as the watcher may not have seen a newer push yet, and their access can be back by the time it does.
+ */
+const askWhoGets = Effect.fn(function* (pr: Pr, now: PrNow) {
+  const by = yield* reviewerBySettings(now.opener, pr.repo, now.permission, true);
+  const { full, strangers } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
+  if (!strangers && [pr.sha, now.sha].some((sha) => isByStranger(by, sha, full))) yield* note(pr.url, (state) => ({ ...state, strangers: true }));
+  if (by.gets === null) return yield* Effect.fail(new Error(`GitHub can't tell just now whether ${now.opener.name} can push to ${pr.repo}.`));
+  return by;
+});
 /**
  * Why a commit isn't to be reviewed any more, or nothing. Asks afresh who may get one, as the reviewer can run commands,
  * and fails if GitHub can't tell. So the review pauses then, and asks again later.
  */
 const whyNot = Effect.fn(function* (pr: Reviewing, now: PrNow) {
   if (!now.open) return CLOSED;
-  const by = yield* reviewerBySettings(now.opener, pr.repo, now.permission, true);
   const { full, strangers } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
+  const by = yield* askWhoGets(pr, now);
   const taint = note(pr.url, (state) => ({ ...state, strangers: true }));
   // If GitHub can't tell just now, the watcher waits for that a little, and then has the other reviewer do it.
   const noteUnsure = note(pr.url, (state) => (state.unsure?.sha === pr.sha ? state : { ...state, unsure: { sha: pr.sha, since: Date.now() } }));
-  // The watcher may not have seen a newer push yet, and their access can be back by the time it does.
-  if (!strangers && [pr.sha, now.sha].some((sha) => isByStranger(by, sha, full))) yield* taint;
-  if (by.gets === null) return yield* Effect.fail(new Error(`GitHub can't tell just now whether ${now.opener.name} can push to ${pr.repo}.`));
   if (by.gets === "none") return OFF_LIST;
   if (pr.reviewer === "full") {
     if (by.trusted === null) yield* noteUnsure;
@@ -1934,18 +1944,24 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       // A review from before can have more in it than may be told now.
       const link = changed ? pr.url : status.link;
       const last = checkOf(check, says, link);
-      const put = Effect.map(Effect.option(putCheck({ ...pr, sha: status.sha }, check, says, link)), (went) => pr.checks && Option.isSome(went));
+      const put = (...[is, says, link]: [typeof check, string, string]) => Effect.map(Effect.option(putCheck({ ...pr, sha: status.sha }, is, says, link)), (went) => pr.checks && Option.isSome(went));
       const lacksCheck = Effect.fail(new Error("GitHub didn't take the check."));
+      const isPending = status.check?.startsWith("pending") === true;
       if (!isAllowed) {
         // Nothing is posted there any more. Only a check from before doesn't stay pending, and tells nothing of the review.
-        const isLeft = check !== "pending" && status.check?.startsWith("pending") === true;
-        if (isLeft && !(yield* put)) return yield* lacksCheck;
-        return yield* stopShowing(pr.url, isLeft ? { check: last } : {});
+        // One that waits for a security review has that said instead, as it won't show here.
+        const off = check === "pending" && status.is === "reviewed" ? whyOff(pr, now) || OFF_LIST : "";
+        const end = off === "" ? ([check, says, link] as const) : (["error", off, pr.url] as const);
+        const isLeft = isPending && end[0] !== "pending";
+        if (isLeft && !(yield* put(...end))) return yield* lacksCheck;
+        return yield* stopShowing(pr.url, isLeft ? { check: checkOf(...end) } : {});
       }
       // It doesn't wait for the comment, which some repos don't take. GitHub keeps every check, so none is written twice.
-      const isPut = status.check !== last && (yield* put);
+      // Once its opener gets no reviews, only one that is pending still has to change.
+      const isFine = status.check === last || (!gets && !isPending);
+      const isPut = !isFine && (yield* put(check, says, link));
       // Where the user can't put one, only one from before is still to be changed, once they can again.
-      const isUp = isPut || status.check === last || (!pr.checks && status.check === undefined);
+      const isUp = isPut || isFine || (!pr.checks && status.check === undefined);
       if (isPut) {
         // If another one showed something else meanwhile, this can have been the later one. Then it is shown again.
         yield* note(pr.url, ({ status: its, ...state }) => {
@@ -1967,21 +1983,24 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
   yield* Effect.catch(Effect.retry(show, { times: 2 }), () =>
     note(pr.url, ({ status, ...state }) => {
       if (status === undefined) return state;
-      const { seen: _, ...rest } = status;
+      // What was `seen` stays, as that tells whether this was ever shown.
       const tries = (status.failed?.tries ?? 0) + 1;
-      return { ...state, status: { ...rest, failed: { tries, notBefore: retryAt(tries) } } };
+      return { ...state, status: { ...status, failed: { tries, notBefore: retryAt(tries) } } };
     }),
   );
 });
 /**
  * Says why a commit gets no review, or no more of it: on the commit, and in the PR's comment if that goes by this commit or
- * `run`. A security review that comes after the rest may not have got as far as to put itself there. It is still owed then.
+ * `run`. A security review that comes after the rest may not have got as far as to put itself there. It is still owed then, or
+ * the check waits for it.
  */
 const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, why: string, run?: string) {
   let isIts = false;
   yield* setStatus(pr.url, (last, { owed }) => {
-    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && owed?.sha === pr.sha))));
-    return isIts ? { ...last!, sha: pr.sha, is: "ended", why } : last;
+    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && (owed?.sha === pr.sha || last.check?.startsWith("pending") === true)))));
+    // What it said first is why. That it can't run just now is no end yet.
+    const isSaid = last?.is === "ended" && last.run === run && last.why !== CANT_RUN;
+    return isIts && !isSaid ? { ...last!, sha: pr.sha, is: "ended", why } : last;
   });
   yield* isIts ? showStatus(pr) : endCheck(pr, why);
 });
@@ -3803,14 +3822,15 @@ const review = workflow(
         "show how it went",
         { returns: Schema.Struct({ counts: Schema.String, forAgent: Schema.Array(Comment), forMe: Schema.Array(Schema.Struct({ title: Schema.String, url: Schema.String })) }) },
         Effect.gen(function* () {
+          // This can have been paused for days, and its opener may get no reviews any more. That needs nothing of what follows.
+          const now = yield* prNow(pr.url);
+          const gets = !pr.shows || (yield* askWhoGets(pr, now)).gets !== "none";
+          if (!gets) yield* showEnd(pr, OFF_LIST, run.id);
           const found = pr.posts ? yield* readComments(pr) : NOTHING_ON_PR;
           const { comments } = found;
-          // This can have been paused for days, and its opener may get no reviews any more.
-          const now = yield* prNow(pr.url);
-          const gets = !pr.shows || getsAny(yield* reviewerBySettings(now.opener, now.repo, now.permission, true));
-          if (gets === null) return yield* Effect.fail(new Error(`GitHub can't tell just now whether ${now.opener.name} can push to ${now.repo}.`));
-          if (!gets) yield* showEnd(pr, OFF_LIST, run.id);
-          else if (pr.shows) {
+          if (!gets) {
+            // It says so already.
+          } else if (pr.shows) {
             yield* setStatus(pr.url, (last) => {
               if (last === undefined && pr.of === "replies") return undefined;
               const { why: _, ...rest } = last ?? { by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate };
@@ -3823,7 +3843,8 @@ const review = workflow(
           else if (pr.shows && gets) {
             // Someone replied to a comment of long ago, and nothing is known of any review since.
             const { check, says } = statusSays(pr, state, { sha: pr.sha, is: "reviewed", by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate, onlyReads }, found, whatChanged(pr, now) !== "");
-            yield* endCheck(pr, says, check);
+            const off = check === "pending" ? whyOff(pr, now) : "";
+            yield* off === "" ? endCheck(pr, says, check) : endCheck(pr, off);
           } else if (!pr.shows && pr.of !== "replies") {
             // It could be posted when GitHub was told that it is to come.
             yield* showEnd(pr, NOT_POSTED, run.id);
@@ -4580,21 +4601,32 @@ const resolvedOn = Effect.fn(function* (prs: ReadonlyArray<Pr>) {
 });
 /** A PR that GitHub doesn't list any more, as it is now, and who opened it. Nothing is posted if its repo got another name. */
 const unlisted = Effect.fn(function* (url: string) {
-  const { repo, permission, isPrivate, sha, opener } = yield* prNow(url);
+  const { repo, permission, isPrivate, sha, opener, open: isOpen } = yield* prNow(url);
   const posts = repo.toLowerCase() === repoOf(url).toLowerCase() && postsOn(permission, repo);
   const by = opener.isUser || opener.isBot ? {} : { by: opener.name };
   const pr: Pr = { url, sha, repo, number: Number(url.split("/")[6]), title: "", ...by, posts, checks: posts && isPusher(permission), isPrivate };
-  return { pr, bySettings: reviewerBySettings(opener, repo, permission) };
+  return { pr, isOpen, isOn: true, bySettings: reviewerBySettings(opener, repo, permission) };
 });
 /** Ends the checks of commits whose review ended before it had a status, where that didn't get to GitHub. */
-const refreshPending = Effect.fn(function* (open: ReadonlyMap<string, { readonly pr: Pr }>) {
+const refreshPending = Effect.fn(function* (open: ReadonlyMap<string, { readonly pr: Pr; readonly isOn: boolean; readonly bySettings: Effect.Effect<BySettings, Error> }>) {
   for (const { key, value } of yield* store.entries(PRS, State)) {
     const url = key.slice(PRS.length);
     const left = (value.pending ?? []).filter(({ sha, next, notBefore }) => next !== undefined && notBefore <= Date.now() && sha !== value.next?.sha);
     if (left.length === 0 || (yield* reviewOf(url))) continue;
-    const at = open.get(url) ?? Option.getOrUndefined(yield* Effect.option(unlisted(url)));
+    const listed = open.get(url);
+    const at = listed === undefined ? Option.getOrUndefined(yield* Effect.option(unlisted(url))) : { ...listed, isOpen: true };
     if (at === undefined) continue;
-    for (const { sha, next } of left) yield* endCheck({ ...at.pr, sha }, next!.says, next!.is);
+    for (const { sha, next } of left) {
+      if (next!.is !== "pending") {
+        yield* endCheck({ ...at.pr, sha }, next!.says, next!.is);
+        continue;
+      }
+      // A security review was still to come then. It may not be any more.
+      const gets = at.isOn && getsAny(yield* at.bySettings);
+      if (gets === null) continue;
+      const off = !at.isOpen ? CLOSED : !gets ? OFF_LIST : !at.pr.posts ? NOT_POSTED : value.owed?.sha !== sha ? NOT_SECURED : "";
+      yield* off === "" ? endCheck({ ...at.pr, sha }, next!.says, "pending") : endCheck({ ...at.pr, sha }, off);
+    }
   }
 });
 /**
@@ -4605,7 +4637,7 @@ const refreshPending = Effect.fn(function* (open: ReadonlyMap<string, { readonly
 const refreshStatuses = Effect.fn(function* (open: ReadonlyMap<string, Effect.Success<ReturnType<typeof openPrs>>["prs"][number]>) {
   const now = Date.now();
   const states = (yield* store.entries(PRS, State)).map(({ key, value }) => ({ url: key.slice(PRS.length), ...value }));
-  const its = states.filter(({ url, status }) => status !== undefined && (status.seen === undefined || open.has(url)) && (status.failed?.notBefore ?? 0) <= now);
+  const its = states.filter(({ url, status }) => status !== undefined && (status.seen === undefined || status.failed !== undefined || open.has(url)) && (status.failed?.notBefore ?? 0) <= now);
   if (its.length === 0) return;
   // Without a comment by a review there is nothing to resolve.
   const resolved = yield* resolvedOn(its.flatMap(({ url, posted }) => {
@@ -4614,7 +4646,7 @@ const refreshStatuses = Effect.fn(function* (open: ReadonlyMap<string, Effect.Su
   }));
   for (const { url, status } of its) {
     const seen = resolved.get(url) ?? status!.seen ?? "";
-    if (status!.seen === seen || (yield* reviewOf(url))) continue;
+    if ((status!.seen === seen && status!.failed === undefined) || (yield* reviewOf(url))) continue;
     const isEnd = status!.is === "ended" && status!.seen === undefined;
     const listed = open.get(url);
     if (listed !== undefined) {
