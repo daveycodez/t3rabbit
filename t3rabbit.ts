@@ -16,6 +16,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { Worker } from "node:worker_threads";
 
 const { workflow, step, agent, ask, within, title, skip, stop, sleep } = T3;
 const { every, Tick, store, start, runs, cancel } = T3;
@@ -377,6 +378,33 @@ const shJson = (command: string, args: ReadonlyArray<string>, minutes?: number, 
   Effect.map(sh(command, args, minutes, input), (out) => JSON.parse(out));
 const disk = <A>(work: () => Promise<A>) =>
   Effect.tryPromise({ try: work, catch: (error) => error as Error });
+/** Asks a database one thing, in a thread of its own. T3 Code would stand still until the answer otherwise. */
+const READER = `
+  const { parentPort, workerData } = require("node:worker_threads");
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(workerData.file, { readOnly: true });
+  db.exec("PRAGMA busy_timeout = 5000");
+  parentPort.postMessage(db.prepare(workerData.query).all(workerData.values));
+  db.close();
+`;
+/** The rows that a query finds in T3 Code's database. It is opened so that it can only be read. */
+const rowsOf = (query: string, values: Record<string, string>) =>
+  Effect.tryPromise({
+    try: () => {
+      const reader = new Worker(READER, { eval: true, workerData: { file: join(T3_HOME, "userdata/statev2.sqlite"), query, values } });
+      let timer: NodeJS.Timeout;
+      return new Promise<ReadonlyArray<any>>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("no answer in a minute")), MINUTE);
+        reader.once("message", resolve);
+        reader.once("error", reject);
+        reader.once("exit", () => reject(new Error("no answer")));
+      }).finally(() => {
+        clearTimeout(timer);
+        void reader.terminate();
+      });
+    },
+    catch: (error: any) => new Error(`Can't read T3 Code's database: ${error.message}`),
+  });
 /** The names in a folder, or null when there is no such folder. */
 const listing = (folder: string) =>
   disk(() =>
@@ -1796,14 +1824,13 @@ const hasMessage = ({ threadId, environment }: Thread, message: string, since: n
 const isQueued = (run: { readonly id: string }) =>
   Effect.orElseSucceed(
     Effect.gen(function* () {
-      const found = yield* sh("sqlite3", [
-        "-readonly", "-json", join(T3_HOME, "userdata/statev2.sqlite"),
+      const [turn] = yield* rowsOf(
         `SELECT thread_id AS threadId, environment_id AS environment, turn_id AS turnId FROM workflow_steps
-         WHERE run_id = '${run.id}' AND status = 'running' AND turn_id IS NOT NULL`,
-      ]);
-      // sqlite3 prints nothing at all for no rows.
-      if (found.trim() === "") return false;
-      const [{ threadId, environment, turnId }] = JSON.parse(found);
+         WHERE run_id = $run AND status = 'running' AND turn_id IS NOT NULL`,
+        { run: run.id },
+      );
+      if (turn === undefined) return false;
+      const { threadId, environment, turnId } = turn;
       return yield* withTools(async (call) => {
         const on = environment === null ? {} : { environmentId: environment };
         return (await queueOf(call, on, threadId)).some((message) => message.queuedRunId === turnId);
@@ -3805,15 +3832,14 @@ const watch = workflow(
  */
 const oldReviewThreads = Effect.fn(function* (only?: string) {
   const before = new Date(Date.now() - KEEP_REVIEWS_DAYS * DAY).toISOString();
-  const found = yield* sh("sqlite3", [
-    "-readonly", "-json", join(T3_HOME, "userdata/statev2.sqlite"),
+  const found = yield* rowsOf(
     `WITH RECURSIVE
        child(id, parent, at) AS (
          SELECT thread_id, json_extract(payload_json, '$.lineage.parentThreadId'), updated_at
          FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
        ),
        inUse(id) AS (
-         SELECT id FROM child WHERE at >= '${before}'
+         SELECT id FROM child WHERE at >= $before
          UNION SELECT thread_id FROM orchestration_v2_projection_runs
            WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
          UNION SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending'
@@ -3828,13 +3854,13 @@ const oldReviewThreads = Effect.fn(function* (only?: string) {
      JOIN workflow_runs AS run ON run.run_id = json_extract(thread.payload_json, '$.workflowRun.runId')
      WHERE json_extract(thread.payload_json, '$.workflowRun.workflow') = 't3rabbit'
        AND json_extract(thread.payload_json, '$.lineage.workflowStep') = 1
-       AND run.workflow = 't3rabbit' AND run.ended_at < '${before}'
+       AND run.workflow = 't3rabbit' AND run.ended_at < $before
        AND thread.deleted_at IS NULL
-       AND thread.thread_id NOT IN (SELECT id FROM inUse)${only === undefined ? "" : ` AND thread.thread_id = '${only.replaceAll("'", "''")}'`}
+       AND thread.thread_id NOT IN (SELECT id FROM inUse)${only === undefined ? "" : " AND thread.thread_id = $only"}
      ORDER BY thread.updated_at LIMIT 200`,
-  ]);
-  // sqlite3 prints nothing at all for no rows.
-  return (found.trim() === "" ? [] : JSON.parse(found)).map((row: any) => row.id as string) as ReadonlyArray<string>;
+    { before, ...(only === undefined ? {} : { only }) },
+  );
+  return found.map((row) => row.id as string);
 });
 
 /** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
