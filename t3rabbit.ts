@@ -3061,7 +3061,9 @@ const reviewerLists = (role: "models" | "readers" = "models") => {
     role === "models" ? waysToMatch([REVIEW, keys], [0])
     : waysToMatch([REVIEW, keys, Object.keys(ALSO_REVIEW).some(isRead) ? Object.keys(ALSO_REVIEW) : []], [0, 2])?.filter(([, , also]) => isRead(also));
   const used = ways && new Set(ways.map(([, list]) => (list?.startsWith("!") ? undefined : list)));
-  const hasOthers = used ? used.has(undefined) : !keys.includes("*") || keys.some((key) => key.startsWith("!"));
+  /** Whether all repos of an entry surely have a list. */
+  const isCovered = (entry: string) => keys.some((key, at) => !key.startsWith("!") && matches(key, entry) && !keys.slice(at).some((later) => later.startsWith("!")));
+  const hasOthers = used ? used.has(undefined) : REVIEW.some((entry) => !entry.startsWith("!") && !isCovered(entry));
   return [
     ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => ((used ? used.has(repos) : !repos.startsWith("!")) ? [{ repos, from }] : [])),
     ...(hasOthers ? [{ repos: OTHERS, from: ["default"] }] : []),
