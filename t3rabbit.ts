@@ -220,10 +220,10 @@ const State = Schema.Struct({
   /** A newer commit that waits for its review. */
   next: Schema.optional(Schema.Struct({ sha: Schema.String, since: Schema.Number })),
   /**
-   * The commits that GitHub shows as pending, and what it says there, until a status goes by them. With `why`, there comes none, and the check still
-   * has to say so. That can take a while if the user can't put one meanwhile.
+   * The commits that GitHub shows as pending, with that check, until a status goes by them. With `why`, there comes none any
+   * more, and the check still has to say so. That can take a while if the user can't put one meanwhile.
    */
-  pending: Schema.optional(Schema.Array(Schema.Struct({ sha: Schema.String, says: Schema.String, why: Schema.optional(Schema.String), tries: Schema.Number, notBefore: Schema.Number }))),
+  pending: Schema.optional(Schema.Array(Schema.Struct({ sha: Schema.String, check: Schema.String, why: Schema.optional(Schema.String), tries: Schema.Number, notBefore: Schema.Number }))),
   /** The thread that had the PR last. */
   author: Schema.optional(Author),
   /** When the PR closed. Kept for a while, so that reopening it is not taken for a push. */
@@ -1452,7 +1452,9 @@ const putCheck = (pr: Pr, state: "pending" | "success" | "error", description: s
     : Effect.void;
 /** Shows on a commit how its review is going. Nothing depends on it, so a failure is let go. */
 const showCheck = (...check: Parameters<typeof putCheck>) => Effect.ignore(Effect.retry(putCheck(...check), { times: 2 }));
-/** Does so and returns whether it is there now. */
+/** A check as it is noted here. */
+const checkOf = (state: string, says: string, link: string) => `${state}: ${says} ${link}`;
+/** Puts one up and returns whether it is there now. */
 const isChecked = (pr: Pr, state: "pending" | "error", description: string) =>
   pr.checks ? Effect.map(Effect.option(Effect.retry(putCheck(pr, state, description), { times: 2 })), Option.isSome) : Effect.succeed(false);
 /** When to try something again that GitHub didn't take. */
@@ -1460,7 +1462,7 @@ const retryAt = (tries: number) => Date.now() + (tries < 3 ? 1 : 60) * MINUTE;
 /** Shows that a commit waits for its review, and notes that this has to end. */
 const showPending = Effect.fn(function* (pr: Pr, says: string) {
   if (!(yield* isChecked(pr, "pending", says))) return;
-  yield* note(pr.url, (state) => ({ ...state, pending: [...(state.pending ?? []).filter(({ sha }) => sha !== pr.sha), { sha: pr.sha, says, tries: 0, notBefore: 0 }].slice(-20) }));
+  yield* note(pr.url, (state) => ({ ...state, pending: [...(state.pending ?? []).filter(({ sha }) => sha !== pr.sha), { sha: pr.sha, check: checkOf("pending", says, pr.url), tries: 0, notBefore: 0 }].slice(-20) }));
 });
 /** Shows why a commit gets no review that has a status. If its check is pending, the watcher tries until that is there. */
 const endCheck = Effect.fn(function* (pr: Pr, why: string) {
@@ -1591,13 +1593,12 @@ const putComment = Effect.fn(function* (pr: Pr, { id, posting, run }: Status, sa
   return addComment.commentEdge.node.id as string;
 });
 
-/** A check as a status notes it. */
-const checkOf = (state: string, says: string, link: string) => `${state}: ${says} ${link}`;
 /** What a status says, without how that got to GitHub. */
 const contentOf = ({ id: _, posting: __, check: ___, seen: ____, failed: _____, ...content }: Status) => JSON.stringify(content);
 /**
  * Changes what a PR's check and comment have to say. `showStatus` puts it on GitHub. From then on, the check of its commit
- * goes by this: if it is pending, it still has to change, and the one of another commit says nothing of it.
+ * goes by this: if it is pending, it still has to change, and the one of another commit says nothing of it. If that one is
+ * pending too, the watcher ends it.
  */
 const setStatus = (url: string, change: (last: Status | undefined) => Status | undefined) =>
   note(url, ({ pending = [], ...state }) => {
@@ -1605,8 +1606,10 @@ const setStatus = (url: string, change: (last: Status | undefined) => Status | u
     if (next === undefined || next === state.status) return { ...state, pending };
     const { seen: _, failed: __, check, ...status } = next;
     const before = pending.find(({ sha }) => sha === next.sha);
-    const its = before !== undefined ? checkOf("pending", before.says, url) : next.sha === state.status?.sha ? check : undefined;
-    return { ...state, pending: pending.filter((one) => one !== before), status: { ...status, check: its } };
+    const last = state.status?.sha === next.sha ? undefined : state.status;
+    const why = last?.is === "ended" ? last.why : last?.is === "reviewed" && state.reviewed?.sha !== last.sha ? NOT_REVIEWED : REPLACED;
+    const left = last?.check?.startsWith("pending") ? [{ sha: last.sha, check: last.check, why, tries: 0, notBefore: 0 }] : [];
+    return { ...state, pending: [...pending.filter((one) => one !== before), ...left], status: { ...status, check: before?.check ?? (last === undefined ? check : undefined) } };
   });
 /** Leaves it at what GitHub shows, until there is another review. */
 const stopShowing = (url: string, shown: Pick<Status, "check" | "seen"> = {}) =>
@@ -2774,7 +2777,8 @@ const review = workflow(
         if (end.outcome === "completed" || end.reason === LATER) return;
         // It never got to say how it went. One of a commit that is replaced says so on that one.
         const why = REASONS.find((reason) => reason === end.reason) ?? (end.outcome === "cancelled" ? "The review was cancelled." : "The review failed.");
-        yield* showEnd(pr, why, end.id);
+        // One that only reads what a thread said has no check, and the commit may have one of a review before it.
+        if (pr.shows || pr.of !== "replies") yield* showEnd(pr, why, end.id);
         // The PR may come back to this commit, or be opened again. If something changed, the next look starts another one.
         if ([REPLACED, CLOSED, CHANGED].includes(end.reason ?? "")) {
           yield* note(pr.url, ({ latest: _, ...state }) => ({
@@ -3894,7 +3898,8 @@ const refreshStatuses = Effect.fn(function* (open: ReadonlyMap<string, Effect.Su
     const at = yield* Effect.option(unlisted(url));
     if (Option.isNone(at)) continue;
     const { pr, getsFull } = at.value;
-    const gets = pr.posts && (isEnd || (yield* getsFull));
+    // Where nothing is posted, this writes nothing either, and tries again later if a check is still pending.
+    const gets = !pr.posts || isEnd || (yield* getsFull);
     if (gets === null) continue;
     if (!gets) {
       yield* stopShowing(url);
