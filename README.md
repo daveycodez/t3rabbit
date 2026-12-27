@@ -19,6 +19,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 - **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
 - **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
+- **Any other PR:** It gets one review each time you [ask for it](#asking-for-a-review).
 - **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
 - **Security:** A PR gets a security review too if a reviewer says it needs one, or [always](#security-reviews) if you want. On a public repo, security problems only go to your thread. So does word of a security review that failed.
 - **What others write:** Only comments by you and whoever opened the PR count, without what they quote from others. The message to your agent has all it needs, and tells it not to go by the comments on the PR.
@@ -60,6 +61,8 @@ They are at the top of `t3rabbit.ts`.
 |---|---|---|
 | `REVIEW` | Repos whose PRs get reviewed | All |
 | `ALSO_REVIEW` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
+| `REVIEW_ON_COMMENT` | Repos where the comment `t3rabbit review` [asks for a review](#asking-for-a-review) | All |
+| `REVIEW_ON_REQUEST` | Repos where a PR gets a review when someone [asks you on GitHub](#asking-for-a-review) to review it | None |
 | `READ_ONLY_A_DAY` | How many reviews and answers one PR gets in 24 hours from the [`readOnly` reviewer](#the-reviewer-that-can-only-read) | 10 |
 | `POST_ON_MY_REPOS` | Comment on repos you're an admin of | All |
 | `POST_ON_TEAM_REPOS` | Comment on repos you can push to | None |
@@ -71,6 +74,30 @@ They are at the top of `t3rabbit.ts`.
 | `DEFAULT_EFFORT` | [How hard](#effort) they think | High |
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
+
+### Asking for a review
+
+You can have any PR on GitHub reviewed that your account can see, whoever opened it and whatever repo it is in. There are two ways:
+
+**In a T3 Code thread.** Say "have T3Rabbit review" and the link. The result comes back to that thread. For your agents to know how, add this to your own `AGENTS.md` or `CLAUDE.md`:
+
+```md
+If I ask for a review by T3Rabbit, run this with the link of the PR, and then end your turn. The result comes as a message:
+`t3 workflow start t3rabbit-review --input "{\"pr\":\"<link>\",\"thread\":\"$T3CODE_THREAD_ID\"}" --key "$T3CODE_THREAD_ID-$(date +%s)"`
+```
+
+**On GitHub.** Comment `t3rabbit review` on the PR. The comment has to say just that. It doesn't count if it was edited, or if it is a quote. What was found goes to the thread that has the PR, or to a new one, or is on the PR if someone else opened it. If a review of someone else's PR found nothing, the check on it says so, or a comment where you can't set checks.
+
+- **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `REVIEW` leaves out.
+- **Who can ask:** You can on any PR. People in `full` for a repo in [`ALSO_REVIEW`](#other-peoples-prs) can with a comment, on any PR in that repo. The same comment from anyone else does nothing.
+- **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `READ_ONLY_A_DAY` says. T3 Code still asks you before an agent gets what it found.
+- **What goes on GitHub:** The `POST_ON_…` settings decide that, as for any other PR. Where nothing may be posted, what was found only goes to the thread that asked, or to a new one.
+- **Asking twice:** If you ask again while a review of the same commit is going on, there is no second one. Everyone who asked gets the result. If you ask again later, the whole PR is reviewed again.
+- **No review:** If the PR is closed, or your account can't see it, the answer says so.
+
+T3Rabbit finds your own comments with one small request, in all repos at once. When this was measured, GitHub had new ones there within a few seconds, so a review starts within about half a minute.
+
+`REVIEW_ON_REQUEST` starts a review when someone picks you as a reviewer on GitHub. It is off, as a busy project can send many. Only requests to you count, not those to a team you are in, and only new ones. If the review is posted on the PR, GitHub takes it as your answer to the request.
 
 ### Other people's PRs
 
@@ -211,6 +238,7 @@ const REVIEW = ["*", "!auth-ts/*"];
 const REVIEW = ["auth-ts/*"];
 ```
 
+- Split `REVIEW_ON_COMMENT` and `REVIEW_ON_REQUEST` the same way, or both computers review a PR that you ask for.
 - If a computer is off, its repos wait until it is back.
 - Threads on another computer only get messages if the two are linked in T3 Code.
 - If T3Rabbit sees that another computer reviews the same repo, it says so in T3 Code, once per repo. Both go on reviewing until you leave the repo out on one of them.
