@@ -27,12 +27,16 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 ## What it needs
 
 - T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
-- The [GitHub CLI](https://cli.github.com), signed in
+- T3 Code's `t3` command. The desktop app has it under **Settings → About**.
+- The [GitHub CLI](https://cli.github.com), signed in with access to your private repos if you want reviews there. `gh auth login` gives it that.
 - At least one AI model set up in T3 Code. T3Rabbit looks for Astra, Opus and Neon, which come with Codex, Claude and Antigravity. Without any of them it uses your default model. With two or more, the model that wrote the code isn't the one that reviews it.
+- A default model in T3 Code (**Settings → Threads**), to open a thread for a PR that has none
 
 ## Install
 
 Copy `t3rabbit.ts` into `~/.t3/workflows/`. T3 Code turns it on as soon as the file is there. PRs that are already open get no review until their next push.
+
+Within two minutes, T3 Code asks you for whatever is missing and says what to do, under **Needs you** in Workflows. Each of these questions goes away by itself once that is fixed. When all is there, it says once that T3Rabbit is on, and how many open PRs it leaves alone. If GitHub is just down, you only hear of it after 30 minutes.
 
 To update, replace the file. T3 Code goes on with the old one until every review that it started is over, which can take 7 days if one waits for a model that doesn't work. To get the new one sooner, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
 
