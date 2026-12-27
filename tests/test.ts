@@ -203,7 +203,7 @@ const sql = (q: string) => { const isRead = /^\s*SELECT\b/i.test(q), db = new Da
 const runsOf = (name = "t3rabbit") => sql(`SELECT run_id AS id, status, detail, title, idempotency_key AS key FROM workflow_runs WHERE workflow = '${name}' ORDER BY started_at, rowid`);
 const stored = (key: string) => sql(`SELECT value_json AS v FROM workflow_store WHERE key LIKE '${key}%'`).map((r: any) => JSON.parse(r.v));
 /** Whether nothing goes on any more. A warning is there until the user has seen it. */
-const over = () => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status NOT IN ('paused') AND workflow <> 't3rabbit-warning'")[0].n === 0;
+const over = () => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status NOT IN ('paused') AND workflow NOT IN ('t3rabbit-warning', 't3rabbit-permission')")[0].n === 0;
 /** Looks, and lets what that started end, until nothing more happens. */
 const tick2 = Effect.fn(function* (w: any, wf: any) {
   const { runId } = yield* wf.start("t3rabbit-watch", { scheduledAt: new Date(Date.now()).toISOString() }, { idempotencyKey: `t${++k}` });
@@ -355,9 +355,12 @@ const computers = () => {
 };
 const warnings = () => runsOf("t3rabbit-warning").map((r: any) => `${r.status}: ${r.title}`);
 /** Looks until nothing but warnings is left. */
-const looks = Effect.fn(function* (w: any, wf: any, times = 3) { for (let i = 0; i < times; i++) { yield* tick2(w, wf); yield* until(() => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status <> 'paused' AND workflow <> 't3rabbit-warning'")[0].n === 0, 10_000); } yield* until(() => warnings().every((one: string) => !one.startsWith("running")), 10_000); });
+const looks = Effect.fn(function* (w: any, wf: any, times = 3) { for (let i = 0; i < times; i++) { yield* tick2(w, wf); yield* until(() => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status <> 'paused' AND workflow NOT IN ('t3rabbit-warning', 't3rabbit-permission')")[0].n === 0, 10_000); } yield* until(() => warnings().every((one: string) => !one.startsWith("running")), 10_000); });
 const TOO = "Another computer reviews the PRs of me/app too.";
 const gotIt = Effect.fn(function* (wf: any) { for (const { id } of runsOf("t3rabbit-warning").filter((r: any) => r.status === "waiting")) yield* wf.signal({ runId: id, wait: "look" }, { choice: "Got it" }, { id: `g${++k}` }); yield* until(over); });
+/** The questions whether an agent may get what was found, and an answer to those that wait. */
+const mayIt = () => runsOf("t3rabbit-permission").map((r: any) => r.status);
+const allow = Effect.fn(function* (w: any, wf: any, choice = "Send it") { yield* until(() => !mayIt().includes("running")); for (const { id } of runsOf("t3rabbit-permission").filter((r: any) => r.status === "waiting")) { yield* wf.signal({ runId: id, wait: "may it?" }, { choice }, { id: `m${++k}` }); yield* w.reaches(wf, id, ...ENDS); } });
 /** Something T3Rabbit wrote on another computer, unless it says otherwise. */
 const noted = (o: any = {}) => edit((s) => { const p = s.prs[0], body = o.body ?? "Hm\n\n<!-- t3rabbit:review:r1:other-computer -->"; (p.reviews ??= []).push({ id: `R${++n}`, state: o.state ?? "COMMENTED", body, url: "", createdAt: new Date(Date.now() - (o.ago ?? 0)).toISOString(), by: o.by === undefined ? "me" : o.by, edited: o.edited }, { id: `R${++n}`, state: "COMMENTED", body: "", url: "" }); });
 const ids = () => [...new Set([...fs.readFileSync(S, "utf8").matchAll(/<!-- t3rabbit:\w+:[^\s:]+:(\S+) -->/g)].map(([, id]) => id))];
@@ -1014,12 +1017,24 @@ const scenarios: any[] = [
   test("only the default model is on the list, and its provider is off: it isn't started", { ...STRANGER, providers: [CLAUDE, CODEX], defaultModel: "claude-opus-5-6", instances: { claudeAgent: { driver: "claudeAgent", enabled: false } }, reads: { claude: { points: [A] } } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); yield* settled(w, wf); return [...eq("asked", tools2(), []), ...eq("comments", comments(), [])];
   }), both(READS, listed('"default"'))),
-  test("a PR of Dependabot in readOnly: a review and a thread, which is told to be careful", { pr: { by: "dependabot[bot]" }, threads: [], reads: { codex: { points: [A] } } }, () => ({ tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); yield* settled(w, wf); const back = later(20 * 60_000); yield* go(w, wf, 2); back(); const text = opened()[0]?.text ?? "";
-    return [...eq("comments", comments().length, 1), ...eq("opened", opened().map((o: any) => o.title), ["Fix 1 finding: Add it (app#7)"]), ...has("careful", text, "Don't run the PR's code, tests or scripts"), ...eq("reviews", tools2().length, 1)];
+  test("a PR of Dependabot in readOnly: a review, and a thread once the user says so, which is told to be careful", { pr: { by: "dependabot[bot]" }, threads: [], reads: { codex: { points: [A] } } }, () => ({ tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* settled(w, wf); const back = later(20 * 60_000); yield* go(w, wf, 3); const before = [opened().length, turns(w).length, mayIt()], question = JSON.stringify(sql("SELECT * FROM workflow_waits")); yield* allow(w, wf); yield* go(w, wf, 2); back(); const text = opened()[0]?.text ?? "";
+    return [...eq("comments", comments().length, 1), ...eq("before", before, [0, 0, ["waiting"]]), ...has("asked", question, "Wrong value"), ...eq("opened", opened().map((o: any) => o.title), ["Fix 1 finding: Add it (app#7)"]), ...has("careful", text, "Don't run the PR's code, tests or scripts"), ...eq("reviews", tools2().length, 1), ...eq("asked once", mayIt(), ["completed"])];
   }), also('{ "me/*": { readOnly: ["dependabot[bot]"] } }')),
+  ...([["a stranger's PR in a public repo", { ...STRANGER, pr: { by: "octocat", private: false } }, []], ["a PR of Dependabot", { pr: { by: "dependabot[bot]", private: false }, threads: [] }, []], ["the user's own PR that a stranger pushed to", { can: { mallory: "none" } }, [], "mallory"]] as const).map(([what, setup, none, by]: any) =>
+    test(`a security problem in ${what}: no agent gets it by itself, nor if the user says no`, { ...setup, reads: { codex: { points: [{ ...B, isSecurity: true }] } } }, () => ({ tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+      yield* on(w, wf); yield* settled(w, wf, 0, by); const back = later(20 * 60_000), agents = () => [opened(), said(w), said(w, "remind")]; yield* go(w, wf, 3); const before = [...agents(), mayIt()]; yield* allow(w, wf, "Don't"); yield* go(w, wf, 2); back();
+      return [...eq("before", before, [none, none, none, ["waiting"]]), ...eq("after", [...agents(), mayIt(), stored("t3rabbit/untold")], [none, none, none, ["completed"], none])];
+    }), READS)),
+  test("a newer push, or a closed PR, takes back the question whether an agent may get it", { ...STRANGER, pr: { by: "octocat", private: false }, reads: { codex: [{ points: [{ ...B, isSecurity: true }] }, { points: [] }, E1("still needed")] } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* settled(w, wf); let back = later(20 * 60_000); yield* go(w, wf, 2); back(); const first1 = mayIt(); yield* settled(w, wf, 30); back = later(50 * 60_000); yield* go(w, wf, 2); const second = mayIt(); edit((s) => { s.prs[0].state = "CLOSED"; }); yield* go(w, wf, 2); back();
+    return [...eq("first", first1, ["waiting"]), ...eq("after a push", second, ["cancelled", "waiting"]), ...eq("closed", mayIt(), ["cancelled", "cancelled"]), ...eq("opened", opened(), [])];
+  }), READS),
+  test("nothing found in a PR of Dependabot in readOnly: no thread, and no question", { pr: { by: "dependabot[bot]" }, threads: [], reads: { codex: { points: [] } } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); const sha = yield* settled(w, wf); const back = later(20 * 60_000); yield* go(w, wf, 2); back(); return [...eq("none", [opened(), mayIt(), stored("t3rabbit/untold")], [[], [], []]), ...eq("check", checks(sha).at(-1), "success: Nothing found. This is no approval")];
+  }), READS),
   test("a comment on a PR with the one that can only read is left open: the reminder says to be careful too", { threads: [thread()], pr: { by: "dependabot[bot]" }, reads: { codex: { points: [A] } } }, () => ({ tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); yield* settled(w, wf); const all = [said(w)[0] ?? "", said(w, "remind")[0] ?? ""]; return all.flatMap((says, i) => has(i === 0 ? "message" : "reminder", says, "Don't run the PR's code, tests or scripts"));
+    yield* on(w, wf); yield* settled(w, wf); const early = said(w).length; yield* allow(w, wf); const back = later(8 * 60_000); yield* go(w, wf, 3); back(); const all = [said(w)[0] ?? "", said(w, "remind")[0] ?? ""]; return [...eq("early", early, 0), ...all.flatMap((says, i) => has(i === 0 ? "message" : "reminder", says, "Don't run the PR's code, tests or scripts"))];
   }), READS),
   test("a repo that is gone, or that the user can't push to any more, doesn't stop the others", THEIRS, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     edit((s) => { s.prs.push({ ...s.prs[0], by: undefined, repo: "me/mine", url: "https://github.com/me/mine/pull/1", number: 1 }); }); yield* on(w, wf); yield* tick2(w, wf); const noted = stored("t3rabbit/pr/").length; edit((s) => { s.lost = ["me/app"]; }); const how = yield* tick2(w, wf); push(1); yield* tick2(w, wf); const back = later(61_000); yield* go(w, wf); back();

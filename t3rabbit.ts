@@ -10,7 +10,7 @@
 // of what can't be on GitHub. A bot doesn't, so its PRs go to a thread like the user's own.
 //
 // Where someone who isn't trusted opened a PR or pushed to it, the reviewer can only read the files of the PR. See "A
-// reviewer that can only read".
+// reviewer that can only read". No agent gets what it found until the user says so.
 //
 // T3 Code reloads it on save. Raise a workflow's `version` when you change its steps: T3 Code then goes on with the
 // whole old file until no run of the old version is left.
@@ -267,6 +267,8 @@ const Untold = Schema.Struct({
   lacks: Schema.optional(Schema.Boolean),
   /** Whether the reviewer could only read, so that the agent has to be careful with the PR. */
   careful: Schema.optional(Schema.Boolean),
+  /** Whether the user said that an agent may get it, which it needs then if it has findings or no thread. */
+  allowed: Schema.optional(Schema.Boolean),
   /** The review it is about. */
   about: Schema.String,
   since: Schema.Number,
@@ -3862,6 +3864,47 @@ const tellThread = workflow(
   }),
 );
 
+const PERMISSION = "t3rabbit-permission";
+/**
+ * Asks the user whether an agent may get what was found in a PR that someone who isn't trusted wrote some of. An agent can
+ * run commands and push, and that it is told to be careful doesn't stop it. So nothing in such a PR sets one off by itself.
+ */
+const permission = workflow(
+  PERMISSION,
+  {
+    version: 1,
+    payload: Schema.Struct({ url: Schema.String, repo: Schema.String, number: Schema.Number, about: Schema.String, message: Schema.String, isNew: Schema.Boolean }),
+  },
+  Effect.fn(function* ({ url, repo, number, about, message, isNew }) {
+    yield* title(`${repo}#${number}: may an agent get this?`);
+    const answer = yield* ask("may it?", {
+      title: `May ${isNew ? "an agent in a new thread" : "the thread that has it"} get what was found in ${repo}#${number}?`,
+      // T3 Code shows this under the question.
+      data: {
+        body: `Someone you may not know wrote some of this PR. The agent can run commands and push, and what is in the PR may try to trick it. It would get this:\n\n${message}`,
+      },
+      choices: [
+        { value: "Send it", description: isNew ? "Opens a thread for it." : "Sends it to the thread that has the PR." },
+        { value: "Don't", description: "No agent gets it. The next review can ask again." },
+      ],
+      links: [{ label: `PR ${number}`, url }],
+      timeout: "7 days",
+    });
+    const isAllowed = Option.isSome(answer) && answer.value.choice === "Send it";
+    yield* step(
+      "remember that",
+      { returns: Schema.Void },
+      Effect.asVoid(
+        untoldOf(url).update((last) =>
+          // A newer review may have left another one, which the user hasn't seen.
+          Option.isNone(last) || last.value.about !== about ? Option.getOrUndefined(last) : isAllowed ? { ...last.value, allowed: true, notBefore: 0 } : undefined,
+        ),
+      ),
+    );
+    return { result: isAllowed ? "An agent gets it." : "No agent gets it." };
+  }),
+);
+
 // ---- Watching GitHub ---------------------------------------------------------------------------
 
 /** Asks the user to look at something that keeps reviews from working. */
@@ -4168,6 +4211,9 @@ const look = Effect.fn(function* () {
   }
 
   const untold = (yield* store.entries(UNTOLD, Untold)).map(({ key, value }) => ({ url: key.slice(UNTOLD.length), message: value }));
+  for (const run of yield* runs({ workflow: PERMISSION, status: "waiting" })) {
+    if (!untold.some(({ url, message }) => run.key === `${url}@${message.about}` && open.get(url)?.sha === message.sha)) yield* cancel(run.id, "The PR has moved on.");
+  }
   const lastAsked = Option.match(yield* linkedEntry.get, { onNone: () => 0, onSome: ({ at }) => at });
   if (pushed.length === 0 && untold.every(({ message }) => message.notBefore > now) && now - lastAsked < ASK_DEVICES_EVERY) return started;
   const all = yield* allThreads([...open.keys()], new Map(untold.map(({ url, message }) => [url, message.opened])));
@@ -4214,14 +4260,27 @@ const look = Effect.fn(function* () {
       continue;
     }
     const author = all.whoHas(url, states.get(url)?.author);
+    /** Asks the user first. It waits here until then, or until it is too old. */
+    const askFirst = Effect.fn(function* () {
+      const { about, message: says } = message;
+      yield* start(permission, { url, repo: pr.repo, number: pr.number, about, message: says, isNew: author === null }, { key: `${url}@${about}`, subject: url });
+      yield* untoldOf(url).update((last) =>
+        Option.isSome(last) && last.value.about === about && !last.value.allowed ? { ...last.value, notBefore: message.since + GIVE_UP } : Option.getOrUndefined(last),
+      );
+    });
+    const isBarred = message.careful === true && !message.allowed;
     if (author === null) {
       if (message.sent?.arrived) {
         // The thread that got it is archived or gone.
         yield* forget;
-      } else if (message.finds === 0 && !message.lacks && pr.by !== undefined) {
-        // Only says that what a thread had about it is dealt with.
+      } else if (message.finds === 0 && !message.lacks && (pr.by !== undefined || isBarred)) {
+        // Only says that what a thread had about it is dealt with, or that there is nothing to do.
         if (age > THREAD_WAIT && !all.someOff) yield* forget;
       } else if (age > (all.someOff ? THREAD_WAIT_OFF : THREAD_WAIT)) {
+        if (isBarred) {
+          yield* askFirst();
+          continue;
+        }
         // Noted first: the thread may be there even if this never hears of it. The next look then finds it by its title.
         const change = (to: Partial<Untold>) =>
           untoldOf(url).update((last) => (Option.isSome(last) && last.value.about === message.about ? { ...last.value, ...to } : Option.getOrUndefined(last)));
@@ -4247,6 +4306,11 @@ const look = Effect.fn(function* () {
       continue;
     }
     if (all.isOff(author)) continue;
+    // Without findings, all of it is T3Rabbit's own words.
+    if (isBarred && message.finds > 0) {
+      yield* askFirst();
+      continue;
+    }
     const { failed: _, ...rest } = message;
     const sent = message.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key: `${url}@${message.about}/${message.tries}`, subject: url });
@@ -4430,4 +4494,4 @@ const cleanup = workflow(
   }),
 );
 
-export default [review, tellThread, watch, cleanup, warning];
+export default [review, tellThread, permission, watch, cleanup, warning];

@@ -99,7 +99,7 @@ const ALSO_REVIEW = {
 
 As comments are all that people get, their PRs are only reviewed in repos where T3Rabbit may comment. If you can push to a repo but aren't its admin, add it to `POST_ON_TEAM_REPOS` too. T3 Code shows a warning if one is missing.
 
-**Bots** don't fix anything, so their PRs go to a thread, like your own PRs without one.
+**Bots** don't fix anything, so their PRs go to a thread, like your own PRs without one. For a bot in `readOnly`, T3 Code [asks you first](#the-reviewer-that-can-only-read).
 
 PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `REVIEWS_AT_ONCE`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
 
@@ -128,7 +128,8 @@ The order in `REVIEWERS` stays, and those that can't be used are left out. If no
 - It waits until nobody has pushed for 5 minutes. One PR gets at most `READ_ONLY_A_DAY` reviews and answers in 24 hours, and then waits.
 - It has no thread in T3 Code. You see it under Workflows, and what it found where you always do.
 - Nothing is remembered or forgotten from these PRs, as those rules count for all later reviews of the repo.
-- Your agent gets the findings as always, and is told not to run what is in the PR. Only the reviewer is limited. Your agent can do what you let it do in T3 Code, so don't list people in `readOnly` if that is too much for you.
+- No agent gets the findings until you say so, as an agent can run commands and push, and only the reviewer is limited. T3 Code asks you, and shows what the agent would get. If you say yes, it goes to the thread that has the PR, or to a new one. That agent is told not to run what is in the PR, but nothing else stops it. If you say no, or don't answer for 7 days, none gets it. A newer push takes the question back.
+- If nothing was found, there is no question, and no new thread is opened.
 
 > [!IMPORTANT]
 > A review is never an approval, and the check only says that a review is done. Don't let anything merge PRs just because the check is green. A PR can talk a reviewer into finding nothing.
