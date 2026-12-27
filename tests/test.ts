@@ -1151,6 +1151,7 @@ const scenarios: any[] = [
     ["and one that shares only some owners with it", '["my-*/app"]', '{ "*": { from: ["astra"] }, "*-org/*": { from: ["opus"] } }', ["*-org/*"]],
     ["and one for the same names as what is reviewed, before one for some of them", '["*/*-*"]', '{ "*": { from: ["astra"] }, "me/*-*": { from: ["opus"] }, "me/*-*-*": { from: ["astra"] } }', ["me/*-*"]],
     ["and one for names that share a letter with what is reviewed, before one for the rest", '["me/api-*"]', '{ "*": { from: ["astra"] }, "me/*-v1": { from: ["opus"] }, "me/api-*-v1": { from: ["astra"] } }', ["me/*-v1"]],
+    ["and the same in capitals and small letters", '["me/my-API*"]', '{ "*": { from: ["astra"] }, "me/*api-client": { from: ["opus"] }, "me/my-API*api-client": { from: ["astra"] } }', ["me/*api-client"]],
     ["and one of a repo that is reviewed after all", '["*", "!other/*", "other/app"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', ["other/*"]],
   ] as const).map(([name, review, reviewers, lacks]) => test(`setup: ${name}`, { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), lacks.map((one) => `waiting: ${NO_MODEL.replace("PRs", `PRs of ${one}`)}`)), ...eq("on", welcomes().length, lacks.length === 0 ? 1 : 0)];

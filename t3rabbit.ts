@@ -2245,7 +2245,7 @@ const namesOfBoth = (a: string, b: string) => {
 const reviewerLists = () => {
   const keys = Object.keys(REVIEWERS);
   const partsOf = (entry: string) => {
-    const [owner = "", name = "*"] = entry.replace(/^!/, "").split("/");
+    const [owner = "", name = "*"] = entry.replace(/^!/, "").toLowerCase().split("/");
     return { entry, owner, name };
   };
   const others = [...keys, "*"].map(partsOf);
