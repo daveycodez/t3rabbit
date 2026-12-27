@@ -13,9 +13,11 @@
 // whole old file until no run of the old version is left.
 import { execFile } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve as fullPath } from "node:path";
+import { parseArgs } from "node:util";
 import { Worker } from "node:worker_threads";
 
 const { workflow, step, agent, ask, within, title, skip, stop, sleep } = T3;
@@ -117,7 +119,15 @@ const KEEP_REVIEWS_DAYS = 30;
 const T3_PROTOCOL = 2;
 
 const HOME = homedir();
-const T3_HOME = join(HOME, ".t3");
+/**
+ * T3 Code's folder. Workflows run inside T3 Code's server, so this sees the `--base-dir` or T3CODE_HOME that it was started
+ * with, and reads them as T3 Code does.
+ */
+const T3_HOME = (() => {
+  const { values } = parseArgs({ args: process.argv.slice(2), options: { "base-dir": { type: "string" } }, strict: false });
+  const folder = String(values["base-dir"] ?? process.env.T3CODE_HOME ?? "").trim();
+  return folder === "" ? join(HOME, ".t3") : fullPath(folder.replace(/^~(?:$|[\\/])/, () => `${HOME}/`));
+})();
 /** Reviewers run in T3 Code's "No project", and read the PR from a checkout of its own. */
 const REVIEW_PROJECT = join(T3_HOME, "scratch");
 const CHECKOUTS = join(T3_HOME, "t3rabbit");
@@ -396,7 +406,7 @@ const READER = `
 `;
 /** The rows that a query finds in T3 Code's database. It is opened so that it can only be read. */
 const rowsOf = (query: string, values: Record<string, string>) =>
-  Effect.tryPromise({
+  Effect.andThen(ownServer, Effect.tryPromise({
     try: (signal) => {
       const reader = new Worker(READER, { eval: true, workerData: { file: join(T3_HOME, "userdata/statev2.sqlite"), query, values } });
       let timer: NodeJS.Timeout;
@@ -413,7 +423,7 @@ const rowsOf = (query: string, values: Record<string, string>) =>
       });
     },
     catch: (error: any) => new Error(`Can't read T3 Code's database: ${error.message}`),
-  });
+  }));
 /** The names in a folder, or null when there is no such folder. */
 const listing = (folder: string) =>
   disk(() =>
@@ -450,27 +460,59 @@ const NOBODY = String.raw`(?:runner|node|vscode|codespace|circleci|vagrant|jovya
 const literally = (words: string) => words.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 /** This computer's own home folder, which can be anywhere. */
 const MY_HOME = HOME;
+/** T3 Code's folder, which can be anywhere too. If it is a link, commands may say where that leads. */
+const MY_T3 = (() => {
+  try {
+    return [T3_HOME, realpathSync.native(T3_HOME)];
+  } catch {
+    return [T3_HOME];
+  }
+})();
 const isWindows = /^[a-z]:/i.test(MY_HOME);
 /** Between two folders. JSON can have it as "\/" and "\\". */
 const SLASH = String.raw`(?:\\?/)+`;
-/** That folder however it is written. On Windows the kind of slash and the case of letters make no difference. */
-const HOME_HERE = (() => {
-  const names = MY_HOME.split(/[\\/]+/).filter(Boolean).map(literally);
-  if (isWindows) return String.raw`(?:[\\/]{2,4}[?.][\\/]{1,2})?/?${names.join(String.raw`[\\/]+`).replace(/\p{L}/gu, (one) => `[${one.toUpperCase()}${one.toLowerCase()}]`)}(?![\w.-])`;
+/** A folder's name. A command can have a backslash before a sign such as a space, and an address has "%20" or "+" for it. */
+const folderName = (name: string) =>
+  [...name].map((one) => {
+    if (/[\w-]/.test(one)) return isWindows ? `[${one.toUpperCase()}${one.toLowerCase()}]` : one;
+    const encoded = [...Buffer.from(one)].map((byte) => `%${byte.toString(16).padStart(2, "0").replace(/[a-f]/g, (hex) => `[${hex.toUpperCase()}${hex}]`)}`).join("");
+    return String.raw`(?:\\?${literally(one)}|${encoded}${one === " " ? String.raw`|\+` : ""})`;
+  }).join("");
+/** What follows a folder's name if that isn't the start of a longer one. It can be the dot after a sentence. */
+const NAME_ENDS = String.raw`(?!\.?[\w-])`;
+const namesOf = (folder: string) => folder.split(/[\\/]+/).filter(Boolean).map(folderName);
+/** A folder however it is written. On Windows the kind of slash and the case of letters make no difference. */
+const writtenAs = (folder: string) => {
+  const names = namesOf(folder);
+  if (isWindows) return String.raw`(?:[\\/]{2,4}[?.][\\/]{1,2})?/?${names.join(String.raw`[\\/]+`)}${NAME_ENDS}`;
   // With none, it matches nothing.
-  return MY_HOME.startsWith("/") && names.length > 0 ? String.raw`${SLASH}${names.join(SLASH)}(?![\w.-])` : "(?!)";
-})();
-/** The checkout that a reviewer reads, from the folder that it runs in. */
-const checkoutHere = (slash: string) => String.raw`(?:(?:\.\.?${slash})+(?:\.t3${slash})?|\.t3${slash})t3rabbit${slash}runs${slash}[^\\/\s]+${slash}code${slash}`;
+  return folder.startsWith("/") && names.length > 0 ? `${SLASH}${names.join(SLASH)}${NAME_ENDS}` : "(?!)";
+};
+/** Both of them. One that is in another comes first, as the first that fits is taken. */
+const FOLDERS = [...new Set([...MY_T3, MY_HOME])].toSorted((a, b) => b.length - a.length);
+/** Where T3 Code's folder is in the home folder. The usual one is left out, as `~/.t3` says nothing about anyone. */
+const T3_IN_HOME = FOLDERS.filter((folder) => folder.startsWith(`${MY_HOME}/`) && folder !== join(MY_HOME, ".t3")).map((folder) => namesOf(folder.slice(MY_HOME.length)));
+/** The start of a path in one of them, also with "~" for the home folder. */
+const FOLDER_HERE = `(?:${[
+  ...FOLDERS.map(writtenAs),
+  ...T3_IN_HOME.map((names) => String.raw`(?:~|\$HOME|\$\{HOME\})${SLASH}${names.join(SLASH)}${NAME_ENDS}`),
+].join("|")})`;
+/** What T3 Code's folder is called, on another computer too if it is where it usually is. */
+const T3_NAME = `(?:${[...new Set([".t3", ...MY_T3.map((folder) => basename(folder)).filter(Boolean)])].map(folderName).join("|")})`;
+/** The folder of a review, from the one that its reviewer runs in. It has the checkout and the diff. */
+const reviewHere = (slash: string) => String.raw`(?:(?:\.\.?${slash})+(?:${T3_NAME}${slash})?|${T3_NAME}${slash})t3rabbit${slash}runs${slash}[^\\/\s]+${slash}`;
+/** What a name in an address can have in brackets, as in "filter[name]=x". Any other "]" ends the address. */
+const IN_BRACKETS = String.raw`\[[\w.+%*$-]*\]`;
 /** An address on the web, which can look like it has a path of a computer. It ends where it really has one. */
-const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]))[^\s<>"'\x60),;|\]])*`;
+const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]|${FOLDER_HERE}))(?:${IN_BRACKETS}|[^\s<>"'\x60),;|\]]))*`;
 /** How a path of a Mac or Linux computer starts, up to the first name that can be anybody's. */
 const UNIX = [
+  // Before those that only know how such a path starts, as these have the whole name of the folder.
+  ...(isWindows ? [] : [String.raw`${FOLDER_HERE}(?:${SLASH})?`]),
   // Someone's home folder. With `<name>` or `$USER` it is nobody's.
   String.raw`${SLASH}(?:(?:private|usr|var|export|nfs|data|mnt)${SLASH})?(?:Users|home)${SLASH}(?![<$%{*[.\s])(?=\S)`,
   String.raw`${SLASH}[a-z]${SLASH}[Uu]sers${SLASH}(?=\S)`,
-  ...(isWindows ? [] : [String.raw`${HOME_HERE}(?:${SLASH})?`]),
-  checkoutHere(SLASH),
+  reviewHere(SLASH),
   // A folder that another computer shares.
   String.raw`file://[\w.-]+/(?=\S)`,
   String.raw`(?:~|\$HOME\b|\$\{HOME\}|\$TMPDIR\b|\$\{TMPDIR\})${SLASH}(?=[^\s"'\x60)])`,
@@ -480,8 +522,8 @@ const UNIX = [
 ].join("|");
 /** The same for Windows: a drive, a computer in the network, or a variable. */
 const WINDOWS = [
-  ...(isWindows ? [String.raw`${HOME_HERE}[\\/]*`] : []),
-  checkoutHere(String.raw`[\\/]+`),
+  ...(isWindows ? [String.raw`${FOLDER_HERE}[\\/]*`] : []),
+  reviewHere(String.raw`[\\/]+`),
   String.raw`(?:\\{2,4}[?.]\\{1,2})?/?(?:[A-Z]:(?:\\{1,2}(?=\w[\w .\\-])|/(?=[\w.]))|[a-z]:\\{1,2}(?=\w[\w .\\-])|[a-z]:/(?=[Uu]sers/))`,
   String.raw`\\\\[\w.$-]{2,}\\(?!\\)(?=\w\w)|\\{4}[\w.$-]{2,}\\\\(?=\w\w)`,
   String.raw`(?:%(?:USERPROFILE|HOMEPATH|APPDATA|LOCALAPPDATA|TEMP|TMP)%|\$env:(?:USERPROFILE|APPDATA|LOCALAPPDATA|TEMP))[\\/]{1,2}`,
@@ -496,9 +538,11 @@ const START = new RegExp(
 );
 /** A sign of a name in a path. Brackets are part of it if they close in it. No text fits in two ways, as that takes forever. */
 const IN_NAME = String.raw`(?!&(?:quot|apos|[lg]t|#\w+);)[^\s\\/"'\x60<>|?:;,()[\]{}…]|(?<=\w)'(?=\w)|\([^\s()]*(?:\)|[^\S\n][^()\n]*\)(?=[\\/]))|[[{][^\s[\]{}]*(?:[\]}]|[^\S\n][^[\]{}\n]*[\]}](?=[\\/]))`;
-/** The rest of a path from there. */
-const restOf = (slash: string, escaped: string, first = "") => {
-  const word = `(?:${IN_NAME}${escaped})+`;
+/** Where the next value of an address starts, as in "&line=3". The "&" of a folder such as "A&B" has no "=" like that. */
+const NEXT_VALUE = String.raw`&[\w.+%*$[\]-]+=`;
+/** The rest of a path from there, up to `stop` if that isn't "". */
+const restOf = (stop: string, slash: string, escaped: string, first = "") => {
+  const word = `(?:${stop && `(?!${stop})`}(?:${IN_NAME}${escaped}))+`;
   // A folder can have spaces in its name, which only shows as a slash follows: "My Clients/x". It isn't one if it goes on
   // like a sentence, or with a folder that most repos have.
   const isText = String.raw`(?:[^\s/]+ ){0,3}(?:src|libs?|apps?|packages|tests?|docs|dist|scripts|components|pages|public)/|(?:and|or|but|in|into|is|are|was|to|from|with|at|on|for|as|has|does|not|then|so|because|which|that|it|via|by|when|while|if|since|than|before|after) (?!\p{Lu})|&&`;
@@ -507,24 +551,37 @@ const restOf = (slash: string, escaped: string, first = "") => {
 };
 /** Any slash. A backslash before what no name starts with, such as a quote, isn't one. */
 const EITHER = String.raw`(?:\\*/|\\+(?=${IN_NAME}))+`;
-const REST = {
+const restsUpTo = (stop: string) => ({
   // A backslash there makes a sign part of a name, such as a space.
-  unix: restOf(SLASH, String.raw`|\\[ ()&'[\]]`),
-  windows: restOf(String.raw`[\\/]{1,2}`, ""),
+  unix: restOf(stop, SLASH, String.raw`|\\[ ()&'[\]]`),
+  windows: restOf(stop, String.raw`[\\/]{1,2}`, ""),
   // It only does that here where it can't be a slash.
-  both: restOf(EITHER, String.raw`|\\(?!${IN_NAME})[ ()&'[\]]`, `(?:${EITHER})?`),
-};
+  both: restOf(stop, EITHER, String.raw`|\\(?!${IN_NAME})[ ()&'[\]]`, `(?:${EITHER})?`),
+});
+const BRACKETS = new RegExp(IN_BRACKETS, "g");
+const REST = restsUpTo("");
+const REST_OF_VALUE = restsUpTo(NEXT_VALUE);
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
 /**
- * One in someone's home folder. What follows is what it has there, if anything. One like "~/.config/x" is nobody's, as
+ * One in someone's home folder, or in T3 Code's here. What follows is what it has there, if anything. One like "~/.config/x" is nobody's, as
  * it is where a program has its files on any computer.
  */
 const SOMEONES = new RegExp(
-  String.raw`^(?:file://[\w.-]*(?=/)|[a-z][\w+.-]{0,30}:/{0,3}(?:file(?=/))?)?(?:${HOME_HERE}|~[\w.-]+|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)(?=[\\/]+[^.\\/])|(?:[\\/]+(?:private|usr|var|export|nfs|data|(?:(?:mnt|cygdrive)[\\/]+)?[a-z]|mnt)|[\\/?.]*[A-Za-z]:|\\{2,}[\w.$-]+\\+[\w.$-]+)?[\\/]+(?:Users|users|home)[\\/]+(?!${NOBODY})[^\\/]+)[\\/]*(.*)$`,
+  String.raw`^(?:file://[\w.-]*(?=/)|[a-z][\w+.-]{0,30}:/{0,3}(?:file(?=/))?)?(?:${FOLDER_HERE}|~[\w.-]+|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)(?=[\\/]+[^.\\/])|(?:[\\/]+(?:private|usr|var|export|nfs|data|(?:(?:mnt|cygdrive)[\\/]+)?[a-z]|mnt)|[\\/?.]*[A-Za-z]:|\\{2,}[\w.$-]+\\+[\w.$-]+)?[\\/]+(?:Users|users|home)[\\/]+(?!${NOBODY})[^\\/]+)[\\/]*(.*)$`,
   "s",
 );
 /** One in a checkout that a reviewer reads, on any computer. */
-const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]\.t3[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+code(?:[\\/]+|$)|^${checkoutHere(String.raw`[\\/]+`)})(.*)$`, "s");
+const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]${T3_NAME}[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+|^${reviewHere(String.raw`[\\/]+`)})code(?:[\\/]+|$)(.*)$`, "s");
+/** A path as an address has it in what follows its "?". The first group is one of those folders, and the second what follows. */
+const ENCODED = (() => {
+  const slash = "(?:%2F|%5C)";
+  const known = [
+    ...FOLDERS.map(namesOf).filter((names) => names.length > 0).map((names) => `${slash}${names.join(slash)}`),
+    ...T3_IN_HOME.map((names) => `(?:~|%7E)${slash}${names.join(slash)}`),
+  ].join("|");
+  const others = String.raw`(?:${slash}(?:Users|home|private|var|tmp|Volumes)|(?:~|%7E)[\w.-]*)${slash}(?=[^\s&#"'\x60<>)])`;
+  return new RegExp(String.raw`(?:((?:${known})${NAME_ENDS}${slash}?)|${others})([^\s&#"'\x60<>)]*)`, "gi");
+})();
 /** A file's name, as opposed to a folder's. "acme.com" is more likely the folder of a client. */
 const isFile = (name: string, folder: string) =>
   /^s?bin$/.test(folder) ||
@@ -536,26 +593,41 @@ const isFile = (name: string, folder: string) =>
 const eachPath = (words: string, change: (path: string, isLine: boolean) => string) => {
   let out = "";
   let done = 0;
+  /** From where on it is still the same address, if it stopped as a value of it is a path. */
+  let query = words.length;
   START.lastIndex = 0;
   for (let start = START.exec(words); start !== null; start = START.exec(words)) {
     const from = START.lastIndex;
-    if (start.groups!.address !== undefined) continue;
+    if (start.groups!.address !== undefined) {
+      query = words[from] === "=" ? from : words.length;
+      continue;
+    }
+    // Looks at each part of the text once, however many paths there are.
+    const isValue = start.index > query && /^[^\s<>"'`),;|\]]*=$/.test(words.slice(query, start.index).replace(BRACKETS, ""));
+    const rests = isValue ? REST_OF_VALUE : REST;
     const endOf = (rest: RegExp) => {
       rest.lastIndex = from;
       rest.exec(words);
       return Math.max(from, rest.lastIndex);
     };
-    let end = endOf(start.groups!.unix === undefined ? REST.windows : REST.unix);
+    let end = endOf(start.groups!.unix === undefined ? rests.windows : rests.unix);
     // It can go on with the other slash, and lead out of the checkout.
-    if (words[end] !== undefined && IN_CHECKOUT.test(words.slice(start.index, end))) end = Math.max(end, endOf(REST.both));
+    if (words[end] !== undefined && IN_CHECKOUT.test(words.slice(start.index, end))) end = Math.max(end, endOf(rests.both));
     // In quotes it goes on to the end of them, unless it is a command or a message.
     const quote = QUOTES[words[start.index - 1] ?? ""];
     const quoted = quote === undefined ? "" : words.slice(from, from + 500).split(quote, 2);
     if (quoted.length === 2 && !/ -| &&|[|;\n]|^\S*\.\w{1,8}[\s:]/.test(quoted[0]!)) end = Math.max(end, from + quoted[0]!.replace(/:\d[\d:-]*$/, "").length);
+    if (isValue) {
+      // A "#" in the last name is where the address goes on to a part of the page. In a folder's name it is part of that.
+      const value = words.slice(from, end);
+      const hash = value.indexOf("#", Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
+      if (hash >= 0) end = from + hash;
+    }
     // What ends a sentence or bold text isn't part of it.
     const path = words.slice(start.index, end).replace(/(?:(?<![.!*'’&=~])[.!*'’&=~]+|(?<=\.[a-z0-9]{1,8})_+)$/i, "");
     out += words.slice(done, start.index) + change(path, /^:\d/.test(words.slice(start.index + path.length, start.index + path.length + 2)));
     done = START.lastIndex = Math.max(start.index + path.length, start.index + 1);
+    query = isValue ? done : words.length;
   }
   return out + words.slice(done);
 };
@@ -602,7 +674,7 @@ const tidy = (words: string, own: ReadonlyArray<string> = []): string => {
     return someones?.[1] === "" ? A_FOLDER : nameIn(path, isLine);
   })
     // Paths as addresses have them, and as a folder's name does.
-    .replace(/(?:(?:%2F|%5C)(?:Users|home|private|var|tmp|Volumes)|(?:~|%7E)[\w.-]*)(?:%2F|%5C)[^\s&#"'`<>)]+/gi, (path) => (/(?:Users|home)(?:%2F|%5C)[^%]+$/i.test(path) ? A_FOLDER : nameIn(path)))
+    .replace(ENCODED, (path, folder, rest) => (folder !== undefined && /^[.,;:!?]*$/.test(rest) ? A_FOLDER + rest : /(?:Users|home)(?:%2F|%5C)[^%]+$/i.test(path) ? A_FOLDER : nameIn(path)))
     .replace(/(?<![\w-])-Users-[\w.-]+/g, A_FOLDER);
 };
 /** The same for every text in something, however deep. A `path` is that of a file in the PR, by which GitHub finds it. */
@@ -1398,13 +1470,20 @@ const showCheck = (pr: Pr, state: "pending" | "success" | "error", description: 
 
 // ---- T3 Code -----------------------------------------------------------------------------------
 
+/**
+ * What T3 Code's server says about itself in T3 Code's folder, or null if that can't be read. This runs inside that server,
+ * so it fails if it is another one: that has other settings, threads and copies of repos.
+ */
+const ownServer: Effect.Effect<{ readonly origin?: unknown; readonly pid?: unknown } | null, Error> = Effect.gen(function* () {
+  const server = yield* Effect.orElseSucceed(disk(async () => JSON.parse(await readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8"))), () => null);
+  if (typeof server?.pid === "number" && server.pid !== process.pid) return yield* Effect.fail(new Error("Another T3 Code runs in the folder that T3Rabbit found."));
+  return server;
+});
 /** Where this computer's T3 Code answers. `t3 mcp url` can name its address on the internet, which is slower. */
-const t3Origin = Effect.catch(
-  Effect.map(
-    disk(() => readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8")),
-    (file) => new URL(JSON.parse(file).origin).origin,
-  ),
-  () => Effect.map(sh("t3", ["mcp", "url", "--base-dir", T3_HOME]), (url) => new URL(url.trim()).origin),
+const t3Origin = Effect.flatMap(ownServer, (server) =>
+  typeof server?.origin === "string" && URL.canParse(server.origin)
+    ? Effect.succeed(new URL(server.origin).origin)
+    : Effect.map(sh("t3", ["mcp", "url", "--base-dir", T3_HOME]), (url) => new URL(url.trim()).origin),
 );
 
 const signIn = (ttl: string, flags: ReadonlyArray<string>) =>
@@ -1747,7 +1826,7 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
  * It gets a worktree of the PR's repo, or is in "No project" if T3 Code has no project for that.
  */
 const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, inProject: boolean) {
-  const { projects, home, defaultsOf, offIn, isFree } = yield* providersFor(pr.repo);
+  const { projects, home, homeAt, defaultsOf, offIn, isFree } = yield* providersFor(pr.repo);
   /** The project that turned off the default model of this one. It can be another one with the same repo. */
   const offFor = (one: any) => defaultsOf(one).slice(0, 1).map(({ instanceId }) => offIn(instanceId))[0];
   const canOpen = (one: any) => isFree || (defaultsOf(one).length > 0 && offFor(one) === undefined);
@@ -1762,7 +1841,7 @@ const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, 
   const named = model === undefined ? [] : ["--provider", model.instanceId, "--model", model.model, ...model.options.flatMap(({ id, value }) => ["--option", `${id}=${value}`])];
   const where = project === undefined ? ["--local"] : ["--worktree", `origin/${(yield* prNow(pr.url)).base}`];
   const { threadId } = yield* shJson("t3", [
-    "thread", "start", "--json", "--base-dir", T3_HOME, "--title", title, ...named, ...where, project?.id ?? REVIEW_PROJECT,
+    "thread", "start", "--json", "--base-dir", T3_HOME, "--title", title, ...named, ...where, project?.id ?? homeAt,
     `${message}\n\nNo thread had this PR, so this one is new. Check out the PR's branch before you change anything.`,
   ]);
   return threadId as string;
@@ -2036,13 +2115,15 @@ const hasRepo = Effect.fn(function* ({ repositoryIdentity, workspaceRoot, tracke
 /**
  * What T3 Code's settings say about the providers for a repo. `offIn` names the project that has one turned off, of all
  * those with the repo. `defaultsOf` has the models that T3 Code itself starts in a project: its default one, and the one for
- * when that is at its limit. `home` is "No project", where reviewers run. With `isFree`, no project with the repo has a say.
+ * when that is at its limit. `home` is "No project", where reviewers run, and `homeAt` its folder. With `isFree`, no project with the repo has a say.
  * Without a repo, only "No project" has one.
  */
 const providersFor = Effect.fn(function* (repo: string | null) {
   const projects = yield* withTools(listProjects);
   const settings = yield* readSettings();
-  const home = projects.find(({ workspaceRoot }) => workspaceRoot === REVIEW_PROJECT);
+  const isAt = (folder: string) => projects.find(({ workspaceRoot }) => workspaceRoot === folder);
+  // If that folder is a link, or in one, T3 Code goes on with a project it has where that leads.
+  const home = isAt(yield* Effect.orElseSucceed(disk(() => realpath(REVIEW_PROJECT)), () => REVIEW_PROJECT)) ?? isAt(REVIEW_PROJECT);
   /** Whether a project turns providers on or off by itself. */
   const sets = (project: any, enabled: boolean) =>
     Object.values<any>(settings.projectSettingsOverrides[project?.id ?? ""]?.providerInstances ?? {}).some((one) => one.enabled === enabled);
@@ -2056,6 +2137,7 @@ const providersFor = Effect.fn(function* (repo: string | null) {
   return {
     projects,
     home,
+    homeAt: String(home?.workspaceRoot ?? REVIEW_PROJECT),
     isFree: its.length === 0,
     offIn: (instanceId: string): string | undefined => its.find(({ id }) => !isOnFor(settings, id, instanceId))?.title,
     defaultsOf: (project: any): ReadonlyArray<Model> => {
@@ -2515,7 +2597,7 @@ type Open = { readonly name: string; readonly comment: Comment | null; readonly 
 const review = workflow(
   "t3rabbit",
   {
-    version: 6,
+    version: 7,
     payload: Schema.Struct({
       ...Pr.fields,
       /** The thread that has the PR, if one was found. */
@@ -2603,14 +2685,14 @@ const review = workflow(
         const its = `${name}${nth === 1 ? "" : ` ${nth}`}`;
         const gone = yield* step(`${its}: still so?`, { returns: Schema.String }, stillSo(pr));
         if (gone !== "" && !(goesOn && gone === REPLACED)) return { is: "gone" as const, gone };
-        const project = yield* step(
+        const { project, homeAt } = yield* step(
           `${its}: is it off for the project?`,
-          { returns: Schema.NullOr(Schema.String) },
-          Effect.map(providersFor(pr.repo), ({ offIn }) => offIn(model.instanceId) ?? null),
+          { returns: Schema.Struct({ project: Schema.NullOr(Schema.String), homeAt: Schema.String }) },
+          Effect.map(providersFor(pr.repo), ({ offIn, homeAt }) => ({ project: offIn(model.instanceId) ?? null, homeAt })),
         );
         if (project !== null) return { is: "off" as const, provider: model.instanceId, project };
         const start = {
-          project: REVIEW_PROJECT,
+          project: homeAt,
           model,
           // What it reads can be from anyone.
           runtimeMode: guarded.includes(model.instanceId) ? "auto" : "approval-required",
@@ -4124,6 +4206,7 @@ const oldReviewThreads = Effect.fn(function* (only?: string) {
 
 /** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
 const deleteOldRepos = Effect.fn(function* () {
+  yield* ownServer;
   const folder = join(CHECKOUTS, "repos");
   for (const name of (yield* listing(folder)) ?? []) {
     // Every review fetches first.

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const fs = require("fs"), a = process.argv.slice(2);
+if (a.includes("--base-dir")) fs.appendFileSync(process.env.FAKE + "/folders.log", a[a.indexOf("--base-dir") + 1] + "\n");
 if (a[0] === "auth") {
   fs.appendFileSync(process.env.FAKE + "/auth.log", a.join(" ") + "\n");
   if (a[2] === "issue") console.log(JSON.stringify({ sessionId: `sess-${fs.readFileSync(process.env.FAKE + "/auth.log", "utf8").split("\n").length - 1}`, token: a.includes("mcp-client") ? "tok-1" : "tok-app" }));
