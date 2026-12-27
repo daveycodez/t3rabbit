@@ -12,7 +12,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 1. You or your agent open a PR, or push to one.
 2. A second model reviews it. It isn't the model that wrote the code, if T3Rabbit can tell which one did.
 3. Each finding becomes a review comment on the PR, posted from your GitHub account with a T3Rabbit label.
-4. The T3 Code thread that wrote the PR gets a message. Its agent fixes the findings, or replies with why not.
+4. The T3 Code thread that wrote the PR gets a message with the findings. Its agent fixes them, or replies with why not.
 5. The next push gets reviewed too, and T3Rabbit resolves what is fixed.
 
 - **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you.
@@ -20,7 +20,9 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 - **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
 - **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
-- **Security:** On a public repo, security problems only go to your thread.
+- **Security:** On a public repo, security problems only go to your thread. So does word of a security review that failed.
+- **What others write:** Only comments by you and whoever opened the PR count, without what they quote from others. The message to your agent has all it needs, and tells it not to go by the comments on the PR.
+- **Paths:** No path of anyone's computer goes on GitHub or to your threads. A file in the PR has its path in the repo, and of any other file only the name stays. What the PR's own code has can stay, if it isn't in someone's home folder.
 
 ## What it needs
 
@@ -90,7 +92,7 @@ const ALSO_REVIEW = {
 - `"!name"` leaves someone out, and the last one that matches counts. The same goes for the repos. Who is in both lists gets `full`.
 - `"*"` is everybody. It does nothing in `full`, as any stranger could then get commands to run on your computer. T3 Code shows a warning if it is there.
 
-**People** get the findings as comments on their PR and fix them there. T3Rabbit answers them and you, and nobody else. Only you can say "remember" and "forget". Your threads hear nothing, except of a security problem on a public repo.
+**People** get the findings as comments on their PR and fix them there. T3Rabbit answers them and you, and nobody else. Only you can say "remember" and "forget". Your threads hear nothing, except of a security problem on a public repo, or that a security review failed there.
 
 As comments are all that people get, their PRs are only reviewed in repos where T3Rabbit may comment. If you can push to a repo but aren't its admin, add it to `POST_ON_TEAM_REPOS` too. T3 Code shows a warning if one is missing.
 
