@@ -1108,6 +1108,13 @@ const scenarios: any[] = [
     const at = path.join(F, "folder"); execFileSync("git", ["init", "-q", at]); fs.mkdirSync(path.join(at, "sub")); execFileSync("git", ["-C", at, "remote", "add", "origin", "https://github.com/me/app"]); const mend = breaks(at);
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w); mend(); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back(); return [...eq("no agents", none1, []), ...eq("then", models(w), ["review: gemini-4-neon"])];
   }))),
+  test("there is a file where a project's folder was: that changes nothing", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    fs.writeFileSync(path.join(F, "folder"), ""); yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
+  })),
+  test("a project is a worktree of the repo, where .git is a file: what is off there counts", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const at = path.join(F, "main"), git = (...a: string[]) => execFileSync("git", ["-C", at, "-c", "user.name=x", "-c", "user.email=x@x", ...a], { stdio: "ignore" }); fs.mkdirSync(at); git("init", "-q"); git("remote", "add", "origin", "https://github.com/me/app"); git("commit", "-q", "--allow-empty", "-m", "x"); git("worktree", "add", path.join(F, "folder"));
+    yield* pushes(w, wf); return [...eq("a file", fs.statSync(path.join(F, "folder/.git")).isFile(), true), ...eq("models", models(w), ["review: gemini-4-neon"])];
+  })),
   test("a project's folder has no repo, only an empty .git: that changes nothing", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     fs.mkdirSync(path.join(F, "folder/.git"), { recursive: true }); yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
   })),

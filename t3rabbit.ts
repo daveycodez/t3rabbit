@@ -1610,7 +1610,8 @@ const remotesIn = Effect.fn(function* (folder: string) {
   const isGone = ({ code }: { readonly code: string }) => ["ENOENT", "ENOTDIR"].includes(code);
   const place = yield* disk(async () => {
     const real = await realpath(folder).catch((error) => (isGone(error) ? null : Promise.reject(error)));
-    if (real === null) return null;
+    // There can be a file by now where the folder was.
+    if (real === null || !(await stat(real)).isDirectory()) return null;
     for (let at = real; ; at = dirname(at)) {
       // In a worktree it is a file. An empty folder is no repo.
       const inIt = await readdir(join(at, ".git")).catch((error) => (isGone(error) ? (error.code === "ENOENT" ? [] : [".git"]) : Promise.reject(error)));
