@@ -249,6 +249,19 @@ const Ask = Schema.Struct({
 });
 type Ask = typeof Ask.Type;
 
+/** Where one message about a review went. */
+const Told = Schema.Struct({
+  /** The review. */
+  about: Schema.String,
+  /** The thread that asked, or null for the one that has the PR. */
+  for: Schema.NullOr(Schema.String),
+  threadId: Schema.String,
+  environment: Schema.optional(Schema.String),
+  /** The run that is still sending it, by its key. None once the thread has it. */
+  going: Schema.optional(Schema.String),
+  at: Schema.Number,
+});
+
 /** What is known of a PR, by its address. */
 const State = Schema.Struct({
   /** The last commit that got a review, or was there when this was turned on. */
@@ -261,8 +274,8 @@ const State = Schema.Struct({
   asks: Schema.optional(Schema.Array(Ask)),
   /** When someone last asked for a review, on a PR that is only known for that. Nobody looks at it in between. */
   onlyAsked: Schema.optional(Schema.Number),
-  /** Where the last messages went: of which review, and for which thread that asked, or null for the one that has the PR. */
-  told: Schema.optional(Schema.Array(Schema.Struct({ about: Schema.String, for: Schema.NullOr(Schema.String), threadId: Schema.String, environment: Schema.optional(Schema.String) }))),
+  /** Where the messages of reviews that have several went, while any of those can still be waiting. */
+  told: Schema.optional(Schema.Array(Told)),
   /** Whether it is the user's own in a repo that REVIEW leaves out, and gets reviews since they asked for one. */
   isFollowed: Schema.optional(Schema.Boolean),
   /** A newer commit that waits for its review. */
@@ -332,7 +345,7 @@ const Untold = Schema.Struct({
   to: Schema.optional(Schema.String),
   /** Whether it only says what was found, as someone else deals with it. So it counts whatever becomes of the PR. */
   isReport: Schema.optional(Schema.Boolean),
-  /** The threads that get a message about the same review before this one: by who asked, or null for the one that has the PR. */
+  /** The threads that come before this one with a message about the same review: by who asked, or null for the one that has the PR. Only there if a review has several messages. */
   others: Schema.optional(Schema.Array(Schema.NullOr(Schema.String))),
   /** Whether nobody looks at the PR any more after this, so that no answer to it is read. */
   isOnce: Schema.optional(Schema.Boolean),
@@ -436,6 +449,19 @@ const troubleOf = (kind: string) => store.entry(`t3rabbit/trouble/${kind}`, Sche
 /** Changes what is known of a PR, if anything is. */
 const note = (url: string, change: (state: State) => State) =>
   stateOf(url).update((last) => (Option.isSome(last) ? change(last.value) : undefined));
+
+/** Notes which thread gets a message, if its review has others too. With `going` it is only on its way there. */
+const noteTold = (url: string, { about, to, others }: Pick<Untold, "about" | "to" | "others">, { threadId, environment }: Omit<Author, "model">, going?: string) =>
+  others === undefined
+    ? Effect.void
+    : note(url, (state) => ({
+        ...state,
+        told: [
+          // The others are given up by then.
+          ...(state.told ?? []).filter((one) => !(one.about === about && one.for === (to ?? null)) && Date.now() - one.at < GIVE_UP),
+          { about, for: to ?? null, threadId, ...(environment === undefined ? {} : { environment }), ...(going === undefined ? {} : { going }), at: Date.now() },
+        ],
+      }));
 
 /** Whether a name is what an entry of a list says, apart from its "!". */
 const matches = (entry: string, name: string) => {
@@ -4059,17 +4085,19 @@ const review = workflow(
     /** The thread that is to make the changes, if one asked. Any other only hears of them. */
     const taker = pr.isAsked && !isTheirs ? asked.threads[0] : undefined;
     const isTold = !isTheirs || (!(pr.isAsked && asked.threads.length > 0) && (isHidden || kept.length + (isReport ? stillKept : before.state.kept ?? []).length > 0 || (isOnlyHere && pr.isAsked === true)));
+    const rest = asked.threads.filter((one) => one !== taker);
+    const hasOthers = rest.length > (isTold ? 0 : 1);
     if (isTold && isReport) {
       const { says, more } = report();
-      yield* tell(says, more);
+      yield* tell(says, { ...more, ...(hasOthers ? { others: [] } : {}) });
     } else if (isTold) {
       const finds = (asks ? Math.max(posted.length, forAgent.length) : 0) + kept.length + stillKept.length;
-      yield* tell(says, { asks, finds, lacks: isHidden, isClean: found + finds === 0, comments, ...(taker === undefined ? {} : { to: taker }) });
+      yield* tell(says, { asks, finds, lacks: isHidden, isClean: found + finds === 0, comments, ...(taker === undefined ? {} : { to: taker }), ...(hasOthers ? { others: [] } : {}) });
     }
     const others: Array<string | null> = isTold ? [taker ?? null] : [];
-    for (const to of asked.threads.filter((one) => one !== taker)) {
+    for (const to of rest) {
       const { says, more } = report();
-      yield* tell(says, { ...more, to, others: [...others] });
+      yield* tell(says, { ...more, to, ...(hasOthers ? { others: [...others] } : {}) });
       others.push(to);
     }
     if (asked.onGitHub && isTheirs && pr.posts && !pr.checks && posted.length === 0) {
@@ -4167,6 +4195,8 @@ const tellThread = workflow(
       if (looked.outcome === "failed") return yield* later(looked.reason, before);
       arrived = looked.value;
     }
+    const hasIt = step("note who has it", { returns: Schema.Void }, Effect.asVoid(noteTold(url, told, to)));
+    if (arrived) yield* hasIt;
     if (arrived && told.isReport) return yield* skip("Told.");
     let says = "";
     if (arrived) {
@@ -4179,12 +4209,15 @@ const tellThread = workflow(
       const sent = yield* agent.try("tell", { thread: to, brief: message });
       if (told.isNews) return yield* skip("Told.");
       if (sent.outcome === "failed") {
-        if (sent.reason.includes("turn was stopped")) return yield* skip("You stopped the agent.");
+        const isStopped = sent.reason.includes("turn was stopped");
         // T3 Code says the first of a turn it lost sight of. With the second, only the answer may have been lost.
         const isLost = sent.reason.includes("may still be running");
+        if (isStopped || isLost) yield* hasIt;
+        if (isStopped) return yield* skip("You stopped the agent.");
         const isUnsure = author.environment !== undefined && sent.reason.includes("could not be started");
         return yield* later(sent.reason, isLost || isUnsure ? { threadId: to.threadId, arrived: isLost } : undefined);
       }
+      yield* hasIt;
       if (told.isReport) return yield* skip("Told.");
       says = String(sent.value);
     }
@@ -4928,22 +4961,29 @@ const look = Effect.fn(function* () {
     const author = asker ?? owner;
     const to = author?.threadId ?? null;
     /** Two that asked can be for the same thread by now, as when one moved or is the helper of the other. That gets just one. */
-    const told = message.others?.length ? (Option.getOrUndefined(yield* stateOf(url).get)?.told ?? []).filter(({ about }) => about === message.about) : [];
-    const isToo = (message.others ?? []).some((one) => {
-      const isLeft = untold.some((other) => other.url === url && other.message.about === message.about && (other.message.to ?? null) === one);
-      // What became of that thread since doesn't matter if it got its own. If the user said no to that, it went nowhere.
-      const went = told.findLast((other) => other.for === one);
-      if (went === undefined && !isLeft) return false;
-      const other = went ?? (one === null ? null : all.nowAt(one)) ?? owner;
-      return other?.threadId === author?.threadId && other?.environment === author?.environment;
-    });
-    /** Notes which thread gets it. */
-    const goesTo = ({ threadId, environment }: Omit<Author, "model">) =>
-      note(url, (last) => ({ ...last, told: [...(last.told ?? []).slice(-9), { about: message.about, for: message.to ?? null, threadId, ...(environment === undefined ? {} : { environment }) }] }));
+    let isToo = false;
+    let isGoing = false;
+    if (message.others?.length) {
+      // What goes on is asked first: once a run is over, it has noted where its message went, or left it for another try.
+      const going = (yield* runs({ workflow: MESSAGE, keyPrefix: `${url}@${message.about}/`, limit: 50 })).filter(({ endedAt }: Listed) => endedAt === null).map(({ key }: Listed) => key);
+      const left = (yield* store.entries(UNTOLD, Untold)).flatMap(({ key, value }) => (key.slice(UNTOLD.length).split(" ")[0] === url && value.about === message.about ? [value.to ?? null] : []));
+      const told = (Option.getOrUndefined(yield* stateOf(url).get)?.told ?? []).filter(({ about }) => about === message.about);
+      const isHere = (where: Omit<Author, "model"> | null) => where?.threadId === author?.threadId && where?.environment === author?.environment;
+      for (const one of message.others) {
+        const went = told.find((other) => other.for === one);
+        // What became of a thread since it got its own doesn't matter. One that waits goes wherever it would go now, and
+        // one that the user said no to goes nowhere.
+        if (went !== undefined && went.going === undefined) isToo ||= isHere(went);
+        else if (left.includes(one)) isToo ||= isHere((one === null ? null : all.nowAt(one)) ?? owner);
+        else if (went !== undefined && going.includes(went.going!)) isGoing ||= isHere(went);
+      }
+    }
     if (isToo) {
       yield* forget;
       continue;
     }
+    // It may not get there, and then this one is needed.
+    if (isGoing) continue;
     /** Asks the user first. It waits here until then, or until it is too old. */
     const askFirst = Effect.fn(function* () {
       const { about, asked = 0 } = message;
@@ -4993,7 +5033,7 @@ const look = Effect.fn(function* () {
               ? untoldOf(url, message).update((last) => (Option.isSome(last) && last.value.about !== message.about ? last.value : undefined))
               : // Its model is read from the thread itself.
                 Effect.andThen(
-                  Effect.andThen(goesTo({ threadId }), note(url, (last) => ({ ...last, author: { threadId, model: "" } }))),
+                  Effect.andThen(noteTold(url, message, { threadId }), note(url, (last) => ({ ...last, author: { threadId, model: "" } }))),
                   change({ sent: { threadId, arrived: true }, ...(message.allowed === undefined ? {} : { allowed: { to: threadId } }) }),
                 ),
           onFailure: (error) => {
@@ -5019,8 +5059,9 @@ const look = Effect.fn(function* () {
     }
     const { failed: _, ...rest } = its;
     const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
-    yield* goesTo(author);
-    yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key: `${url}@${message.about}/${message.tries}${suffixOf(message)}`, subject: url });
+    const key = `${url}@${message.about}/${message.tries}${suffixOf(message)}`;
+    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? undefined : key);
+    yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key, subject: url });
     yield* forget;
     // One that only hears of it doesn't have the PR.
     if (suffixOf(message) === "") yield* note(url, (last) => ({ ...last, author }));
