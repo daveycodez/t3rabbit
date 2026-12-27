@@ -256,12 +256,12 @@ const Told = Schema.Struct({
   about: Schema.String,
   /** The thread that asked, or null for the one that has the PR. */
   for: Schema.NullOr(Schema.String),
-  /** Null if it was for a new thread. */
+  /** Null if it was for a new thread. If T3 Code never said that it opened one, that can be any by now. */
   threadId: Schema.NullOr(Schema.String),
   environment: Schema.optional(Schema.String),
   /** Without any of these the thread has it. This is the run that is still sending it, by its key. */
   going: Schema.optional(Schema.String),
-  /** How it starts, if nobody knows whether it got there. */
+  /** How it starts, as long as nobody knows whether it got there. Also while a run is sending it, as that run can be cut off. */
   unsure: Schema.optional(Schema.String),
   /** Whether the user said that it may not go there. */
   isRefused: Schema.optional(Schema.Boolean),
@@ -5001,19 +5001,31 @@ const look = Effect.fn(function* () {
     const isBarred = isBarredAt(message);
     if (message.isReport && message.nth !== undefined) {
       // Two that asked can be for the same thread by now, as when one moved or is the helper of the other. That gets just one.
-      // What goes on is read first: once a run is over, it has noted what became of its message, or left it for another try.
-      const going = (yield* runs({ workflow: MESSAGE, keyPrefix: `${url}@${message.about}/`, limit: 50 })).filter(({ endedAt }: Listed) => endedAt === null).map(({ key }: Listed) => key);
+      const noted = Effect.map(stateOf(url).get, (state) => (Option.getOrUndefined(state)?.told ?? []).filter(({ about }) => about === message.about));
+      // What goes on is read before the rest: once a run is over, it has noted what became of its message, or left it for another try.
+      const going: Array<string> = [];
+      for (const { going: key } of yield* noted) {
+        if (key !== undefined && (yield* runs({ workflow: MESSAGE, keyPrefix: key })).some((one: Listed) => one.key === key && one.endedAt === null)) going.push(key);
+      }
       const left = (yield* store.entries(UNTOLD, Untold)).flatMap(({ key, value }) => (key.slice(UNTOLD.length).split(" ")[0] === url && value.about === message.about && value.to !== message.to ? [value] : []));
-      const here = (Option.getOrUndefined(yield* stateOf(url).get)?.told ?? []).filter((one) => one.about === message.about && isAt(one, author));
-      let isToo = here.some((one) => (one.isRefused ? isBarred : one.going === undefined && one.unsure === undefined));
-      let waits = here.some((one) => one.going !== undefined && going.includes(one.going));
-      for (const { unsure, for: by } of here) {
-        if (isToo || unsure === undefined || author === null) continue;
-        const has = yield* Effect.option(hasMessage(author, unsure, message.since));
+      const isActive = (one: typeof Told.Type) => one.going !== undefined && going.includes(one.going);
+      const told = yield* noted;
+      const here = told.filter((one) => isAt(one, author));
+      let isToo = here.some((one) => (one.isRefused ? isBarred : one.unsure === undefined));
+      // One that may have opened a new thread finds it by its title, or tries again.
+      let waits = here.some((one) => isActive(one) || (author === null && one.unsure !== undefined && left.some(({ to: by }) => (by ?? null) === one.for)));
+      // New ones are only opened on this computer.
+      for (const one of author === null ? [] : told.filter((one) => isAt(one, author) || (one.threadId === null && author.environment === undefined))) {
+        if (isToo || one.unsure === undefined || isActive(one)) continue;
+        const has = yield* Effect.option(hasMessage(author!, one.unsure, message.since));
+        const its = { ...message, to: one.for ?? undefined };
         // If its device doesn't say so now, a later look asks again.
         if (Option.isNone(has)) waits = true;
-        else yield* noteTold(url, { ...message, to: by ?? undefined }, author, has.value ? {} : null);
-        isToo ||= Option.isSome(has) && has.value;
+        else if (has.value) {
+          isToo = true;
+          yield* noteTold(url, its, author!);
+          if (one.threadId === null) yield* noteTold(url, its, one);
+        } else if (one.threadId !== null) yield* noteTold(url, its, one, null);
       }
       if (isToo) {
         yield* forget;
@@ -5065,14 +5077,16 @@ const look = Effect.fn(function* () {
             ? last.value
             : { ...rest, opened: title, tries: message.tries + 1, notBefore: now + (message.tries < 2 ? 5 : 60) * MINUTE },
         );
+        const isNew = { threadId: null };
+        yield* noteTold(url, message, isNew, { unsure: message.message.slice(0, 500) });
         // If the project is why it failed, the next try does without.
         yield* Effect.matchEffect(openThread(pr, title, forNewThread(message), message.opened === undefined, message.isReport === true), {
           onSuccess: (threadId) =>
             threadId === null
-              ? untoldOf(url, message).update((last) => (Option.isSome(last) && last.value.about !== message.about ? last.value : undefined))
+              ? Effect.andThen(noteTold(url, message, isNew, null), untoldOf(url, message).update((last) => (Option.isSome(last) && last.value.about !== message.about ? last.value : undefined)))
               : // Its model is read from the thread itself.
                 Effect.andThen(
-                  Effect.andThen(noteTold(url, message, { threadId }), note(url, (last) => ({ ...last, author: { threadId, model: "" } }))),
+                  Effect.andThen(Effect.andThen(noteTold(url, message, isNew), noteTold(url, message, { threadId })), note(url, (last) => ({ ...last, author: { threadId, model: "" } }))),
                   change({ sent: { threadId, arrived: true }, ...(message.allowed === undefined ? {} : { allowed: { to: threadId } }) }),
                 ),
           onFailure: (error) => {
@@ -5099,7 +5113,7 @@ const look = Effect.fn(function* () {
     const { failed: _, ...rest } = its;
     const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
     const key = `${url}@${message.about}/${message.tries}${suffixOf(message)}`;
-    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key });
+    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key, unsure: message.message.slice(0, 500) });
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key, subject: url });
     yield* forget;
     // One that only hears of it doesn't have the PR.
