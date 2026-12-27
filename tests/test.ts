@@ -1,5 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
@@ -28,6 +31,10 @@ quick.once("exit", (code, signal) => { console.error(`quick/server.js ended: ${s
 process.env.FAKE_PORT = await new Promise<string>((ready) => quick.stdout.once("data", (port) => ready(String(port).trim())));
 const { grade } = await import("./grade.ts");
 const { resolveProjectProviderInstanceEnabled } = await import("./.t3code/packages/contracts/src/settings.ts");
+// What T3Rabbit uses of T3 Code's inside is taken from T3 Code itself, so a test fails once that changes.
+const V2 = await import("./.t3code/packages/contracts/src/orchestrationV2.ts"), { OrchestratorMcpThreadDetail, OrchestratorMcpEnvironmentLinksResult } = await import("./.t3code/packages/contracts/src/orchestratorMcp.ts");
+const { ORCHESTRATION_PROTOCOL_VERSION, ORCHESTRATION_PROTOCOL_QUERY_PARAM } = await import("./.t3code/packages/contracts/src/environment.ts"), { WS_METHODS } = await import("./.t3code/packages/contracts/src/rpc.ts");
+const { runMigrations } = await import("./.t3code/apps/server/src/persistence/Migrations.ts"), { makePersistedServerRuntimeState } = await import("./.t3code/apps/server/src/serverRuntimeState.ts");
 
 /** T3 Code's folder. A test can move it. */
 const USUAL_FOLDER = path.join(process.env.HOME!, ".t3"); let t3Folder = USUAL_FOLDER;
@@ -55,7 +62,7 @@ let k = 0;
 const world = (name: string, agent: any, check: any) => ({ name, agent, check: (w: any) => w.server((wf: any) => check(w, wf)) });
 const later = (ms: number) => { const real = Date.now; Date.now = () => real() + ms; return () => { Date.now = real; }; };
 
-// ---- old review threads: a real database, and a T3 server that records what it is told to delete
+// ---- old review threads: a database with T3 Code's own tables, and a T3 server that records what it is told to delete
 const DAY = 86_400_000, ago = (d: number) => new Date(Date.now() - d * DAY).toISOString();
 const rows = [
   // [thread, made by workflow, run, run ended days ago, idle days, deleted, workflowStep]
@@ -66,31 +73,59 @@ const rows = [
   ["other-workflow", "nightly", "r5", 90, 90, 0, 1], ["run-gone", "t3rabbit", "r-missing", null, 90, 0, 1],
   ["not-a-step", "t3rabbit", "r1", 31, 31, 0, 0],
 ] as const;
-const database = (use = rows as readonly (typeof rows)[number][], under: readonly (readonly [string, string, number, number])[] = [], runsOf: Record<string, string> = {}, asks: Record<string, string> = {}, left: Record<string, any[]> = {}, items: readonly (readonly [string, string, string])[] = []) => {
-  const dir = path.join(t3Folder, "userdata"); fs.mkdirSync(dir, { recursive: true });
-  const db = path.join(dir, "statev2.sqlite"); fs.rmSync(db, { force: true });
-  const q = (v: any) => v === null ? "NULL" : `'${v}'`, runsMade = new Map<string, string>();
-  for (const [, w, r, ended] of use) if (r && r !== "r-missing") runsMade.set(r, `INSERT INTO workflow_runs VALUES(${q(r)},${q(w)},${q(ended === null ? null : ago(ended))});`);
-  const made = new DatabaseSync(db); made.exec(`CREATE TABLE workflow_runs(run_id TEXT, workflow TEXT, ended_at TEXT); CREATE TABLE workflow_steps(run_id TEXT, name TEXT, thread_id TEXT);
-    CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT); INSERT INTO workflow_steps VALUES('r1','fix','author-of-r1'); ${[...runsMade.values()].join("")}
-    ${use.map(([id, w, r, , idle, del, st]) => `INSERT INTO orchestration_v2_projection_threads VALUES(${q(id)},${q(ago(idle))},${q(del ? ago(1) : null)},${q(JSON.stringify({ lineage: st ? { workflowStep: true } : {}, ...(w ? { workflowRun: { environmentId: "e", runId: r, workflow: w, step: "review" } } : {}) }))});`).join("")}
-    ${under.map(([id, parent, idle, del]) => `INSERT INTO orchestration_v2_projection_threads VALUES(${q(id)},${q(ago(idle))},${q(del ? ago(1) : null)},${q(JSON.stringify({ lineage: { parentThreadId: parent, relationshipToParent: "subagent" } }))});`).join("")}
-    CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, type TEXT, status TEXT); ${items.map((item) => `INSERT INTO orchestration_v2_projection_turn_items VALUES(${item.map(q).join(",")});`).join("")}
-    CREATE TABLE orchestration_v2_projection_provider_threads(thread_id TEXT, payload_json TEXT); ${Object.entries(left).map(([id, pendingBackgroundTasks]) => `INSERT INTO orchestration_v2_projection_provider_threads VALUES(${q(id)},${q(JSON.stringify({ pendingBackgroundTasks }))});`).join("")}
-    CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT, status TEXT); CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT, status TEXT);
-    ${Object.entries(runsOf).map(([id, status]) => `INSERT INTO orchestration_v2_projection_runs VALUES(${q(id)},${q(status)});`).join("")}
-    ${Object.entries(asks).map(([id, status]) => `INSERT INTO orchestration_v2_projection_runtime_requests VALUES(${q(id)},${q(status)});`).join("")}`); made.close(); return db;
+let tables: Promise<string> | undefined;
+/** An empty database with all of T3 Code's tables, made once. */
+const emptyDatabase = () => tables ??= (async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3rabbit-tables-")), file = path.join(dir, "empty.sqlite"); process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+  await Effect.runPromise(runMigrations().pipe(Effect.provide(NodeSqliteClient.layer({ filename: file })), Effect.provide(NodeServices.layer)) as any); return file;
+})();
+let made = 0;
+/** Adds a row. What has to be in it and isn't given gets something. */
+const put = (db: DatabaseSync, table: string, row: Record<string, any>) => {
+  for (const { name, type, notnull, dflt_value, pk } of db.prepare(`PRAGMA table_info(${table})`).all() as any[]) if ((notnull || pk) && dflt_value === null) row[name] ??= type === "INTEGER" ? ++made : name.endsWith("_json") ? "{}" : `x${++made}`;
+  const names = Object.keys(row); db.prepare(`INSERT INTO ${table} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`).run(...names.map((one) => row[one]));
 };
-const t3Server = (reply: (request: any) => any = () => ({ _tag: "Success", value: { sequence: 1 } })) => Effect.promise(async () => {
-  const got: any[] = [], opened: any[] = [];
-  const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-  await new Promise((ready) => server.on("listening", ready));
-  server.on("connection", (socket: any, request: any) => {
-    opened.push([request.url, request.headers.authorization]);
-    socket.on("message", (data: any) => { const m = JSON.parse(String(data)); got.push(m); const exit = reply(m); if (exit === "close") return socket.close(); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit })); });
-  });
-  answersAt(server.address().port);
-  return { got, opened, close: () => { for (const c of server.clients) c.terminate(); server.close(); } };
+/** As T3 Code saves it, which leaves out what it doesn't know. */
+const saved = (schema: any, value: object) => JSON.stringify(Schema.encodeUnknownSync(schema)(Schema.decodeUnknownSync(schema)(value)));
+const MODEL = { providerInstanceId: "codex", modelSelection: { instanceId: "codex", model: "m" } };
+const putThread = (db: DatabaseSync, id: string, idle: number, { deleted = false, under = null, ...more }: any = {}) => {
+  const times = { createdAt: ago(500), updatedAt: ago(idle), archivedAt: null, deletedAt: deleted ? ago(1) : null };
+  put(db, "orchestration_v2_projection_threads", { thread_id: id, updated_at: times.updatedAt, deleted_at: times.deletedAt, payload_json: saved(V2.OrchestrationV2AppThreadJson, {
+    createdBy: "agent", creationSource: "server", id, projectId: "p", title: "T", ...MODEL, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, activeProviderThreadId: null, forkedFrom: null,
+    ...times, ...more, lineage: { parentThreadId: under, relationshipToParent: under && "subagent", rootThreadId: under ?? id, ...more.lineage } }) });
+};
+/** What a thread that a review made has. */
+const madeBy = (workflow: string, runId: string) => ({ workflowRun: { environmentId: "e", runId, workflow, step: "review" } }), STEP = { lineage: { workflowStep: true } };
+const putReview = (db: DatabaseSync, id: string) => putThread(db, id, 31, { ...madeBy("t3rabbit", "r1"), ...STEP });
+const putProvider = (db: DatabaseSync, thread: string, pendingBackgroundTasks: any[]) => put(db, "orchestration_v2_projection_provider_threads", { thread_id: thread, payload_json: saved(V2.OrchestrationV2ProviderThreadJson, {
+  id: "p", driver: "codex", providerInstanceId: "codex", providerSessionId: null, appThreadId: thread, ownerNodeId: null, nativeThreadRef: null, nativeConversationHeadRef: null, status: "idle", firstRunOrdinal: null, lastRunOrdinal: null, handoffIds: [], forkedFrom: null, pendingBackgroundTasks, createdAt: ago(31), updatedAt: ago(31) }) });
+/** Puts a database where T3 Code has its own. Every thread has a turn that is over, and nothing left to do. */
+const database = Effect.fn(function* (use = rows as readonly (typeof rows)[number][], change: (db: DatabaseSync) => void = () => {}) {
+  const dir = path.join(t3Folder, "userdata"), file = path.join(dir, "statev2.sqlite"), empty = yield* Effect.promise(emptyDatabase);
+  fs.mkdirSync(dir, { recursive: true }); fs.rmSync(file, { force: true }); fs.copyFileSync(empty, file); const db = new DatabaseSync(file); db.exec("BEGIN");
+  const runs = new Map(use.filter(([, , run]) => run && run !== "r-missing").map(([, workflow, run, ended]) => [run, { run_id: run, workflow, status: ended === null ? "waiting" : "completed", ended_at: ended === null ? null : ago(ended) }]));
+  for (const run of runs.values()) put(db, "workflow_runs", run);
+  for (const [id, workflow, run, , idle, deleted, step] of use) {
+    putThread(db, id, idle, { deleted: !!deleted, ...(workflow ? madeBy(workflow, run!) : {}), ...(step ? STEP : {}) }); putProvider(db, id, []);
+    put(db, "orchestration_v2_projection_runs", { thread_id: id, status: "completed" }); put(db, "orchestration_v2_projection_turn_items", { thread_id: id, type: "command_execution", status: "completed" });
+  }
+  change(db); db.exec("COMMIT"); db.close(); return file;
+});
+/** What T3 Code's tools say of a thread is what the database had at first, or what `says` has for it. */
+const t3Server = (says: Record<string, any> = {}) => Effect.promise(async () => {
+  const got: any[] = [], file = path.join(t3Folder, "userdata/statev2.sqlite"), at = new Map<string, string>();
+  const db = fs.existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null; try { for (const { id, idle } of db?.prepare("SELECT thread_id AS id, updated_at AS idle FROM orchestration_v2_projection_threads").all() as any[]) at.set(id, idle); } catch {} db?.close();
+  const read = (id: string) => {
+    const its = says[id] ?? {}; if (its.error) return { isError: true, content: [{ type: "text", text: its.error }] };
+    return { structuredContent: { thread: { threadId: id, status: "completed", pendingRequestCount: 0, updatedAt: at.get(id), ...its }, items: [], recentRuns: [] } };
+  };
+  const http1 = http.createServer((q, r) => { let b = ""; q.on("data", (d) => b += d).on("end", () => { const m = b ? JSON.parse(b) : {}; r.writeHead(m.id === undefined ? 202 : 200, { "content-type": "application/json", "mcp-session-id": "s1" }).end(m.id === undefined ? "" : JSON.stringify({ jsonrpc: "2.0", id: m.id, result: m.method === "initialize" ? {} : read(m.params.arguments.threadId) })); }); });
+  // As T3 Code does, it only takes those that go by the same version.
+  const server = new WebSocketServer({ server: http1, verifyClient: ({ req }: any) => new URL(req.url, "http://t3").searchParams.get(ORCHESTRATION_PROTOCOL_QUERY_PARAM) === String(ORCHESTRATION_PROTOCOL_VERSION) });
+  await new Promise<void>((ready) => http1.listen(0, "127.0.0.1", ready));
+  server.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); Schema.decodeUnknownSync(V2.OrchestrationV2Command)(m.payload); if (m.tag === V2.ORCHESTRATION_V2_WS_METHODS.dispatchCommand) got.push(m); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success", value: { sequence: 1 } } })); }));
+  const port = (http1.address() as any).port; answersAt(port);
+  return { got, port, deleted: () => got.map((m) => m.payload.threadId).sort(), close: () => { for (const c of server.clients) c.terminate(); http1.closeAllConnections(); http1.close(); answersAt(usual); } };
 });
 /** Deletes old review threads, and gives the run once it is over. */
 const cleans = Effect.fn(function* (wf: any) { const { runId } = yield* wf.start("t3rabbit-cleanup", { scheduledAt: "2026-01-01T00:00:00.000Z" }, { idempotencyKey: `c${++k}` }); yield* wf.waitFor(runId, (run: any) => ENDS.includes(run.status)).pipe(Effect.timeoutOption("40 seconds")); return runsOf("t3rabbit-cleanup").find((run: any) => run.id === runId); });
@@ -105,7 +140,7 @@ const none = () => ({ ending: "failed", detail: "no agent here" });
 // ---- linked devices: T3's tools, with the threads each device would list, two to a page
 const device = (id: string, status = "reachable") => ({ environmentId: id, label: `Mac ${id}`, status });
 let usual = 0;
-const answersAt = (port: number, folder = t3Folder, pid = process.pid) => { fs.mkdirSync(path.join(folder, "userdata"), { recursive: true }); fs.writeFileSync(path.join(folder, "userdata/server-runtime.json"), JSON.stringify({ pid, origin: `http://127.0.0.1:${port}` })); };
+const answersAt = (port: number, folder = t3Folder, pid = process.pid, more = {}) => { fs.mkdirSync(path.join(folder, "userdata"), { recursive: true }); fs.writeFileSync(path.join(folder, "userdata/server-runtime.json"), JSON.stringify({ ...Effect.runSync(makePersistedServerRuntimeState({ config: {} as any, port })), pid, ...more })); };
 /** What T3 Code says it has, as it was found to say it. `old` ones are only there when searched for. */
 const effort = (id: string) => ({ id, values: ["low", "medium", "high", "xhigh"], default: "medium" }), tier = { id: "serviceTier", values: ["default", "priority"], default: "priority" };
 const CODEX = { providerInstanceId: "codex", driverKind: "codex", displayName: "Codex", models: [{ id: "gpt-6-astra", old: true }, { id: "gpt-6.2-sol", options: [effort("reasoningEffort"), tier] }, { id: "gpt-6.3-astra", options: [effort("reasoningEffort"), tier, { id: "cyberAccessProgram", values: ["standard"] }] }, { id: "gpt-6.2-astra", old: true }] };
@@ -162,7 +197,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
-  return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); answersAt(usual); } };
+  return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); } };
 });
 const wake = (id: string) => edit((s) => { s.devices.find((d: any) => d.environmentId === id).status = "reachable"; });
 /**
@@ -193,10 +228,10 @@ const reset = (o: any = {}) => {
   fs.rmSync(F, { recursive: true, force: true }); fs.mkdirSync(process.env.HOME!, { recursive: true }); fs.cpSync(fresh.repo, O, { recursive: true }); const { sha } = fresh;
   // Where the test has T3 Code's folder, and what is left of an old one.
   if (t3Folder.endsWith("-link")) { fs.mkdirSync(MOVED, { recursive: true }); fs.symlinkSync(MOVED, t3Folder); }
-  if (t3Folder !== USUAL_FOLDER) { answersAt(1, USUAL_FOLDER); fs.writeFileSync(path.join(USUAL_FOLDER, "userdata/environment-id"), "old\n"); }
+  if (t3Folder !== USUAL_FOLDER) { answersAt(1, USUAL_FOLDER); }
   const { pr: its, ...rest } = o;
   fs.writeFileSync(S, JSON.stringify({ threads: [thread()], prs: [{ url, number: 7, title: "Add it", repo: "me/app", sha, state: "OPEN", ...its }], ...rest }));
-  answersAt(usual); fs.writeFileSync(path.join(t3Folder, "userdata/environment-id"), "home\n"); lastPush = "";
+  answersAt(usual); lastPush = "";
   // Where T3 Code has its database. What T3Rabbit looks up there are the steps of the engine under test.
   fs.symlinkSync(process.env.STEPS_DB!, path.join(t3Folder, "userdata/statev2.sqlite"));
   return sha;
@@ -1552,7 +1587,7 @@ const scenarios: any[] = [
   }), Effect.fn(function* (w: any, wf: any) {
     yield* opens(w, wf); const its = (one: string) => path.join(t3Folder, one), old = t3Folder === USUAL_FOLDER ? [] : fs.readdirSync(USUAL_FOLDER, { recursive: true });
     return [...eq("comment", comments().map((c: any) => [c.at, c.says]), [["a.txt:1", "**Minor: T**\n\nSee src/new.ts and x.json"]]), ...eq("reviewer", w.turns[0]?.project, its("scratch")), ...eq("new thread", opened().map((one) => one.project), [its("scratch")]), ...eq("checkout", w.turns[0]?.prompt.includes(`checked out in ${its("t3rabbit/runs/")}`), true),
-      ...eq("t3", [...new Set(fs.readFileSync(path.join(F, "folders.log"), "utf8").trim().split("\n"))], [t3Folder]), ...eq("copies", fs.readdirSync(its("t3rabbit/repos")), ["me__app"]), ...eq("old folder", old.sort(), t3Folder === USUAL_FOLDER ? [] : ["userdata", "userdata/environment-id", "userdata/server-runtime.json"])];
+      ...eq("t3", [...new Set(fs.readFileSync(path.join(F, "folders.log"), "utf8").trim().split("\n"))], [t3Folder]), ...eq("copies", fs.readdirSync(its("t3rabbit/repos")), ["me__app"]), ...eq("old folder", old.sort(), t3Folder === USUAL_FOLDER ? [] : ["userdata", "userdata/server-runtime.json"])];
   }))))),
   ...[true, false].map((isThere) => movedTo(path.join(F, "data/Acme T3-link"), () => [`${MOVED}-link`], test(`T3 Code's folder is a link, and T3 Code has "No project" ${isThere ? "where that leads" : "under both names"}: the one where it leads is used`, () => ({ threads: [], projects: [...(isThere ? [] : [{ ...HOME_PROJECT, id: "p9", workspaceRoot: path.join(t3Folder, "scratch") }]), { ...HOME_PROJECT, workspaceRoot: path.join(MOVED, "scratch") }] }), () => ({ review: rev2([A]), tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     fs.mkdirSync(path.join(MOVED, "scratch"), { recursive: true }); yield* opens(w, wf); const at = path.join(MOVED, "scratch");
@@ -1563,13 +1598,13 @@ const scenarios: any[] = [
     return [...eq("signed in", fs.existsSync(path.join(F, "auth.log")), false), ...eq("turns", turns(w), []), ...eq("asked for its address", fs.existsSync(path.join(F, "folders.log")), false)];
   }))),
   ...[["has old threads", rows], ["has none", []]].map(([what, use]: any) => world(`another T3 Code runs in the folder that T3Rabbit found, and ${what}: cleanup deletes nothing`, none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); database(use); const server = yield* t3Server(), port = Number(new URL(JSON.parse(fs.readFileSync(path.join(t3Folder, "userdata/server-runtime.json"), "utf8")).origin).port);
+    reset(); yield* database(use); const server = yield* t3Server(), { port } = server;
     const copy = path.join(t3Folder, "t3rabbit/repos/me__app/.git"), long = new Date(Date.now() - 40 * DAY); fs.mkdirSync(copy, { recursive: true }); fs.writeFileSync(path.join(copy, "FETCH_HEAD"), ""); fs.utimesSync(path.join(copy, "FETCH_HEAD"), long, long);
-    answersAt(port, t3Folder, process.pid + 1); const end = yield* cleans(wf), left = fs.existsSync(copy); answersAt(port); const then = yield* cleans(wf); server.close(); answersAt(usual);
+    answersAt(port, t3Folder, process.pid + 1); const end = yield* cleans(wf), left = fs.existsSync(copy); answersAt(port); const then = yield* cleans(wf); server.close();
     return [...eq("said", [end?.status, end?.title, end?.detail], ["stopped", "Can't delete old review threads", "Another T3 Code runs in the folder that T3Rabbit found."]), ...eq("copy is left", left, true), ...eq("in its own folder", [then?.detail, fs.existsSync(copy), server.got.length], use.length > 0 ? ["Deleted 2 old review threads.", false, 2] : ["Deleted 0 old review threads.", false, 0])];
   }))),
   movedTo(path.join(F, "data/Acme T3"), () => [MOVED], world("old review threads are deleted from the database in T3 Code's folder, wherever that is", none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); database(); const server = yield* t3Server(), end = yield* cleans(wf); server.close();
+    reset(); yield* database(); const server = yield* t3Server(), end = yield* cleans(wf); server.close();
     return [...eq("said", end?.detail, "Deleted 2 old review threads."), ...eq("deleted", server.got.length, 2)];
   }))),
 
@@ -1578,29 +1613,105 @@ const scenarios: any[] = [
     ["old review threads are deleted, and nothing else", rows],
     ["threads of other workflows are left alone, also of one called pr-review", [...rows, ["other-pr-review", "pr-review", "r6", 90, 90, 0, 1], ["other-like-it", "t3rabbit-too", "r7", 90, 90, 0, 1]]],
   ].map(([name, use]: any) => world(name, none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); database(use); const server = yield* t3Server(); const end = yield* cleans(wf); server.close(); answersAt(usual);
-    return [...eq("said", end?.detail, "Deleted 2 old review threads."), ...eq("deleted", server.got.map((m: any) => m.payload.threadId).sort(), ["old-review", "old-security"])];
+    reset(); yield* database(use); const server = yield* t3Server(); const end = yield* cleans(wf); server.close();
+    return [...eq("said", end?.detail, "Deleted 2 old review threads."), ...eq("deleted", server.deleted(), ["old-review", "old-security"])];
   }))),
   // The lock is let go by a timer here, so this also shows that nothing else stands still meanwhile.
   world("cleanup waits for a database that is in use, and T3 Code goes on meanwhile", none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); const busy = new DatabaseSync(database()); busy.exec("BEGIN EXCLUSIVE"); let isFree = false; setTimeout(() => { isFree = true; busy.close(); }, 1500);
-    const server = yield* t3Server(), end = yield* cleans(wf); server.close(); answersAt(usual);
+    reset(); const file = yield* database(), server = yield* t3Server(), busy = new DatabaseSync(file); busy.exec("BEGIN EXCLUSIVE"); let isFree = false; setTimeout(() => { isFree = true; busy.close(); }, 1500);
+    const end = yield* cleans(wf); server.close();
     return [...eq("free", isFree, true), ...eq("said", end?.detail, "Deleted 2 old review threads."), ...eq("deleted", server.got.length, 2)];
   })),
   { ...world("the database can only be read", none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); const db = database(), end = yield* cleans(wf), left = new DatabaseSync(db, { readOnly: true }), n = left.prepare("SELECT count(*) AS n FROM workflow_runs").get()!.n; left.close();
+    reset(); const db = yield* database(), end = yield* cleans(wf), left = new DatabaseSync(db, { readOnly: true }), n = left.prepare("SELECT count(*) AS n FROM workflow_runs").get()!.n; left.close();
     return [...eq("said", [end?.status, end?.title, end?.detail], ["stopped", "Can't delete old review threads", "Can't read T3 Code's database: attempt to write a readonly database"]), ...eq("runs left", n, 5)];
-  })), change: (source: string) => source.replace("`WITH RECURSIVE", "`DELETE FROM workflow_runs WHERE ended_at < $before RETURNING run_id AS id; WITH RECURSIVE") },
+  })), change: (source: string) => source.replace("`WITH RECURSIVE", "`DELETE FROM workflow_runs WHERE ended_at < $before AND ended_at GLOB $time RETURNING run_id AS id; WITH RECURSIVE") },
   // Its read never ends, and says every 20 ms that it still goes on. T3 Code lets a step go on when its run is cancelled.
   { name: "a read ends when T3 Code's engine stops", agent: none, check: Effect.fn(function* (w: any) {
-    reset(); const beat = `${database()}.beat`, went = (ms: number) => Effect.gen(function* () { fs.rmSync(beat, { force: true }); for (let i = 0; i < ms / 20 && !fs.existsSync(beat); i++) yield* Effect.sleep(20); return fs.existsSync(beat); });
+    reset(); const beat = `${yield* database()}.beat`, went = (ms: number) => Effect.gen(function* () { fs.rmSync(beat, { force: true }); for (let i = 0; i < ms / 20 && !fs.existsSync(beat); i++) yield* Effect.sleep(20); return fs.existsSync(beat); });
     const began = yield* w.server(Effect.fn(function* (wf: any) { yield* wf.start("t3rabbit-cleanup", { scheduledAt: "2026-01-01T00:00:00.000Z" }, { idempotencyKey: `c${++k}` }); return yield* went(10_000); }));
     yield* Effect.sleep(500); return [...eq("began", began, true), ...eq("goes on", yield* went(1000), false)];
   }), change: (source: string) => source.replace("  let rows;\n", '  for (;;) { require("node:fs").writeFileSync(workerData.file + ".beat", ""); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); }\n  let rows;\n') },
   world("a database that is gone is said so, and not made anew", none, Effect.fn(function* (_w: any, wf: any) {
-    reset(); const db = database(); fs.rmSync(db); const end = yield* cleans(wf);
+    reset(); const db = yield* database(); fs.rmSync(db); const end = yield* cleans(wf);
     return [...eq("said", [end?.status, end?.title, end?.detail], ["stopped", "Can't delete old review threads", "Can't read T3 Code's database: unable to open database file"]), ...eq("made", fs.existsSync(db), false)];
   })),
+
+  // ---- What T3Rabbit uses of T3 Code's inside, once that is another. Nothing is deleted if there is any doubt.
+  world("T3 Code still has all that T3Rabbit uses of its inside", none, Effect.fn(function* () {
+    yield* Effect.void; const state = Effect.runSync(makePersistedServerRuntimeState({ config: {} as any, port: 1 })), source = fs.readFileSync(FILE, "utf8");
+    return [...eq("server-runtime.json", [state.version, state.pid, state.origin], [1, process.pid, "http://127.0.0.1:1"]), ...has("connection", source, `const T3_PROTOCOL = ${ORCHESTRATION_PROTOCOL_VERSION};`), ...eq("settings", WS_METHODS.serverGetSettings, "server.getSettings"),
+      ...eq("a thread", ["threadId", "status", "pendingRequestCount", "pendingBackgroundTasks", "updatedAt"].filter((one) => !(one in OrchestratorMcpThreadDetail.fields)), []), ...eq("this computer", "environmentId" in OrchestratorMcpEnvironmentLinksResult.fields, true)];
+  })),
+  // With each state that T3 Code has for these. Those that aren't over keep the thread.
+  world("an old review thread stays while anything in it isn't over, and so does one in a state that nobody knows", none, Effect.fn(function* (_w: any, wf: any) {
+    const kinds = [["runs", V2.OrchestrationV2RunStatus.literals, {}], ["turn_items", V2.OrchestrationV2TurnItemStatus.literals, { type: "command_execution" }], ["runtime_requests", V2.OrchestrationV2RuntimeRequest.fields.status.literals, {}]] as const;
+    reset(); yield* database(rows, (db) => {
+      for (const [table, all, row] of kinds) for (const status of [...all, "pondering"]) { putReview(db, `${table} ${status}`); put(db, `orchestration_v2_projection_${table}`, { thread_id: `${table} ${status}`, status, ...row }); }
+      putReview(db, "background"); putProvider(db, "background", [{ taskId: "t", kind: "command" }]);
+    });
+    const server = yield* t3Server(), end = yield* cleans(wf); server.close();
+    return [...eq("deleted", server.deleted(), ["old-review", "old-security", ...["cancelled", "completed", "failed", "interrupted", "rolled_back"].map((is) => `runs ${is}`), ...["cancelled", "expired", "resolved"].map((is) => `runtime_requests ${is}`), ...["cancelled", "completed", "failed", "interrupted"].map((is) => `turn_items ${is}`)]), ...eq("said", end?.detail, "Deleted 14 old review threads.")];
+  })),
+  world("an old review thread stays while one under it is in use, also further down", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(rows, (db) => {
+      for (const id of ["idle", "talked to", "at it", "further down"]) { putReview(db, id); putThread(db, `under ${id}`, id === "talked to" ? 2 : 31, { under: id }); }
+      put(db, "orchestration_v2_projection_runs", { thread_id: "under at it", status: "running" }); putThread(db, "last", 2, { under: "under further down" }); putThread(db, "gone", 2, { under: "idle", deleted: true });
+    });
+    const server = yield* t3Server(), end = yield* cleans(wf); server.close();
+    return [...eq("deleted", server.deleted(), ["idle", "old-review", "old-security"]), ...eq("said", end?.detail, "Deleted 3 old review threads.")];
+  })),
+  ...([
+    ["a table has another name", "ALTER TABLE orchestration_v2_projection_provider_threads RENAME TO other", "Can't read T3 Code's database: no such table: orchestration_v2_projection_provider_threads"],
+    ["a column has another name", "ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN status TO state", "Can't read T3 Code's database: no such column: turn.status"],
+    ["what a thread is under is elsewhere", "UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(payload_json, '$.lineage.parentThreadId') WHERE thread_id = 'my-thread'", "T3 Code keeps its threads in a way that T3Rabbit doesn't know, so it deletes none."],
+    ["what a thread is under is more than an id", "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.lineage.parentThreadId', json('{}')) WHERE thread_id = 'my-thread'", "T3 Code keeps its threads in a way that T3Rabbit doesn't know, so it deletes none."],
+    ["times are numbers", "UPDATE orchestration_v2_projection_threads SET updated_at = 1798000000000", "T3 Code keeps its threads in a way that T3Rabbit doesn't know, so it deletes none."],
+    ["the times of runs are numbers", "UPDATE workflow_runs SET ended_at = 1798000000000", null],
+    ["what still goes on in the background is elsewhere", "UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_remove(payload_json, '$.pendingBackgroundTasks')", null],
+    ["which workflow made a thread is elsewhere", "UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(payload_json, '$.workflowRun')", null],
+  ] as [string, string, string | null][]).map(([what, change, why]) => world(`T3 Code's database is another, as ${what}: nothing is deleted`, none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(rows, (db) => db.exec(change)); const server = yield* t3Server(Object.fromEntries(rows.map(([id]) => [id, { updatedAt: ago(90) }]))), end = yield* cleans(wf); server.close();
+    return [...eq("deleted", server.deleted(), []), ...eq("said", [end?.status, end?.detail], why === null ? ["skipped", "Deleted 0 old review threads."] : ["stopped", why])];
+  }))),
+  world("none of the columns that the search for old threads uses can be gone without it failing", none, Effect.fn(function* (_w: any, wf: any) {
+    const problems: string[] = [];
+    for (const [table, ...columns] of [["orchestration_v2_projection_threads", "thread_id", "updated_at", "deleted_at", "payload_json"], ["orchestration_v2_projection_runs", "thread_id", "status"], ["orchestration_v2_projection_runtime_requests", "thread_id", "status"], ["orchestration_v2_projection_provider_threads", "thread_id", "payload_json"], ["orchestration_v2_projection_turn_items", "thread_id", "type", "status"], ["workflow_runs", "run_id", "workflow", "ended_at"]]) for (const column of columns) {
+      reset(); yield* database(rows, (db) => db.exec(`ALTER TABLE ${table} RENAME COLUMN ${column} TO other`)); const server = yield* t3Server(Object.fromEntries(rows.map(([id]) => [id, { updatedAt: ago(90) }]))), end = yield* cleans(wf); server.close();
+      problems.push(...eq(`${table}.${column}`, [server.deleted(), end?.status, end?.detail?.startsWith("Can't read T3 Code's database: no such column")], [[], "stopped", true]));
+    }
+    return problems;
+  })),
+  world("a thread that is old by the database stays if T3 Code itself doesn't say so, of it or one under it", none, Effect.fn(function* (_w: any, wf: any) {
+    const says: Record<string, any> = { running: { status: "running" }, pondering: { status: "pondering" }, "no status": { status: undefined }, asks: { pendingRequestCount: 1 }, "no requests": { pendingRequestCount: undefined }, waits: { blockedOnThreadWait: true }, background: { pendingBackgroundTasks: [{ taskId: "t", kind: "command" }] },
+      recent: { updatedAt: ago(1) }, "no time": { updatedAt: undefined }, "odd time": { updatedAt: "a while ago" }, another: { threadId: "my-thread" }, gone: { error: '{"code":"thread_not_found"}' }, "under parent": { updatedAt: ago(1) } };
+    reset(); yield* database(rows, (db) => { for (const id of Object.keys(says)) if (id !== "under parent") putReview(db, id); putReview(db, "parent"); putThread(db, "under parent", 31, { under: "parent" }); });
+    const server = yield* t3Server(says), end = yield* cleans(wf); server.close();
+    return [...eq("deleted", server.deleted(), ["old-review", "old-security"]), ...eq("said", end?.detail, "Deleted 2 old review threads.")];
+  })),
+  world("T3 Code can't be asked about a thread: none is deleted", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(); const server = yield* t3Server({ "old-review": { error: "no such tool" }, "old-security": { error: "no such tool" } }), end = yield* cleans(wf); server.close();
+    return [...eq("deleted", server.deleted(), []), ...eq("status", end?.status, "stopped"), ...has("said", end?.detail ?? "", "no such tool")];
+  })),
+  { ...world("T3 Code's own connection has another version: nothing is deleted", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(); const server = yield* t3Server(), end = yield* cleans(wf); server.close();
+    return [...eq("deleted", server.deleted(), []), ...eq("said", [end?.status, end?.title], ["stopped", "Can't delete old review threads"])];
+  })), change: (source: string) => source.replace(/const T3_PROTOCOL = \d+;/, "const T3_PROTOCOL = 1;") },
+  ...([["has another version", { version: 2 }], ["doesn't say which process it is", { pid: undefined }], ["is gone", null]] as const).map(([what, more]) => world(`server-runtime.json ${what}: nothing is deleted`, none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); yield* database(); const server = yield* t3Server(), copy = path.join(t3Folder, "t3rabbit/repos/me__app/.git"), long = new Date(Date.now() - 40 * DAY); fs.mkdirSync(copy, { recursive: true }); fs.writeFileSync(path.join(copy, "FETCH_HEAD"), ""); fs.utimesSync(path.join(copy, "FETCH_HEAD"), long, long);
+    if (more === null) fs.rmSync(path.join(t3Folder, "userdata/server-runtime.json")); else answersAt(server.port, t3Folder, process.pid, more); const end = yield* cleans(wf); server.close();
+    return [...eq("deleted", server.deleted(), []), ...eq("copy is left", fs.existsSync(copy), true), ...eq("status", end?.status, "stopped"), ...has("said", end?.detail ?? "", "T3Rabbit can't tell whether")];
+  }))),
+  // An older message waits in the queue all the while. Which one can't be told, so it stays, and the reviews and messages go on.
+  ...([
+    ["another version, and its database has other tables", { version: 2, pid: 1, origin: "http://127.0.0.1:1" }, "tables"], ["an address of another kind, and its database is no database", { origin: "unix:/tmp/t3.sock" }, "text"], ["nothing in it, and its database is gone", null, "gone"],
+  ] as const).map(([what, more, db]) => test(`T3 Code's server-runtime.json has ${what}: reviews and messages go on`, {}, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: [() => ({ reply: "", held: () => read().busy }), () => { resolveAll(); return { reply: "" }; }] }), Effect.fn(function* (w: any, wf: any) {
+    const at = path.join(t3Folder, "userdata/statev2.sqlite"); fs.rmSync(at); if (db === "text") fs.writeFileSync(at, "not a database, but long enough to be read as if it were one"); if (db === "tables") { const other = new DatabaseSync(at); other.exec("CREATE TABLE workflow_steps_2(id TEXT)"); other.close(); }
+    if (more === null) fs.writeFileSync(path.join(t3Folder, "userdata/server-runtime.json"), ""); else answersAt(usual, t3Folder, process.pid, more);
+    edit((s) => { s.busy = true; s.port = usual; }); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 1); const { key } = w.turns.at(-1); edit((s) => { s.queue = { "T-author": [[key, "x"]] }; });
+    push(); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 2); edit((s) => { s.busy = false; }); yield* until(over);
+    return [...eq("reviews", runsOf().map((r: any) => r.status), ["completed", "completed"]), ...eq("comments", comments().length, 2), ...eq("messages", runsOf("t3rabbit-message").map((r: any) => r.status), ["skipped", "skipped"])];
+  }))),
 ];
 let first = "";
 
