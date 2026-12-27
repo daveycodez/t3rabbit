@@ -3087,9 +3087,10 @@ const stillOut = Effect.fn(function* (outs: ReadonlyArray<Out>) {
       if (last === undefined || (last !== null && last <= Date.now() && out.said !== null && out.said > Date.now())) return out;
       return null;
     }
-    // The first it says of it, or the same as before: a few seconds more or less are no other time.
-    if (last === undefined) return { ...out, read };
-    if (read === null || (last !== null && Math.abs(read - last) < 5 * MINUTE)) return was;
+    // The first time it says, which can come after it only said that it is out.
+    if (last === undefined || last === null) return { ...out, read };
+    // The same as before: a few seconds more or less are no other time.
+    if (read === null || Math.abs(read - last) < 5 * MINUTE) return was;
     // It is another limit by now, so what the turn said doesn't count any more.
     return { ...out, said: null, read };
   });
@@ -3966,7 +3967,11 @@ const review = workflow(
         else {
           const ready = round === 1 && begun.ready !== undefined ? begun.ready : yield* readyFor(job, round);
           const first = firstOf(ready, job.use);
-          /** Everything goes on saying that it waits until a reviewer is at it for a minute, as one that is still out fails right away. */
+          let isShown = false;
+          /**
+           * Everything goes on saying that it waits until a reviewer is at it for a minute, as one that is still out fails right
+           * away. Each of them has its own minute, and only the first to get there shows it.
+           */
           const goesOn = Effect.fn(function* (begins: Turn) {
             let at: number | null = begins.nth;
             for (let minute = 1; at !== null; minute++) {
@@ -3983,10 +3988,15 @@ const review = workflow(
                   for (let next: Turn | undefined = begins; next !== undefined; next = turns.find(({ after }) => after === turn.nth)) turn = turns.find(({ nth }) => nth === next!.nth) ?? next;
                   if (turn.is !== "on") return null;
                   if (turn.nth !== before) return turn.nth;
-                  if ((yield* stillSo(pr)) !== "") return null;
-                  yield* stuckOf(run.id).delete;
-                  yield* showWait(undefined);
-                  yield* tellNews("back", `${signed(null)}${nameOf(turn.model.model)} is back and has started reviewing ${linkTo(pr)}.`);
+                  if ((yield* stillSo(pr)) !== "" || isShown) return null;
+                  isShown = true;
+                  const show = Effect.gen(function* () {
+                    yield* stuckOf(run.id).delete;
+                    yield* showWait(undefined);
+                    yield* tellNews("back", `${signed(null)}${nameOf(turn.model.model)} is back and has started reviewing ${linkTo(pr)}.`);
+                  });
+                  // If that fails, the next try or another one shows it.
+                  yield* Effect.onError(show, () => Effect.sync(() => { isShown = false; }));
                   return null;
                 }),
               );
