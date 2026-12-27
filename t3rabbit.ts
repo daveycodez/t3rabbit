@@ -2990,22 +2990,28 @@ const setUpOneOf = (list: ReadonlyArray<string>) => {
   return named.length === 0 ? "Choose a default model there." : `Set up one of these there: ${named.join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""}`;
 };
 const OTHERS = "all other repos";
-/** What both of these entries can stand for, as entries of an owner or a repo's name. None if there is nothing. */
-const inBoth = (a: string, b: string) => {
+/** All that both of these entries can stand for, as entries: "*a*" and "*b*" have "*a*b*" and "*b*a*". */
+const inBoth = (a: string, b: string): ReadonlyArray<string> => {
   // If one has all that the other can stand for, only the other matters.
   if (matches(a, b)) return [b];
   if (matches(b, a)) return [a];
-  const [one, other] = [a.split("*"), b.split("*")];
-  const longer = (x = "", y = "") => (x.length > y.length ? x : y);
-  const [start, end] = [longer(one[0], other[0]), longer(one.at(-1), other.at(-1))];
-  const middle = [...one.slice(1, -1), ...other.slice(1, -1)];
-  // "api-*" and "*-v1" also have "api-v1", where the "-" is part of both.
-  const shared = middle.length > 0 ? [] : [...end].flatMap((_, at) => (start.endsWith(end.slice(0, at + 1)) ? [start + end.slice(at + 1)] : []));
-  return [[start, ...middle, end].join("*"), ...shared].filter((both) => matches(a, both) && matches(b, both));
+  if (a[0] !== "*" && b[0] === "*") return inBoth(b, a);
+  const without = () => [...inBoth(a.slice(1), b), ...(b === "" ? [] : inBoth(a, b.slice(1)).map((rest) => (b[0] === "*" ? rest : b[0] + rest)))];
+  // Where both have a "*", one of them ends first.
+  if (a[0] === "*") return [...new Set(b[0] === "*" ? without().map((rest) => `*${rest}`.replace(/^\*+/, "*")) : without())];
+  return a[0] === b[0] ? inBoth(a.slice(1), b.slice(1)).map((rest) => a[0] + rest) : [];
 };
-/** Whether a list of people has any that no later entry leaves out. */
+/** The same for repos, without what another one has too. */
+const reposInBoth = (a: string, b: string) => {
+  const all = inBoth(a, b).filter((one) => one.split("/").length === 2);
+  return all.filter((one) => !all.some((other) => other !== one && matches(other, one)));
+};
+/** Whether a list of people has any that no later entry leaves out. "!t*" leaves out names, and not the team. */
 const hasAnyone = (list: ReadonlyArray<string>) =>
-  list.some((one, at) => !one.startsWith("!") && !list.slice(at).some((later) => later.startsWith("!") && matches(later, one)));
+  list.some((one, at) => {
+    const isOut = (later: string) => later.startsWith("!") && (isTeam(one) ? isTeam(later) || matches(later, "*") : matches(later, one));
+    return !one.startsWith("!") && !list.slice(at).some(isOut);
+  });
 /**
  * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
  * To find those, this tries a repo for all entries of the settings that can share one. With `readers`, only those of repos
@@ -3013,21 +3019,14 @@ const hasAnyone = (list: ReadonlyArray<string>) =>
  */
 const reviewerLists = (role: "models" | "readers" = "models") => {
   const keys = Object.keys(REVIEWERS);
-  const partsOf = (entry: string) => {
-    const [owner = "", name = "*"] = entry.replace(/^!/, "").toLowerCase().split("/");
-    return { owner, name };
-  };
-  let shared = [...new Set(REVIEW)].map(partsOf);
-  for (const setting of [[...keys, "*"], ...(role === "readers" ? [Object.keys(ALSO_REVIEW)] : [])]) {
-    const others = setting.map(partsOf);
-    const both = shared.flatMap((one) =>
-      others.flatMap((other) => inBoth(one.owner, other.owner).flatMap((owner) => inBoth(one.name, other.name).map((name) => `${owner}/${name}`))),
-    );
-    shared = [...new Set(both)].map(partsOf);
+  let shared = ["*/*"];
+  for (const setting of [REVIEW, [...keys, "*"], ...(role === "readers" ? [Object.keys(ALSO_REVIEW)] : [])]) {
+    const entries = [...new Set(setting.map((entry) => entry.replace(/^!/, "").replace(/\*+/g, "*").toLowerCase()))];
+    shared = [...new Set(shared.flatMap((one) => entries.flatMap((other) => reposInBoth(one, other))))];
   }
-  // No name on GitHub has a "~", so that is none in the settings.
+  // No name on GitHub has a "~", so a later entry that has this repo has all that its "*" can stand for.
   const repos = shared
-    .map(({ owner, name }) => `${owner}/${name}`.replaceAll("*", "~"))
+    .map((one) => one.replaceAll("*", "~"))
     .filter((repo) => has(REVIEW, repo) && (role === "models" || hasAnyone(listsFor(repo).readOnly)));
   const used = new Set(repos.map((repo) => entryFor(keys, repo)));
   return [

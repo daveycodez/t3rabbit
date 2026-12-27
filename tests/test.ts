@@ -1497,7 +1497,10 @@ const scenarios: any[] = [
   test("setup: a list for only some of the repos with someone in readOnly has none that can only read", { providers: [ANTIGRAVITY, CLAUDE] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), [`waiting: ${NO_READER.replace("PRs", "PRs of */*-v1")}`]), ...eq("on", welcomes(), [])];
   }), both(both(also('{ "*/api-*": { readOnly: ["*"] } }'), setting("REVIEWERS", '{ "*": { from: ["opus", "neon"] }, "*/*-v1": { from: ["neon"] } }')), (s) => s.replace('const REVIEW = ["*"];', 'const REVIEW = ["acme/*"];'))),
-  ...([['["octocat", "!octocat"]', false], ['["team", "dependabot[bot]", "!*"]', false], ['["*", "!octocat"]', true], ['["!octocat", "octocat"]', true]] as const).map(([list, isAsked]) => test(`setup: readOnly is ${list}: ${isAsked ? "someone" : "nobody"} needs one that can only read`, ONLY_ANTIGRAVITY, () => ({}), Effect.fn(function* (w: any, wf: any) {
+  test("setup: a list is only for repos whose names have two words in one of both orders", { providers: [ANTIGRAVITY, CLAUDE] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); return [...eq("warned", warnings(), [`waiting: ${NO_READER.replace("PRs", "PRs of acme/*api*")}`]), ...eq("on", welcomes(), [])];
+  }), both(both(also('{ "acme/*public*": { readOnly: ["*"] }, "acme/*api*public*": {} }'), setting("REVIEWERS", '{ "*": { from: ["opus", "neon"] }, "acme/*api*": { from: ["neon"] } }')), (s) => s.replace('const REVIEW = ["*"];', 'const REVIEW = ["acme/*"];'))),
+  ...([['["octocat", "!octocat"]', false], ['["team", "dependabot[bot]", "!*"]', false], ['["*", "!octocat"]', true], ['["!octocat", "octocat"]', true], ['["team", "!t*"]', true], ['["team", "!Team"]', false]] as const).map(([list, isAsked]) => test(`setup: readOnly is ${list}: ${isAsked ? "someone" : "nobody"} needs one that can only read`, ONLY_ANTIGRAVITY, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), isAsked ? [`waiting: ${NO_READER}`] : []), ...eq("on", welcomes().length, isAsked ? 0 : 1)];
   }), also(`{ "me/*": { readOnly: ${list} } }`))),
   test("setup: nobody is in readOnly any more: it stops asking for one that can only read", ONLY_ANTIGRAVITY, () => ({}), Effect.fn(function* (w: any, wf: any) {
