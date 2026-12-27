@@ -94,6 +94,23 @@ As comments are all that people get, their PRs are only reviewed in repos where 
 
 PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `REVIEWS_AT_ONCE`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
 
+## More than one computer
+
+You can run T3Rabbit on several computers, as long as each repo is reviewed by only one of them. Otherwise every push gets a review from each. Split the repos with `REVIEW`:
+
+```ts
+// One computer: everything except auth-ts
+const REVIEW = ["*", "!auth-ts/*"];
+
+// The other: only auth-ts
+const REVIEW = ["auth-ts/*"];
+```
+
+- If a computer is off, its repos wait until it is back.
+- Threads on another computer only get messages if the two are linked in T3 Code.
+- If T3Rabbit sees that another computer reviews the same repo, it says so in T3 Code, once per repo. Both go on reviewing until you leave the repo out on one of them.
+- It can only see that from what the other one posts on GitHub. Where nothing goes on GitHub, you get no warning.
+
 ## Tests
 
 They run against T3 Code's real workflow engine, with GitHub and the agents faked. You need a T3 Code checkout beside this repo with its packages installed, or its path in `T3CODE`.
