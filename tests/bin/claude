@@ -6,6 +6,12 @@ const a = process.argv.slice(2), name = path.basename(process.argv[1]), of = (x)
 const s = JSON.parse(fs.readFileSync(S, "utf8"));
 // As the sandbox of Codex would, unless the test has one that lets all through.
 if (a[0] === "sandbox") process.exit(s.leaks ? require("child_process").spawnSync(a[a.indexOf("--") + 1], a.slice(a.indexOf("--") + 2), { stdio: "inherit" }).status : 0);
+// What it says about its settings, which `codexHas` can change. It ends once nobody asks any more.
+if (a[0] === "app-server") {
+  const has = { layers: [], requirements: null, profile: "t3rabbit", ...s.codexHas }, results = [{}, { layers: [{ name: { type: "sessionFlags" }, config: { a: 1 } }, { name: { type: "system" }, config: {} }, ...has.layers] }, { requirements: has.requirements }, { approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false }, activePermissionProfile: { id: has.profile, extends: null }, instructionSources: [] }];
+  require("readline").createInterface({ input: process.stdin }).on("line", (l) => { const { id } = JSON.parse(l); if (id !== undefined) console.log(JSON.stringify({ id, result: results[id] })); });
+  return;
+}
 const brief = fs.readFileSync(0, "utf8"), log = path.join(F, "tools.log"), code = path.join(process.cwd(), "code");
 const nth = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter((l) => JSON.parse(l).name === name).length : 0;
 const link = path.join(code, "link");
@@ -22,6 +28,7 @@ if (name === "claude") {
   say(one.fails ? { type: "result", subtype: "success", is_error: true, result: one.fails } : { type: "result", subtype: "success", is_error: false, structured_output: output });
 } else {
   for (const item of [{ type: "tool_call", tool: "exec" }, { type: "command_execution", status: "completed" }, ...(one.does ?? [])]) say({ type: "item.completed", item });
+  for (const line of one.says ?? []) say(line);
   if (one.fails) { say({ type: "turn.failed", error: { message: one.fails } }); process.exit(1); }
   fs.writeFileSync(of("--output-last-message"), JSON.stringify(output)); say({ type: "turn.completed" });
 }

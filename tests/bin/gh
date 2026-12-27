@@ -25,6 +25,8 @@ const has = (p, file, line) => { const d = git("diff", "--no-ext-diff", "--no-te
 /** The branch a PR comes from, on a repo of its own if it has a `fork`. */
 const head = (p) => ({ headRefName: p.branch ?? `pr/${p.number}`, headRepository: p.fork === null ? null : { nameWithOwner: p.fork ?? p.repo } });
 if (v.query?.includes("state headRefOid baseRefName")) {
+  // Someone pushes right after the last look.
+  if (s.movesOn) { s.prs[0].sha = "f".repeat(40); delete s.movesOn; save(); }
   const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
   say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, ...head(p), baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
@@ -77,7 +79,7 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   if (from + 2 < all.length) at.searchParams.set("after", from + 2); else at.searchParams.delete("after");
   console.log(`HTTP/2.0 200 OK\r\nContent-Type: application/json${from + 2 < all.length ? `\r\nLink: <${at}>; rel="next"` : ""}\r\n\r\n${JSON.stringify(all.slice(from, from + 2).map((one) => ({ activity_type: one.type ?? "push", before: one.before ?? none, after: one.after ?? none, actor: one.by === null ? null : { login: one.by, type: type(one.by) } })))}`);
 } else if (a[0] === "api" && a[1].endsWith("/permission")) {
-  const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); const is = s.can?.[who]; if (is === undefined) die("Must have push access to view collaborator permission. (HTTP 403)"); console.log(JSON.stringify({ permission: is, role_name: is }));
+  const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); let is = s.can?.[who]; if (Array.isArray(is)) { is = is.length > 1 ? is.shift() : is[0]; save(); } if (is == null) die("Must have push access to view collaborator permission. (HTTP 403)"); console.log(JSON.stringify({ permission: is, role_name: is }));
 } else if (a[0] === "api" && a[1].endsWith("/comments")) {
   fs.appendFileSync(path.join(F, "gh.log"), "file comment\n"); const at = s.failOn?.findIndex((f) => f.on === "file comment" && --f.left < 0) ?? -1; let after = false; if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (!f.after) { save(); die("HTTP 502"); } after = true; } else if (s.failOn) save();
   const p = s.prs.find((p) => a[1] === `repos/${p.repo}/pulls/${p.number}/comments`); if (v.subject_type !== "file" || s.noFiles?.includes(v.path) || !has(p, v.path) || p.reviews?.some((r) => r.state === "PENDING")) die("gh: Validation Failed (HTTP 422)");
