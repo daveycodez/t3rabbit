@@ -1591,8 +1591,8 @@ const Points = Schema.Array(
   }),
 ).annotate({ description: "Each change you want made. Empty when there is nothing to change." });
 type Found = Point & { readonly title: string; readonly severity: "major" | "minor"; readonly isSecurity: boolean };
-/** A finding in a list. */
-const itemOf = ({ where, problem }: Point) => `- ${where}: ${problem.replace(/\n(?=.)/g, "\n  ")}`;
+/** A finding in a list for its agent. A file's name can have line breaks. */
+const itemOf = ({ where, problem }: Point) => `- ${where.split(LINE).join(" ")}: ${problem.replace(/\n(?=.)/g, "\n  ")}`;
 /** Counts comments by how bad they are, with a link on the count if there is one. */
 const rated = (points: ReadonlyArray<Pick<Found, "severity">>, link?: string) => {
   const major = points.filter(({ severity }) => severity === "major").length;
@@ -2149,7 +2149,7 @@ const review = workflow(
             ...remembered,
             listing(apart),
             ...answered,
-            ...(foundNow.length === 0 ? [] : [`These are new. Say \`dropped\` for one above that is the same as one of these:\n\n${foundNow.map(itemOf).join("\n\n")}`]),
+            ...(foundNow.length === 0 ? [] : [`These are new. Say \`dropped\` for one above that is the same as one of these:\n\n${foundNow.map(barredItem).join("\n\n")}`]),
           ].join("\n\n"),
           Schema.Struct(Earlier(apart)),
           FOREVER,
@@ -2170,7 +2170,7 @@ const review = workflow(
             ...remembered,
             ...since(before.state.secured?.sha, diffs.security),
             `Why it was asked for: ${securityReason}`,
-            ...(first.points.length === 0 ? [] : [`These were found already, so leave them out:\n\n${first.points.map(itemOf).join("\n\n")}`]),
+            ...(first.points.length === 0 ? [] : [`These were found already, so leave them out:\n\n${first.points.map(barredItem).join("\n\n")}`]),
             ...(open.length === 0 ? [] : [`These earlier comments are still open, so leave them out too:\n\n${listing(open)}`]),
             ...settled,
           ].join("\n\n"),
