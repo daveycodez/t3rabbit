@@ -67,8 +67,8 @@ Models are named without a version: `"opus"` is the newest Opus you have. T3Rabb
 
 These lists also decide who gets to see your code:
 
-- A model only runs on its maker's own provider, so Opus runs on Claude. To use another provider, or one of two accounts, add its id in T3 Code: `"opus@claude-work"`.
-- `"default"` is T3 Code's default model. It only reviews when none of the others is set up. Take it out, and nothing that isn't on the list ever reviews.
+- A plain name only runs on the provider that makes the model: Codex, Claude, or Antigravity for Gemini. So Opus runs on Claude, on any account you have there. For one account, or for any other provider, add its id in T3 Code: `"opus@claude-work"`, `"omlx/qwen4@opencode"`.
+- `"default"` is T3 Code's default model. It reviews when none of the others is set up. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. Take it out, and nothing that isn't on the list ever reviews.
 - With just one model on the list, no other takes over.
 
 ## Tests

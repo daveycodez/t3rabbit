@@ -39,8 +39,9 @@ const REVIEWS_AT_ONCE = Infinity;
 
 /**
  * The models that review a PR, best first. "opus" is the newest Opus there is. The first one that is set up in T3 Code
- * and didn't write the PR reviews it. If it fails, the next one does. It runs on its maker's own provider, or on the one
- * after an "@", as in "opus@claude-work". "default" is T3 Code's default model, for when none of the others is set up.
+ * and didn't write the PR reviews it. If it fails, the next one does. It runs on Codex, Claude or Antigravity, whichever
+ * makes it, or on the provider after an "@", as in "opus@claude-work". "default" is T3 Code's default model, for when none
+ * of the others is set up, or T3 Code can't tell for 10 minutes.
  */
 const REVIEWERS = ["astra", "opus", "neon", "default"];
 
@@ -1037,13 +1038,11 @@ const Model = Schema.Struct({
 });
 type Model = typeof Model.Type;
 
-/** The models a provider makes itself. Another one that offers them too is only used if the list names it. */
-const MADE_BY: Record<string, RegExp> = { codex: /^gpt-/, claudeAgent: /^claude-/, antigravity: /^gemini-/ };
-const isAnothers = (driverKind: string, model: string) =>
-  !MADE_BY[driverKind]?.test(model) && Object.values(MADE_BY).some((its) => its.test(model.replace(/^.*\//, "")));
-/** What a list calls T3 Code's default model. */
-const DEFAULT = "default";
-/** The model that an entry of a list names, and the provider it has to run on, if it says. */
+/** The providers that make models, and which of theirs they make. Any other one is only used if the list names it. */
+const MAKERS: Record<string, RegExp> = { codex: /./, claudeAgent: /./, antigravity: /^gemini-/i };
+/** Whether an entry of a list is T3 Code's default model. */
+const isDefault = (entry: string) => entry.trim().toLowerCase() === "default";
+/** The model that any other entry names, and the provider it has to run on, if it says. */
 const entryOf = (entry: string) => {
   const [name = "", from] = entry.split("@").map((part) => part.trim());
   return { name, from };
@@ -1051,11 +1050,12 @@ const entryOf = (entry: string) => {
 /** What providers call how long a model thinks. */
 const EFFORTS = ["reasoningEffort", "effort", "thought_level", "thinking", "variant"];
 
-const wordsIn = (model: string) => model.toLowerCase().replace(/^.*\//, "").split(/[^a-z0-9]+/).filter(Boolean);
-/** Whether a model is the one that a list calls `name`, in any version. */
+const wordsIn = (model: string, isWhole = false) =>
+  model.toLowerCase().replace(isWhole ? "" : /^.*\//, "").split(/[^a-z0-9]+/).filter(Boolean);
+/** Whether a model is the one that a list calls `name`, in any version. What is before a "/" counts if the name has one. */
 const isNamed = (name: string, model: string) => {
-  const words = wordsIn(name);
-  return words.length > 0 && `-${wordsIn(model).join("-")}-`.includes(`-${words.join("-")}-`);
+  const words = wordsIn(name, true);
+  return words.length > 0 && `-${wordsIn(model, name.includes("/")).join("-")}-`.includes(`-${words.join("-")}-`);
 };
 /** A model's version, as in [5, 6]. A date, which some end with, is not part of it. */
 const versionOf = (model: string) => wordsIn(model).filter((word) => /^\d{1,3}$/.test(word)).map(Number);
@@ -1082,12 +1082,12 @@ const isOut = (constraints: ReadonlyArray<string>) =>
 
 /**
  * The models on a list that are set up, best first. Each comes with every provider that has it, as one can be off for a
- * project. Those in `last` come after the others, in that order. `unsure` says why T3 Code can't tell about a provider just
- * now, and `none` whether no provider at all can be used.
+ * project. Those in `last` come after the others, in that order. `unsure` says why T3 Code can't tell just now about a
+ * provider that matters to the list, and `none` whether no provider at all can be used.
  */
 const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
   withTools(async (call) => {
-    const entries = list.filter((entry) => entry !== DEFAULT).map(entryOf);
+    const entries = list.filter((entry) => !isDefault(entry)).map(entryOf);
     const look = async (refresh: boolean) => {
       const ask = async (input: object) =>
         // It checks each provider that had failed again first, which can take one 90 seconds.
@@ -1096,36 +1096,46 @@ const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
       // Without a search it leaves out older models, and most of a long list.
       const found = (await Promise.all(entries.map(({ name }) => (name === "" ? [] : ask({ search: name }))))).flat();
       const usable = [...providers, ...found].filter(({ canRunChildTask }) => canRunChildTask);
-      const models = entries.flatMap(({ name, from }): ReadonlyArray<ReadonlyArray<Model>> => {
+      const canRun = ({ from }: ReturnType<typeof entryOf>, { providerInstanceId, driverKind }: any) =>
+        from === undefined ? driverKind in MAKERS : providerInstanceId === from;
+      const matches = entries.map((entry) => {
+        const { name, from } = entry;
         const its = usable
-          .filter(({ providerInstanceId }) => from === undefined || providerInstanceId === from)
+          .filter((provider) => canRun(entry, provider))
           .flatMap(({ providerInstanceId, driverKind, models }) =>
             models
-              .filter(({ id }: any) => isNamed(name, id) && (from !== undefined || !isAnothers(driverKind, id)))
+              .filter(({ id }: any) => isNamed(name, id) && (from !== undefined || MAKERS[driverKind]!.test(id)))
               .map(({ id, options }: any) => ({
                 model: { instanceId: providerInstanceId, model: id, options: optionsFor(options) },
                 // "gemini-pro-orchestrator-neon" is not quite Neon.
                 extra: wordsIn(id).filter((word) => !/^\d+$/.test(word)).length,
                 isFirst: providerInstanceId === driverKind,
+                driverKind,
               })),
           )
           .sort(
             (a, b) => a.extra - b.extra || newerFirst(a.model.model, b.model.model) || Number(b.isFirst) - Number(a.isFirst),
           )
-          .map(({ model }) => model)
-          .filter(({ instanceId }, at, all) => all.findIndex((other) => other.instanceId === instanceId) === at);
-        return its.length === 0 ? [] : [its];
+          .filter(({ model }, at, all) => all.findIndex((other) => other.model.instanceId === model.instanceId) === at);
+        return { entry, its };
       });
-      const unsure = providers.flatMap(({ displayName, providerInstanceId, driverKind, canRunChildTask, constraints, models }) => {
-        const why = canRunChildTask
-          ? driverKind in MADE_BY && models.length === 0 ? "It lists no models." : null
-          : isOut(constraints) ? null : constraints.join(" ");
+      const unsure = providers.flatMap((provider) => {
+        const { displayName, providerInstanceId, driverKind, canRunChildTask, constraints, models } = provider;
+        // Once a model is found, only its maker can have it on another account.
+        const matters = matches.some(({ entry, its }) => canRun(entry, provider) && (its.length === 0 || its.some((one) => one.driverKind === driverKind)));
+        const why = !matters ? null : canRunChildTask ? (models.length === 0 ? "It lists no models." : null) : isOut(constraints) ? null : constraints.join(" ");
         return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
       });
+      const models = matches.flatMap(({ its }): ReadonlyArray<ReadonlyArray<Model>> => (its.length === 0 ? [] : [its.map(({ model }) => model)]));
       return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none: !providers.some(({ canRunChildTask }) => canRunChildTask) };
     };
     let found = await look(false);
-    if (found.models.length === 0 && found.unsure !== null) found = await look(true);
+    if (found.unsure !== null) {
+      found = await look(true).catch((cause) => {
+        if (found.models.length === 0) throw cause;
+        return found;
+      });
+    }
     const place = ([best]: ReadonlyArray<Model>) =>
       last.findLastIndex((one) => entries.some(({ name }) => isNamed(name, one) && isNamed(name, best!.model)));
     return { ...found, models: found.models.toSorted((a, b) => place(a) - place(b)) };
@@ -1329,7 +1339,7 @@ const review = workflow(
         /** Whether none on the list could even start. Only then T3 Code takes its default model, which it does without a `model`. */
         let isMissing = able.outcome === "done";
         // A provider that T3 Code can't tell about may be back in a moment, so it gets two waits first.
-        const hasDefault = list.includes(DEFAULT) && !none && (unsure === null || round > 2);
+        const hasDefault = list.some(isDefault) && !none && (unsure === null || round > 2);
         /** Why each provider that is off for the project didn't start. */
         const off = new Map<string | undefined, string>();
         const worn = new Set<string>();
@@ -1396,7 +1406,7 @@ const review = workflow(
                 "models",
                 NO_MODEL,
                 [
-                  `Set up one of these there: ${list.filter((entry) => entry !== DEFAULT).join(", ")}.${list.includes(DEFAULT) ? " Or choose a default model." : ""} Then push again to get a review.`,
+                  `Set up one of these there: ${list.filter((entry) => !isDefault(entry)).join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""} Then push again to get a review.`,
                   ...off.values(),
                 ],
                 0,
