@@ -1453,13 +1453,15 @@ const scenarios: any[] = [
   }), both(setting("REVIEWERS", reviewers), (s) => s.replace('const REVIEW = ["*"];', `const REVIEW = ${review};`)))),
   ...([
     ["many", '["*"]', { "*": 0, ...Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`o${i}/r${i}`, 0])) }, "{}", "models", 1001],
+    ["many of any owner", '["*"]', { "*": 0, ...Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`*/team-${i}-integration-tests`, 0])) }, "{}", "models", 1001],
     // Each word can be before or in between the others.
     ["with many words", '["acme/*-api-*-test-*-dev-*"]', { "acme/*-public-*-web-*-app-*": 0 }, '{ "acme/*-team-*-ts-*-qa-*": { readOnly: ["*"] } }', "readers", 2],
-    ["more than it can go through", '["*"]', { "*": 0, ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`*/*-a${i}-*-b${i}-*-c${i}-*`, 0])) }, "{}", "models", undefined],
-  ] as [string, string, object, string, string, number | undefined][]).map(([what, review, lists, others, role, count]) => world(`setup: lists of reviewers don't hold T3 Code up: ${what}`, none, Effect.fn(function* () {
+    ["more than it can go through", '["*"]', { "*": 0, ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`*/*-a${i}-*-b${i}-*-c${i}-*`, 0])) }, "{}", "models", 31],
+    ["more than it can go through, and nobody is in readOnly", '["*"]', { "*": 0, ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`*/*-a${i}-*-b${i}-*-c${i}-*`, 0])) }, '{ "*": { full: ["team"] } }', "readers", 0],
+  ] as [string, string, object, string, string, number][]).map(([what, review, lists, others, role, count]) => world(`setup: lists of reviewers don't hold T3 Code up: ${what}`, none, Effect.fn(function* () {
     const source = fs.readFileSync(FILE, "utf8"), part = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to)), its = Object.fromEntries(Object.keys(lists).map((key) => [key, { from: ["astra"] }]));
     const find = new Function(`const REVIEW = ${review}, ALSO_REVIEW = ${others}, REVIEWERS = ${JSON.stringify(its)}; ${stripTypeScriptTypes(part("const matches = ", "/** Whatever a reader") + part("const isTeam = ", "/** Whether an entry of a list of people") + part("const OTHERS = ", "const listOfRepo = "))}; return reviewerLists("${role}");`), began = performance.now(), found = find().length, took = performance.now() - began;
-    yield* Effect.void; return [...(count === undefined ? [] : eq("found", found, count)), ...(took < 10_000 ? [] : [`took ${took} ms`])];
+    yield* Effect.void; return [...eq("found", found, count), ...(took < 5000 ? [] : [`took ${took} ms`])];
   }))),
   test("setup: the default model's provider is signed out, and another that no list needs can't be reached: it says so right away", { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, { ...OPENCODE, constraints: ["Timed out while checking OpenCode."] }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), [`waiting: ${NO_MODEL}`]), ...eq("nothing else", stored("t3rabbit/trouble/").length, 1)];
@@ -1505,6 +1507,10 @@ const scenarios: any[] = [
   test("setup: a list is only for repos whose names have two words in one of both orders", { providers: [ANTIGRAVITY, CLAUDE] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), [`waiting: ${NO_READER.replace("PRs", "PRs of acme/*api*")}`]), ...eq("on", welcomes(), [])];
   }), both(both(also('{ "acme/*public*": { readOnly: ["*"] }, "acme/*api*public*": {} }'), setting("REVIEWERS", '{ "*": { from: ["opus", "neon"] }, "acme/*api*": { from: ["neon"] } }')), (s) => s.replace('const REVIEW = ["*"];', 'const REVIEW = ["acme/*"];'))),
+  test("setup: it can't go through all lists in time, and one of them has no model: it says so, for as long as that is so", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    const says = NO_MODEL.replace("PRs", "PRs of acme/customer-relationship-management"); yield* sees(w, wf); yield* sees(w, wf); const first1 = [warnings(), welcomes()]; edit((s) => { s.providers = [CODEX, CLAUDE]; }); yield* sees(w, wf);
+    return [...eq("at first", first1, [[`waiting: ${says}`], []]), ...eq("then", [warnings(), welcomes().length], [[`cancelled: ${says}`], 1])];
+  }), setting("REVIEWERS", `{ "*": { from: ["astra"] }, ${Array.from({ length: 10 }, (_, i) => `"acme/*-${i}-*-service": { from: ["astra"] }, `).join("")}"acme/customer-relationship-management": { from: ["opus"] } }`)),
   ...([['["octocat", "!octocat"]', false], ['["team", "dependabot[bot]", "!*"]', false], ['["*", "!octocat"]', true], ['["!octocat", "octocat"]', true], ['["team", "!t*"]', true], ['["team", "!Team"]', false]] as const).map(([list, isAsked]) => test(`setup: readOnly is ${list}: ${isAsked ? "someone" : "nobody"} needs one that can only read`, ONLY_ANTIGRAVITY, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), isAsked ? [`waiting: ${NO_READER}`] : []), ...eq("on", welcomes().length, isAsked ? 0 : 1)];
   }), also(`{ "me/*": { readOnly: ${list} } }`))),

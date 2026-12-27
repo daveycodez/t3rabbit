@@ -2994,6 +2994,7 @@ const OTHERS = "all other repos";
  * Every way that a repo can go by some settings: the last entry in each that matches it, if any does. All of `needed` have
  * to have one without a "!". This goes through the names of repos sign by sign, and only keeps which entries still fit, and
  * how far each is. So all names after which the same can follow are one, in whatever order they have what an entry asks for.
+ * Null if that takes too long, as T3 Code stands still meanwhile. It only does for many entries with several words each.
  */
 const waysToMatch = (settings: ReadonlyArray<ReadonlyArray<string>>, needed: ReadonlyArray<number>) => {
   const entries = settings.flatMap((list, setting) =>
@@ -3003,8 +3004,12 @@ const waysToMatch = (settings: ReadonlyArray<ReadonlyArray<string>>, needed: Rea
   const size = Math.max(0, ...entries.map(({ says }) => says.length));
   const entryAt = (place: number) => entries[Math.floor(place / size)]!;
   const signAt = (place: number) => entryAt(place).says[place % size]!;
-  const settle = (places: ReadonlyArray<number>) => {
-    const all = [...new Set(places.flatMap((place) => (signAt(place) === "*" ? [place, place + 1] : [place])))].sort((a, b) => a - b);
+  const slashes = entries.map(({ says }, which) => which * size + says.lastIndexOf("/"));
+  const settle = (places: ReadonlyArray<number>, part: number) => {
+    const all = [...new Set(places.flatMap((place) => (signAt(place) === "*" ? [place, place + 1] : [place])))]
+      // A name has one "/", so after that nothing fits that still needs one.
+      .filter((place) => part < 2 || place > slashes[Math.floor(place / size)]!)
+      .sort((a, b) => a - b);
     // At a "*", what came before it no longer matters. If that is the last sign, neither do the entries before this one.
     const from = new Map<unknown, number>();
     for (const place of all) {
@@ -3017,10 +3022,9 @@ const waysToMatch = (settings: ReadonlyArray<ReadonlyArray<string>>, needed: Rea
   const ways = new Map<string, ReadonlyArray<string | undefined>>();
   const seen = new Set<string>();
   // Nothing of the owner yet, some of it, nothing of the repo's name yet, and some of that.
-  const names = [{ places: settle(entries.map((_, which) => which * size)), part: 0 }];
+  const names = [{ places: settle(entries.map((_, which) => which * size), 0), part: 0 }];
   for (const { places, part } of names) {
-    // Only many entries with several words each take that long. T3 Code stands still meanwhile, so what is left isn't looked at.
-    if (names.length > 50_000) break;
+    if (names.length > 50_000) return null;
     if (part === 3) {
       const way = settings.map((_, setting) => places.map((place) => (signAt(place) === "\n" && entryAt(place).setting === setting ? entryAt(place).entry : undefined)).findLast((entry) => entry !== undefined));
       if (needed.every((setting) => way[setting]?.startsWith("!") === false)) ways.set(JSON.stringify(way), way);
@@ -3029,9 +3033,9 @@ const waysToMatch = (settings: ReadonlyArray<ReadonlyArray<string>>, needed: Rea
     const signs = new Set(["~", "/", ...places.map(signAt)]);
     for (const sign of signs) {
       if (sign === "*" || sign === "\n" || (sign === "/" && part !== 1)) continue;
-      const next = settle(places.flatMap((place) => (signAt(place) === "*" ? [place] : signAt(place) === sign ? [place + 1] : [])));
-      if (!needed.every((setting) => next.some((place) => entryAt(place).setting === setting && !entryAt(place).entry.startsWith("!")))) continue;
       const nextPart = sign === "/" ? 2 : part % 2 === 0 ? part + 1 : part;
+      const next = settle(places.flatMap((place) => (signAt(place) === "*" ? [place] : signAt(place) === sign ? [place + 1] : [])), nextPart);
+      if (!needed.every((setting) => next.some((place) => entryAt(place).setting === setting && !entryAt(place).entry.startsWith("!")))) continue;
       const key = `${nextPart} ${next.join()}`;
       if (!seen.has(key)) names.push({ places: next, part: nextPart });
       seen.add(key);
@@ -3047,17 +3051,20 @@ const hasAnyone = (list: ReadonlyArray<string>) =>
   });
 /**
  * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
- * With `readers`, only those of repos where `ALSO_REVIEW` has someone in `readOnly`.
+ * With `readers`, only those of repos where `ALSO_REVIEW` has someone in `readOnly`. If it takes too long to find out which
+ * those are, it is every list that could be: asking for a model too many is better than saying that all is there.
  */
 const reviewerLists = (role: "models" | "readers" = "models") => {
-  const settings = [REVIEW, Object.keys(REVIEWERS)];
+  const keys = Object.keys(REVIEWERS);
+  const isRead = (also: string | undefined) => hasAnyone(ALSO_REVIEW[also ?? ""]?.readOnly ?? []);
   const ways =
-    role === "models" ? waysToMatch(settings, [0])
-    : waysToMatch([...settings, Object.keys(ALSO_REVIEW)], [0, 2]).filter(([, , also]) => hasAnyone(ALSO_REVIEW[also!]!.readOnly ?? []));
-  const used = new Set(ways.map(([, list]) => (list?.startsWith("!") ? undefined : list)));
+    role === "models" ? waysToMatch([REVIEW, keys], [0])
+    : waysToMatch([REVIEW, keys, Object.keys(ALSO_REVIEW).some(isRead) ? Object.keys(ALSO_REVIEW) : []], [0, 2])?.filter(([, , also]) => isRead(also));
+  const used = ways && new Set(ways.map(([, list]) => (list?.startsWith("!") ? undefined : list)));
+  const hasOthers = used ? used.has(undefined) : !keys.includes("*") || keys.some((key) => key.startsWith("!"));
   return [
-    ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (used.has(repos) ? [{ repos, from }] : [])),
-    ...(used.has(undefined) ? [{ repos: OTHERS, from: ["default"] }] : []),
+    ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => ((used ? used.has(repos) : !repos.startsWith("!")) ? [{ repos, from }] : [])),
+    ...(hasOthers ? [{ repos: OTHERS, from: ["default"] }] : []),
   ];
 };
 const listOfRepo = (repo: string) => entryFor(Object.keys(REVIEWERS), repo) ?? OTHERS;
