@@ -429,7 +429,14 @@ const restOf = (slash: string, escaped: string) => {
   const spaced = String.raw`${word}(?:(?<!\.\w{0,8})(?<!/s?bin/[^\s/]*) (?!${isText})(?=[\p{L}\p{N}_(&+.])${word}){0,4}`;
   return new RegExp(`(?:${spaced}${slash})*(?:${word})?`, "uy");
 };
-const REST = { unix: restOf(SLASH, String.raw`|\\[ ()&'[\]]`), windows: restOf(String.raw`[\\/]{1,2}`, "") };
+/** What a backslash makes part of a name on Unix, such as a space. */
+const ESCAPED = String.raw`|\\[ ()&'[\]]`;
+const REST = {
+  unix: restOf(SLASH, ESCAPED),
+  windows: restOf(String.raw`[\\/]{1,2}`, ""),
+  // With either slash. A backslash before anything else, such as a quote, isn't one.
+  both: restOf(String.raw`(?:\\?/|\\{1,2}(?=[^\s\\/"'\x60<>|?:;,()&[\]{}…]|\([^()\s]*\)[\\/]))+`, ESCAPED),
+};
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
 /**
  * One in someone's home folder. What follows is what it has there, if anything. One like "~/.config/x" is nobody's, as
@@ -456,16 +463,20 @@ const eachPath = (words: string, change: (path: string, isLine: boolean) => stri
   for (let start = START.exec(words); start !== null; start = START.exec(words)) {
     const from = START.lastIndex;
     if (start.groups!.address !== undefined) continue;
-    const rest = start.groups!.unix === undefined ? REST.windows : REST.unix;
-    rest.lastIndex = from;
-    rest.exec(words);
-    let end = Math.max(from, rest.lastIndex);
+    const endOf = (rest: RegExp) => {
+      rest.lastIndex = from;
+      rest.exec(words);
+      return Math.max(from, rest.lastIndex);
+    };
+    let end = endOf(start.groups!.unix === undefined ? REST.windows : REST.unix);
+    // It can go on with the other slash, and lead out of the checkout.
+    if (words[end] !== undefined && IN_CHECKOUT.test(words.slice(start.index, end))) end = Math.max(end, endOf(REST.both));
     // In quotes it goes on to the end of them, unless it is a command or a message.
     const quote = QUOTES[words[start.index - 1] ?? ""];
     const quoted = quote === undefined ? "" : words.slice(from, from + 500).split(quote, 2);
     if (quoted.length === 2 && !/ -| &&|[|;\n]|^\S*\.\w{1,8}[\s:]/.test(quoted[0]!)) end = Math.max(end, from + quoted[0]!.replace(/:\d[\d:-]*$/, "").length);
     // What ends a sentence or bold text isn't part of it.
-    const path = words.slice(start.index, end).replace(/(?:[.!*'’&=~]+|(?<=\.[a-z0-9]{1,8})_+)$/i, "");
+    const path = words.slice(start.index, end).replace(/(?:(?<![.!*'’&=~])[.!*'’&=~]+|(?<=\.[a-z0-9]{1,8})_+)$/i, "");
     out += words.slice(done, start.index) + change(path, /^:\d/.test(words.slice(start.index + path.length, start.index + path.length + 2)));
     done = START.lastIndex = Math.max(start.index + path.length, start.index + 1);
   }
@@ -860,7 +871,7 @@ const wordsOf = (body: string) => body.replace(MARK, "").replace(SIGNATURE, "").
 const mayHide = ({ body, createdViaEmail }: { readonly body: string; readonly createdViaEmail: boolean }) => createdViaEmail || /[<>\]]/.test(body);
 const TAG = /<(\/?)([a-z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>/gi;
 /** What is left of a tag, as without it the words can mean something else. */
-const tagIn = (name: string, isEnd: boolean, about: string) =>
+const tagIn = (name: string, isEnd: boolean, about: string, classes: string) =>
   /^(?:br|p|div|ul|ol|pre|tr|table|hr|h\d|details|summary|blockquote|dt|dd|caption|figcaption)$/.test(name) ? "\n"
   : /^(?:del|s|strike)$/.test(name) ? "~~"
   : name === "code" ? "`"
@@ -869,9 +880,9 @@ const tagIn = (name: string, isEnd: boolean, about: string) =>
   : name === "input" ? (/ checked\b/.test(about) ? "[x]" : "[ ]")
   : name === "sup" ? "^"
   // The lines of a suggested change, and the cells of any other table.
-  : name === "td" && about.includes("blob-code-deletion") ? "\n- "
-  : name === "td" && about.includes("blob-code-addition") ? "\n+ "
-  : /^t[dh]$/.test(name) && !about.includes("blob-") ? " | "
+  : name === "td" && classes.includes("blob-code-deletion") ? "\n- "
+  : name === "td" && classes.includes("blob-code-addition") ? "\n+ "
+  : /^t[dh]$/.test(name) && !classes.includes("blob-") ? " | "
   : "";
 /**
  * What a reply says in its author's own words, from the HTML that GitHub shows. So what nobody sees there isn't in it.
@@ -889,11 +900,13 @@ const ownWords = (html: string) => {
     // GitHub puts the end of the line after it.
     if (name === "br" && html[at] === "\n") at++;
     const isEnd = slash !== "";
+    // Only GitHub's own are left there.
+    const classes = /\sclass="([^"]*)"/.exec(about)?.[1] ?? "";
     if (quote.open > 0) {
       if (name === quote.name) quote.open += isEnd ? -1 : 1;
-    } else if (!isEnd && (/^(?:blockquote|rp)$/.test(name) || /\bclass="[^"]*(?:markdown-alert|email-(?!fragment))/.test(about))) {
+    } else if (!isEnd && (/^(?:blockquote|rp)$/.test(name) || /markdown-alert|email-(?!fragment)/.test(classes))) {
       quote = { name, open: 1 };
-    } else out += tagIn(name, isEnd, about);
+    } else out += tagIn(name, isEnd, about, classes);
   }
   if (quote.open === 0) out += html.slice(at);
   const signs: Record<string, string> = { lt: "<", gt: ">", quot: '"', "#39": "'", nbsp: " ", amp: "&" };
