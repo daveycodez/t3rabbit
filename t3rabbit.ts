@@ -443,6 +443,8 @@ const computerIn = (repository: { readonly id: string }, viewer: { readonly id: 
   );
 /** Since when something has kept failing. */
 const troubleOf = (kind: string) => store.entry(`t3rabbit/trouble/${kind}`, Schema.Number);
+/** Since when a review lacks a model that can only read, by its list of reviewers. Setup asks for one by the settings alone. */
+const readerWanted = (repos: string) => store.entry(`t3rabbit/reader-wanted/${encodeURIComponent(repos)}`, Schema.Number);
 /** Changes what is known of a PR, if anything is. */
 const note = (url: string, change: (state: State) => State) =>
   stateOf(url).update((last) => (Option.isSome(last) ? change(last.value) : undefined));
@@ -2988,40 +2990,45 @@ const setUpOneOf = (list: ReadonlyArray<string>) => {
   return named.length === 0 ? "Choose a default model there." : `Set up one of these there: ${named.join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""}`;
 };
 const OTHERS = "all other repos";
-/** Names of an owner or a repo that both of these can stand for, if there are any. No name on GitHub has a "~", so that is none in the settings. */
-const namesOfBoth = (a: string, b: string) => {
+/** What both of these entries can stand for, as entries of an owner or a repo's name. None if there is nothing. */
+const inBoth = (a: string, b: string) => {
   // If one has all that the other can stand for, only the other matters.
-  if (matches(a, b)) return [b.replaceAll("*", "~")];
-  if (matches(b, a)) return [a.replaceAll("*", "~")];
+  if (matches(a, b)) return [b];
+  if (matches(b, a)) return [a];
   const [one, other] = [a.split("*"), b.split("*")];
   const longer = (x = "", y = "") => (x.length > y.length ? x : y);
   const [start, end] = [longer(one[0], other[0]), longer(one.at(-1), other.at(-1))];
   const middle = [...one.slice(1, -1), ...other.slice(1, -1)];
   // "api-*" and "*-v1" also have "api-v1", where the "-" is part of both.
   const shared = middle.length > 0 ? [] : [...end].flatMap((_, at) => (start.endsWith(end.slice(0, at + 1)) ? [start + end.slice(at + 1)] : []));
-  return [[start, ...middle, end].join("~"), ...shared];
+  return [[start, ...middle, end].join("*"), ...shared].filter((both) => matches(a, both) && matches(b, both));
 };
+/** Whether a list of people has any that no later entry leaves out. */
+const hasAnyone = (list: ReadonlyArray<string>) =>
+  list.some((one, at) => !one.startsWith("!") && !list.slice(at).some((later) => later.startsWith("!") && matches(later, one)));
 /**
  * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
- * To find those, this tries a repo for each entry of the settings with each list that it can share one with. With `readers`,
- * only those of repos where `ALSO_REVIEW` has someone in `readOnly`.
+ * To find those, this tries a repo for all entries of the settings that can share one. With `readers`, only those of repos
+ * where `ALSO_REVIEW` has someone in `readOnly`.
  */
 const reviewerLists = (role: "models" | "readers" = "models") => {
   const keys = Object.keys(REVIEWERS);
   const partsOf = (entry: string) => {
     const [owner = "", name = "*"] = entry.replace(/^!/, "").toLowerCase().split("/");
-    return { entry, owner, name };
+    return { owner, name };
   };
-  const also = Object.keys(ALSO_REVIEW);
-  const others = [...keys, ...also, "*"].map(partsOf);
-  const tried = [...REVIEW, ...also].map(partsOf).flatMap((one) =>
-    others.flatMap((other) =>
-      namesOfBoth(one.owner, other.owner)
-        .flatMap((owner) => namesOfBoth(one.name, other.name).map((name) => `${owner}/${name}`))
-        .filter((repo) => matches(one.entry, repo) && matches(other.entry, repo)),
-    ),
-  );
-  const repos = [...new Set(tried)].filter((repo) => has(REVIEW, repo) && (role === "models" || listsFor(repo).readOnly.some((one) => !one.startsWith("!"))));
+  let shared = [...new Set(REVIEW)].map(partsOf);
+  for (const setting of [[...keys, "*"], ...(role === "readers" ? [Object.keys(ALSO_REVIEW)] : [])]) {
+    const others = setting.map(partsOf);
+    const both = shared.flatMap((one) =>
+      others.flatMap((other) => inBoth(one.owner, other.owner).flatMap((owner) => inBoth(one.name, other.name).map((name) => `${owner}/${name}`))),
+    );
+    shared = [...new Set(both)].map(partsOf);
+  }
+  // No name on GitHub has a "~", so that is none in the settings.
+  const repos = shared
+    .map(({ owner, name }) => `${owner}/${name}`.replaceAll("*", "~"))
+    .filter((repo) => has(REVIEW, repo) && (role === "models" || hasAnyone(listsFor(repo).readOnly)));
   const used = new Set(repos.map((repo) => entryFor(keys, repo)));
   return [
     ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (used.has(repos) ? [{ repos, from }] : [])),
@@ -3030,14 +3037,16 @@ const reviewerLists = (role: "models" | "readers" = "models") => {
 };
 const listOfRepo = (repo: string) => entryFor(Object.keys(REVIEWERS), repo) ?? OTHERS;
 /** Says that a list has no model that can review, or none that can be kept to only reading, or takes that back. Each list has its own message, as T3 Code may not be able to tell about another. */
-const reportNoModel = (role: "models" | "readers", repos: string, details: ReadonlyArray<string>, lists = reviewerLists()) =>
-  reportTrouble(
+const reportNoModel = Effect.fn(function* (role: "models" | "readers", repos: string, details: ReadonlyArray<string>, lists = reviewerLists()) {
+  if (role === "readers" && details.length === 0) yield* readerWanted(repos).delete;
+  yield* reportTrouble(
     `${role}/${encodeURIComponent(repos)}`,
     lists.length === 1 ? (role === "models" ? NO_MODEL : NO_READER)
     : `No model that can ${role === "models" ? "review" : "be kept to only reading"} PRs of ${repos} is set up in T3 Code.`,
     details,
     0,
   );
+});
 
 // ---- A reviewer that can only read --------------------------------------------------------------
 
@@ -3863,7 +3872,10 @@ const review = workflow(
             { returns: Schema.Void },
             why === ALL_OFF
               ? reportTrouble(`off/${pr.repo}`, `T3Rabbit can't review ${pr.repo}, as the models that could are turned off for its project.`, details, 0)
-              : reportNoModel(onlyReads ? "readers" : "models", listOfRepo(pr.repo), details),
+              : Effect.andThen(
+                  onlyReads ? readerWanted(listOfRepo(pr.repo)).set(Date.now()) : Effect.void,
+                  reportNoModel(onlyReads ? "readers" : "models", listOfRepo(pr.repo), details),
+                ),
           );
           return { did, failed: why };
         }
@@ -5050,10 +5062,10 @@ const checkT3 = Effect.fn(function* () {
   const needs = yield* askFor({ t3: [], default: first !== undefined ? [] : [CHOOSE_DEFAULT] });
   const lists = reviewerLists();
   const told = yield* listsWithoutModel;
-  const isTold = (role: string, repos: string) => told.some((one) => one.role === role && one.repos === repos);
-  // One that only reads can also be missing for a PR of the user's own that someone else pushed to.
-  const forReaders = new Set(reviewerLists("readers").map(({ repos }) => repos));
-  const toCheck = BY_LIST.flatMap((role) => lists.filter(({ repos }) => role === "models" || forReaders.has(repos) || isTold(role, repos)).map((list) => ({ ...list, role })));
+  // A review can also need one that only reads for a PR of the user's own that someone else pushed to.
+  const wanted = yield* Effect.filter(lists, ({ repos }) => Effect.map(readerWanted(repos).get, Option.isSome));
+  const forReaders = new Set([...reviewerLists("readers"), ...wanted].map(({ repos }) => repos));
+  const toCheck = BY_LIST.flatMap((role) => lists.filter(({ repos }) => role === "models" || forReaders.has(repos)).map((list) => ({ ...list, role })));
   const missing = { models: [] as Array<string>, readers: [] as Array<string> };
   const unsure = { models: [] as Array<string>, readers: [] as Array<string> };
   yield* Effect.forEach(
@@ -5082,7 +5094,8 @@ const checkT3 = Effect.fn(function* () {
   );
   // A list can be gone from the settings.
   for (const { role, repos } of told) if (!toCheck.some((one) => one.role === role && one.repos === repos)) yield* reportNoModel(role, repos, [], lists);
-  const byList: Needs = Object.fromEntries(BY_LIST.flatMap((role) => (missing[role].length === 0 && unsure[role].length > 0 ? [] : [[role, missing[role]]])));
+  // While one can't be told, neither can what all lists lack.
+  const byList: Needs = Object.fromEntries(BY_LIST.flatMap((role) => (unsure[role].length > 0 ? [] : [[role, missing[role]]])));
   return { needs: { ...needs, ...byList }, unsure: [...new Set([...unsure.models, ...unsure.readers])] };
 });
 
