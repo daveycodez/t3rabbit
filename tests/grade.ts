@@ -91,7 +91,9 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-workflow-eval-" });
   process.env.STEPS_DB = path.join(directory, "state.sqlite");
   // As T3 Code keeps its own, so that one who reads never holds up the engine.
-  process.getBuiltinModule("node:child_process").execFileSync("/usr/bin/sqlite3", [process.env.STEPS_DB, "PRAGMA journal_mode = WAL"]);
+  const empty = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(process.env.STEPS_DB);
+  empty.exec("PRAGMA journal_mode = WAL");
+  empty.close();
   // And as T3 Code does, without waiting for the disk after each write.
   const database = Layer.effectDiscard(Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA synchronous = NORMAL`)).pipe(
     Layer.provideMerge(NodeSqliteClient.layer({ filename: path.join(directory, "state.sqlite") })),

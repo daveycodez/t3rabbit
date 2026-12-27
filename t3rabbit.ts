@@ -18,6 +18,7 @@ import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile 
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve as fullPath } from "node:path";
 import { parseArgs } from "node:util";
+import { Worker } from "node:worker_threads";
 
 const { workflow, step, agent, ask, within, title, skip, stop, sleep } = T3;
 const { every, Tick, store, start, runs, cancel } = T3;
@@ -387,6 +388,40 @@ const shJson = (command: string, args: ReadonlyArray<string>, minutes?: number, 
   Effect.map(sh(command, args, minutes, input), (out) => JSON.parse(out));
 const disk = <A>(work: () => Promise<A>) =>
   Effect.tryPromise({ try: work, catch: (error) => error as Error });
+/** Asks a database one thing, in a thread of its own. T3 Code would stand still until the answer otherwise. */
+const READER = `
+  const { parentPort, workerData } = require("node:worker_threads");
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(workerData.file, { readOnly: true });
+  let rows;
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    rows = db.prepare(workerData.query).all(workerData.values);
+  } finally {
+    db.close();
+  }
+  parentPort.postMessage(rows);
+`;
+/** The rows that a query finds in T3 Code's database. It is opened so that it can only be read. */
+const rowsOf = (query: string, values: Record<string, string>) =>
+  Effect.andThen(ownServer, Effect.tryPromise({
+    try: (signal) => {
+      const reader = new Worker(READER, { eval: true, workerData: { file: join(T3_HOME, "userdata/statev2.sqlite"), query, values } });
+      let timer: NodeJS.Timeout;
+      return new Promise<ReadonlyArray<any>>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("no answer in a minute")), MINUTE);
+        reader.once("message", resolve);
+        reader.once("error", reject);
+        reader.once("exit", () => reject(new Error("no answer")));
+        // When T3 Code's engine stops, so does this.
+        signal.addEventListener("abort", () => reject(new Error("stopped")));
+      }).finally(() => {
+        clearTimeout(timer);
+        void reader.terminate();
+      });
+    },
+    catch: (error: any) => new Error(`Can't read T3 Code's database: ${error.message}`),
+  }));
 /** The names in a folder, or null when there is no such folder. */
 const listing = (folder: string) =>
   disk(() =>
@@ -434,12 +469,12 @@ const MY_T3 = (() => {
 const isWindows = /^[a-z]:/i.test(MY_HOME);
 /** Between two folders. JSON can have it as "\/" and "\\". */
 const SLASH = String.raw`(?:\\?/)+`;
-/** A folder's name. A command can have a backslash before a sign such as a space, and an address has "%20" for it. */
+/** A folder's name. A command can have a backslash before a sign such as a space, and an address has "%20" or "+" for it. */
 const folderName = (name: string) =>
   [...name].map((one) => {
     if (/[\w-]/.test(one)) return isWindows ? `[${one.toUpperCase()}${one.toLowerCase()}]` : one;
     const encoded = [...Buffer.from(one)].map((byte) => `%${byte.toString(16).padStart(2, "0").replace(/[a-f]/g, (hex) => `[${hex.toUpperCase()}${hex}]`)}`).join("");
-    return String.raw`(?:\\?${literally(one)}|${encoded})`;
+    return String.raw`(?:\\?${literally(one)}|${encoded}${one === " " ? String.raw`|\+` : ""})`;
   }).join("");
 /** What follows a folder's name if that isn't the start of a longer one. It can be the dot after a sentence. */
 const NAME_ENDS = String.raw`(?!\.?[\w-])`;
@@ -453,11 +488,13 @@ const writtenAs = (folder: string) => {
 };
 /** Both of them. One that is in another comes first, as the first that fits is taken. */
 const FOLDERS = [...new Set([...MY_T3, MY_HOME])].toSorted((a, b) => b.length - a.length);
-/** The start of a path in one of them. */
-const FOLDER_HERE = `(?:${FOLDERS.map(writtenAs).join("|")})`;
-/** The same for T3 Code's folder where "~" stands for the home folder. */
-const FROM_HOME = MY_T3.filter((folder) => folder.startsWith(`${MY_HOME}/`)).map((folder) =>
-  String.raw`(?:~|\$HOME|\$\{HOME\})${SLASH}${namesOf(folder.slice(MY_HOME.length)).join(SLASH)}${NAME_ENDS}(?:${SLASH})?`);
+/** Where T3 Code's folder is in the home folder. The usual one is left out, as `~/.t3` says nothing about anyone. */
+const T3_IN_HOME = MY_T3.filter((folder) => folder.startsWith(`${MY_HOME}/`) && folder !== join(MY_HOME, ".t3")).map((folder) => namesOf(folder.slice(MY_HOME.length)));
+/** The start of a path in one of them, also with "~" for the home folder. */
+const FOLDER_HERE = `(?:${[
+  ...FOLDERS.map(writtenAs),
+  ...T3_IN_HOME.map((names) => String.raw`(?:~|\$HOME|\$\{HOME\})${SLASH}${names.join(SLASH)}${NAME_ENDS}`),
+].join("|")})`;
 /** What T3 Code's folder is called, on another computer too if it is where it usually is. */
 const T3_NAME = `(?:${[...new Set([".t3", ...MY_T3.map((folder) => basename(folder)).filter(Boolean)])].map(folderName).join("|")})`;
 /** The folder of a review, from the one that its reviewer runs in. It has the checkout and the diff. */
@@ -467,7 +504,7 @@ const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/
 /** How a path of a Mac or Linux computer starts, up to the first name that can be anybody's. */
 const UNIX = [
   // Before those that only know how such a path starts, as these have the whole name of the folder.
-  ...(isWindows ? [] : [String.raw`${FOLDER_HERE}(?:${SLASH})?`, ...FROM_HOME]),
+  ...(isWindows ? [] : [String.raw`${FOLDER_HERE}(?:${SLASH})?`]),
   // Someone's home folder. With `<name>` or `$USER` it is nobody's.
   String.raw`${SLASH}(?:(?:private|usr|var|export|nfs|data|mnt)${SLASH})?(?:Users|home)${SLASH}(?![<$%{*[.\s])(?=\S)`,
   String.raw`${SLASH}[a-z]${SLASH}[Uu]sers${SLASH}(?=\S)`,
@@ -526,11 +563,16 @@ const SOMEONES = new RegExp(
 );
 /** One in a checkout that a reviewer reads, on any computer. */
 const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]${T3_NAME}[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+|^${reviewHere(String.raw`[\\/]+`)})code(?:[\\/]+|$)(.*)$`, "s");
-/** A path as an address has it in what follows its "?". */
-const ENCODED = new RegExp(
-  String.raw`(?:(?:%2F|%5C)(?:${FOLDERS.map((folder) => namesOf(folder).join("(?:%2F|%5C)")).filter(Boolean).join("|")})${NAME_ENDS}(?:%2F|%5C)?|(?:(?:%2F|%5C)(?:Users|home|private|var|tmp|Volumes)|(?:~|%7E)[\w.-]*)(?:%2F|%5C)(?=[^\s&#"'\x60<>)]))[^\s&#"'\x60<>)]*`,
-  "gi",
-);
+/** A path as an address has it in what follows its "?". The first group is one of those folders, and the second what follows. */
+const ENCODED = (() => {
+  const slash = "(?:%2F|%5C)";
+  const known = [
+    ...FOLDERS.map(namesOf).filter((names) => names.length > 0).map((names) => `${slash}${names.join(slash)}`),
+    ...T3_IN_HOME.map((names) => `(?:~|%7E)${slash}${names.join(slash)}`),
+  ].join("|");
+  const others = String.raw`(?:${slash}(?:Users|home|private|var|tmp|Volumes)|(?:~|%7E)[\w.-]*)${slash}(?=[^\s&#"'\x60<>)])`;
+  return new RegExp(String.raw`(?:((?:${known})${NAME_ENDS}${slash}?)|${others})([^\s&#"'\x60<>)]*)`, "gi");
+})();
 /** A file's name, as opposed to a folder's. "acme.com" is more likely the folder of a client. */
 const isFile = (name: string, folder: string) =>
   /^s?bin$/.test(folder) ||
@@ -608,7 +650,7 @@ const tidy = (words: string, own: ReadonlyArray<string> = []): string => {
     return someones?.[1] === "" ? A_FOLDER : nameIn(path, isLine);
   })
     // Paths as addresses have them, and as a folder's name does.
-    .replace(ENCODED, (path) => (/(?:Users|home)(?:%2F|%5C)[^%]+$/i.test(path) ? A_FOLDER : nameIn(path)))
+    .replace(ENCODED, (path, folder, rest) => (folder !== undefined && /^[.,;:!?]*$/.test(rest) ? A_FOLDER + rest : /(?:Users|home)(?:%2F|%5C)[^%]+$/i.test(path) ? A_FOLDER : nameIn(path)))
     .replace(/(?<![\w-])-Users-[\w.-]+/g, A_FOLDER);
 };
 /** The same for every text in something, however deep. A `path` is that of a file in the PR, by which GitHub finds it. */
@@ -1401,20 +1443,21 @@ const showCheck = (pr: Pr, state: "pending" | "success" | "error", description: 
 
 // ---- T3 Code -----------------------------------------------------------------------------------
 
-/** Where this computer's T3 Code answers. `t3 mcp url` can name its address on the internet, which is slower. */
-const t3Origin = Effect.gen(function* () {
-  const file = yield* Effect.orElseSucceed(
-    disk(async () => {
-      const { origin, pid } = JSON.parse(await readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8"));
-      return { origin: new URL(origin).origin, pid };
-    }),
-    () => null,
-  );
-  if (file === null) return new URL((yield* sh("t3", ["mcp", "url", "--base-dir", T3_HOME])).trim()).origin;
-  // This runs inside T3 Code. Another one has other settings, threads and projects.
-  if (typeof file.pid === "number" && file.pid !== process.pid) return yield* Effect.fail(new Error("Another T3 Code runs in the folder that T3Rabbit found."));
-  return file.origin;
+/**
+ * What T3 Code's server says about itself in T3 Code's folder, or null if that can't be read. This runs inside that server,
+ * so it fails if it is another one: that has other settings, threads and copies of repos.
+ */
+const ownServer: Effect.Effect<{ readonly origin?: unknown; readonly pid?: unknown } | null, Error> = Effect.gen(function* () {
+  const server = yield* Effect.orElseSucceed(disk(async () => JSON.parse(await readFile(join(T3_HOME, "userdata/server-runtime.json"), "utf8"))), () => null);
+  if (typeof server?.pid === "number" && server.pid !== process.pid) return yield* Effect.fail(new Error("Another T3 Code runs in the folder that T3Rabbit found."));
+  return server;
 });
+/** Where this computer's T3 Code answers. `t3 mcp url` can name its address on the internet, which is slower. */
+const t3Origin = Effect.flatMap(ownServer, (server) =>
+  typeof server?.origin === "string" && URL.canParse(server.origin)
+    ? Effect.succeed(new URL(server.origin).origin)
+    : Effect.map(sh("t3", ["mcp", "url", "--base-dir", T3_HOME]), (url) => new URL(url.trim()).origin),
+);
 
 const signIn = (ttl: string, flags: ReadonlyArray<string>) =>
   shJson("t3", ["auth", "session", "issue", "--json", "--base-dir", T3_HOME, "--ttl", ttl, ...flags]) as Effect.Effect<
@@ -1845,14 +1888,13 @@ const hasMessage = ({ threadId, environment }: Thread, message: string, since: n
 const isQueued = (run: { readonly id: string }) =>
   Effect.orElseSucceed(
     Effect.gen(function* () {
-      const found = yield* sh("sqlite3", [
-        "-readonly", "-json", join(T3_HOME, "userdata/statev2.sqlite"),
+      const [turn] = yield* rowsOf(
         `SELECT thread_id AS threadId, environment_id AS environment, turn_id AS turnId FROM workflow_steps
-         WHERE run_id = '${run.id}' AND status = 'running' AND turn_id IS NOT NULL`,
-      ]);
-      // sqlite3 prints nothing at all for no rows.
-      if (found.trim() === "") return false;
-      const [{ threadId, environment, turnId }] = JSON.parse(found);
+         WHERE run_id = $run AND status = 'running' AND turn_id IS NOT NULL`,
+        { run: run.id },
+      );
+      if (turn === undefined) return false;
+      const { threadId, environment, turnId } = turn;
       return yield* withTools(async (call) => {
         const on = environment === null ? {} : { environmentId: environment };
         return (await queueOf(call, on, threadId)).some((message) => message.queuedRunId === turnId);
@@ -2469,7 +2511,7 @@ type Open = { readonly name: string; readonly comment: Comment | null; readonly 
 const review = workflow(
   "t3rabbit",
   {
-    version: 6,
+    version: 7,
     payload: Schema.Struct({
       ...Pr.fields,
       /** The thread that has the PR, if one was found. */
@@ -3857,15 +3899,14 @@ const watch = workflow(
  */
 const oldReviewThreads = Effect.fn(function* (only?: string) {
   const before = new Date(Date.now() - KEEP_REVIEWS_DAYS * DAY).toISOString();
-  const found = yield* sh("sqlite3", [
-    "-readonly", "-json", join(T3_HOME, "userdata/statev2.sqlite"),
+  const found = yield* rowsOf(
     `WITH RECURSIVE
        child(id, parent, at) AS (
          SELECT thread_id, json_extract(payload_json, '$.lineage.parentThreadId'), updated_at
          FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
        ),
        inUse(id) AS (
-         SELECT id FROM child WHERE at >= '${before}'
+         SELECT id FROM child WHERE at >= $before
          UNION SELECT thread_id FROM orchestration_v2_projection_runs
            WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
          UNION SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending'
@@ -3880,17 +3921,18 @@ const oldReviewThreads = Effect.fn(function* (only?: string) {
      JOIN workflow_runs AS run ON run.run_id = json_extract(thread.payload_json, '$.workflowRun.runId')
      WHERE json_extract(thread.payload_json, '$.workflowRun.workflow') = 't3rabbit'
        AND json_extract(thread.payload_json, '$.lineage.workflowStep') = 1
-       AND run.workflow = 't3rabbit' AND run.ended_at < '${before}'
+       AND run.workflow = 't3rabbit' AND run.ended_at < $before
        AND thread.deleted_at IS NULL
-       AND thread.thread_id NOT IN (SELECT id FROM inUse)${only === undefined ? "" : ` AND thread.thread_id = '${only.replaceAll("'", "''")}'`}
+       AND thread.thread_id NOT IN (SELECT id FROM inUse)${only === undefined ? "" : " AND thread.thread_id = $only"}
      ORDER BY thread.updated_at LIMIT 200`,
-  ]);
-  // sqlite3 prints nothing at all for no rows.
-  return (found.trim() === "" ? [] : JSON.parse(found)).map((row: any) => row.id as string) as ReadonlyArray<string>;
+    { before, ...(only === undefined ? {} : { only }) },
+  );
+  return found.map((row) => row.id as string);
 });
 
 /** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
 const deleteOldRepos = Effect.fn(function* () {
+  yield* ownServer;
   const folder = join(CHECKOUTS, "repos");
   for (const name of (yield* listing(folder)) ?? []) {
     // Every review fetches first.
