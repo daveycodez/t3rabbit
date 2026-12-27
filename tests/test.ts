@@ -87,12 +87,26 @@ const t3Server = (reply: (request: any) => any = () => ({ _tag: "Success", value
   fs.writeFileSync(path.join(process.env.HOME!, ".t3/userdata/server-runtime.json"), JSON.stringify({ origin: `http://127.0.0.1:${server.address().port}` }));
   return { got, opened, close: () => { for (const c of server.clients) c.terminate(); server.close(); } };
 });
+/** Changes who reviews. */
+const listed = (names: string) => (source: string) => source.replace(/^const REVIEWERS = .*$/m, `const REVIEWERS = [${names}];`);
 const none = () => ({ ending: "failed", detail: "no agent here" });
 
 // ---- linked devices: T3's tools, with the threads each device would list, two to a page
 const device = (id: string, status = "reachable") => ({ environmentId: id, label: `Mac ${id}`, status });
 let usual = 0;
 const answersAt = (port: number) => { fs.mkdirSync(path.join(process.env.HOME!, ".t3/userdata"), { recursive: true }); fs.writeFileSync(path.join(process.env.HOME!, ".t3/userdata/server-runtime.json"), JSON.stringify({ origin: `http://127.0.0.1:${port}` })); };
+/** What T3 Code says it has, as it was found to say it. `old` ones are only there when searched for. */
+const effort = (id: string) => ({ id, values: ["low", "medium", "high", "xhigh"], default: "medium" }), tier = { id: "serviceTier", values: ["default", "priority"], default: "priority" };
+const CODEX = { providerInstanceId: "codex", driverKind: "codex", displayName: "Codex", models: [{ id: "gpt-6-astra", old: true }, { id: "gpt-6.2-sol", options: [effort("reasoningEffort"), tier] }, { id: "gpt-6.3-astra", options: [effort("reasoningEffort"), tier, { id: "cyberAccessProgram", values: ["standard"] }] }, { id: "gpt-6.2-astra", old: true }] };
+const CLAUDE = { providerInstanceId: "claudeAgent", driverKind: "claudeAgent", displayName: "Claude", models: [{ id: "claude-opus-5-5", options: [effort("effort"), { id: "fastMode", values: [false, true] }] }, { id: "claude-opus-5-6", options: [effort("effort"), { id: "ultracode", values: [false, true] }] }, { id: "claude-opus-4-20250514", old: true }, { id: "claude-sonnet-5-6", options: [effort("effort")] }] };
+const ANTIGRAVITY = { providerInstanceId: "antigravity", driverKind: "antigravity", displayName: "Antigravity", models: [{ id: "gemini-pro-orchestrator-neon" }, { id: "gemini-4-neon", options: [effort("thought_level")] }, { id: "claude-opus-5-5", options: [effort("thought_level")] }] };
+const OPENCODE = { providerInstanceId: "opencode", driverKind: "opencode", displayName: "OpenCode", runtimeModes: ["approval-required", "auto", "full-access"], models: [{ id: "omlx/qwen4-35b" }] };
+const REGISTRY = { providerInstanceId: "my-agent", driverKind: "acpRegistry", displayName: "My agent", models: [{ id: "qwen4-35b" }] };
+const OFF = ["Provider instance is disabled."], SIGNED_OUT = ["Sign in first.", "Provider is not authenticated."], MISSING = ["Provider executable is not installed.", "The CLI is not on PATH."], UNCHECKED = ["Provider executable is not installed."];
+const capabilities = ({ search, refresh }: any) => {
+  if (refresh) edit((s) => { s.providers = s.refreshed ?? s.providers; });
+  return { providers: ((search !== undefined && read().searched) || (read().providers ?? [CODEX, CLAUDE, ANTIGRAVITY])).map(({ models, constraints = [], ...one }: any) => ({ ...one, models: models.filter((m: any) => search === undefined ? !m.old : m.id.includes(search)).slice(0, 8).map(({ old: _, ...m }: any) => m), canRunChildTask: constraints.length === 0, canRunCrossProviderChildTask: constraints.length === 0, constraints })) };
+};
 const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise(async () => {
   const calls: any[] = [];
   const server = http.createServer((q, r) => { let b = ""; q.on("data", (d) => b += d).on("end", async () => {
@@ -102,8 +116,9 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     if (m.id === undefined) { r.writeHead(202).end(); return; }
     const { name, arguments: a } = m.params; if (name === "t3_thread_list" && read().slowList) { edit((s) => { s.listing = true; }); while (read().slowList) await new Promise((r) => setTimeout(r, 50)); } calls.push([name, a.environmentId]); const all = a.environmentId === undefined ? read().threads : threads[a.environmentId]; let out: any;
     if (name === "t3_environment_links") { const s = read(); out = s.linksDown ? { isError: true, content: [{ type: "text", text: "can't list devices" }] } : { structuredContent: { environmentId: "home", links: s.devices ?? [] } }; }
+    else if (name === "orchestrator_capabilities") out = read().modelsDown || (a.refresh && read().refreshDown) ? { isError: true, content: [{ type: "text", text: "unable to read settings" }] } : { structuredContent: capabilities(a) };
     else if (a.environmentId !== undefined && ((read().readsDown && name === "t3_thread_read") || read().devices?.some((d: any) => d.environmentId === a.environmentId && d.status === "unreachable"))) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
-    else if (name === "t3_thread_read" && all !== undefined) { const at = all.find((t: any) => t.threadId === a.threadId); out = read().lost?.includes(a.threadId) ? { isError: true, content: [{ type: "text", text: '{"code":"thread_not_found"}' }] } : { structuredContent: { thread: (({ waitingForInput, ...one }: any) => ({ status: "completed", pendingRequestCount: waitingForInput ? 1 : 0, ...one }))(at ?? {}), items: read().items ?? [], recentRuns: [...(read().queue?.[a.threadId] ?? []).map(([runId]: string[]) => ({ runId, status: "queued" })).reverse(), ...(read().runs?.[a.threadId] ?? [])].slice(0, a.runLimit ?? 10) } }; }
+    else if (name === "t3_thread_read" && all !== undefined) { const at = all.find((t: any) => t.threadId === a.threadId); out = read().lost?.includes(a.threadId) || (read().reviewsLost && a.threadId.startsWith("thread-")) ? { isError: true, content: [{ type: "text", text: '{"code":"thread_not_found"}' }] } : { structuredContent: { thread: (({ waitingForInput, ...one }: any) => ({ status: "completed", pendingRequestCount: waitingForInput ? 1 : 0, ...one }))(at ?? { model: read().defaultModel }), items: read().items ?? [], recentRuns: [...(read().queue?.[a.threadId] ?? []).map(([runId]: string[]) => ({ runId, status: "queued" })).reverse(), ...(read().runs?.[a.threadId] ?? [])].slice(0, a.runLimit ?? 10) } }; }
     else if (all === undefined) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
     else if (name === "t3_thread_wait") { const s = read(); let runId = a.runId; while (s.continues?.[runId]) runId = s.continues[runId]; const queued = s.queue?.[a.threadId]?.some(([id]: string[]) => id === runId), run = s.runs?.[a.threadId]?.find((r: any) => r.runId === runId), status = queued ? "queued" : run?.status ?? "cancelled"; out = s.noRun?.includes(a.runId) ? { isError: true, content: [{ type: "text", text: '{"code":"run_not_found"}' }] } : { structuredContent: { threadId: a.threadId, runId, status, timedOut: ["queued", "preparing", "starting", "running", "waiting"].includes(status) || (a.untilDelegatedWorkSettled === true && (s.helping === true || s.helping?.includes?.(a.runId) === true)) } }; }
     else if (name === "t3_project_list") { const p = read().projects ?? [{ id: "p0", title: "None" }, { id: "p1", repositoryIdentity: { canonicalKey: "github.com/Me/app" } }], from = a.cursor ?? 0; out = { structuredContent: { projects: p.slice(from, from + 1), nextCursor: from + 1 < p.length ? from + 1 : null } }; }
@@ -164,7 +179,8 @@ const E1 = (is: string, reason = "because") => ({ earlier: { E1: { is, reason } 
 const sql = (q: string) => { if (/^\s*SELECT\b/i.test(q)) { const db = new DatabaseSync(process.env.STEPS_DB!, { readOnly: true, timeout: 3000 }); try { return db.prepare(q).all() as any[]; } finally { db.close(); } } const out = execFileSync("/usr/bin/sqlite3", ["-json", "-cmd", ".timeout 3000", process.env.STEPS_DB!, q], { encoding: "utf8" }).trim(); return out === "" ? [] : JSON.parse(out.slice(out.indexOf("["))); };
 const runsOf = (name = "t3rabbit") => sql(`SELECT run_id AS id, status, detail, title, idempotency_key AS key FROM workflow_runs WHERE workflow = '${name}' ORDER BY started_at, rowid`);
 const stored = (key: string) => sql(`SELECT value_json AS v FROM workflow_store WHERE key LIKE '${key}%'`).map((r: any) => JSON.parse(r.v));
-const over = () => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status NOT IN ('paused')")[0].n === 0;
+/** Whether nothing goes on any more. A warning is there until the user has seen it. */
+const over = () => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status NOT IN ('paused') AND workflow <> 't3rabbit-warning'")[0].n === 0;
 /** Looks, and lets what that started end, until nothing more happens. */
 const tick2 = Effect.fn(function* (w: any, wf: any) {
   const { runId } = yield* wf.start("t3rabbit-watch", { scheduledAt: new Date(Date.now()).toISOString() }, { idempotencyKey: `t${++k}` });
@@ -175,6 +191,8 @@ const on = Effect.fn(function* (w: any, wf: any) { yield* tick2(w, wf); });
 const turns = (w: any) => w.turns.map((t: any) => `${stepOf(t)}${t.thread ? `@${t.thread}` : ""}`);
 const opened = (): any[] => read().opened ?? [];
 const said2 = (w: any, name: string) => w.turns.filter((t: any) => stepOf(t) === name);
+/** Waits until the first review sleeps at this step. A clock that is moved before that doesn't wake it. */
+const sleeps = (name: string) => until(() => runsOf()[0]?.detail === `sleep ${name}: wait`);
 /** A push to a PR that no thread has, until a new one would have been opened and is done. */
 const opens = Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); for (const ms of [61_000, 12 * 60_000, 20 * 60_000]) { const back = later(ms); yield* go(w, wf, 2); back(); } });
 const isNews = (t: any) => t.prompt.includes("Started reviewing ");
@@ -194,10 +212,15 @@ const resolveAll = () => edit((s) => { for (const t of s.prs[0].threads ?? []) t
 /** Answers of each step in turn; the last one stays. */
 const by = (answers: Record<string, any>) => { const used: Record<string, number> = {}; return (t: any) => { if (isNews(t)) return { reply: "OK", held: () => read().newsHeld === true }; const s = stepOf(t), base = s.replace(/ \d+$/, ""); const list = [answers[s] ?? answers[base] ?? (s === "tell" || s === "remind" ? { reply: "ok" } : { ending: "failed", detail: `unexpected ${s}` })].flat(); const r = list[Math.min(used[t.key] ??= Object.keys(used).filter((k) => k.split("/").slice(1, -1).join("/") === s).length, list.length - 1)]; return typeof r === "function" ? r(t) : r; }; };
 const test = (name: string, setup: any, answers: () => Record<string, any>, check: any, change?: (source: string) => string) => {
-  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" && read().noAnswer === true }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => check(w, wf)); } };
+  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : t.thread === undefined && t.model === undefined && read().defaultModel === undefined && "Project scratch has no default model. Give the agent step a `model`." || (read().offHere?.includes(t.model?.instanceId ?? "default") && `Provider instance "${t.model?.instanceId ?? "default"}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => check(w, wf)); } };
 };
 /** The usual: on, a push, and all that follows. */
 const pushes = Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); const sha = push(); yield* go(w, wf); return sha; });
+const LIMIT = { ending: "failed", detail: "usage limit", usageLimited: true };
+/** Fails a model at its limit, and has any other do its work. */
+const limited = (which: RegExp, does: any) => (t: any) => which.test(t.model?.model ?? "") ? LIMIT : does;
+/** The steps that reviewers did, with their models. */
+const models = (w: any) => w.turns.filter((t: any) => t.thread === undefined).map((t: any) => `${stepOf(t)}: ${t.model?.model ?? "default"}`);
 const FIX = "Make these changes and push, then resolve each comment. Only skip one if it's wrong, or too unlikely to be worth the code it adds. Reply to it with why, and leave it open.";
 const L7 = `[PR 7](${url})`;
 
@@ -402,7 +425,7 @@ const scenarios: any[] = [
   test("a repo that is gone doesn't stop the others", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { edit((s) => { s.prs.push({ ...s.prs[0], url: url8, number: 8 }); }); yield* on(w, wf); edit((s) => { s.prs[1].state = "CLOSED"; s.prs[1].gone = true; }); push(); yield* go(w, wf); return eq("turns", turns(w), ["review", "tell@T-author"]); })),
   test("a PR that GitHub can't show just then is not taken for closed", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); edit((s) => { s.prs[0].hidden = true; }); const said1 = yield* tick2(w, wf); edit((s) => { s.prs[0].hidden = false; }); push(); yield* go(w, wf); return [...has("look", said1, "GitHub listed 0 of 1"), ...eq("turns", turns(w), ["review", "tell@T-author"])]; })),
   test("back at a commit that was only half reviewed", {}, () => ({ review: () => read().works ? rev2([]) : { ending: "failed", detail: "limit" } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); const one = push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "waiting" && said(w, "review").length >= 1); yield* Effect.sleep(300); push(); const back = later(6 * 60_000); yield* until(over, 40_000); const how = runsOf()[0]; edit((s) => { s.prs[0].sha = one; s.works = true; }); yield* go(w, wf); back();
+    yield* on(w, wf); const one = push(); yield* tick2(w, wf); yield* sleeps("review"); push(); const back = later(6 * 60_000); yield* until(over, 40_000); const how = runsOf()[0]; edit((s) => { s.prs[0].sha = one; s.works = true; }); yield* go(w, wf); back();
     return [...eq("first", [how.status, how.detail], ["skipped", "A newer push replaced this one."]), ...eq("reviewed after all", checks(one).at(-1), "success: Nothing found")];
   })),
 
@@ -428,12 +451,12 @@ const scenarios: any[] = [
     return [...has("why", why, "a review of your own on this PR that isn't submitted yet"), ...eq("mine", posted()[0], "my notes"), ...eq("comments", comments().length, 1)];
   })),
   test("a reviewer that fails is tried again, and the user hears of it after half an hour", {}, () => ({ review: (t: any) => read().works ? rev2([]) : { ending: "failed", detail: "usage limit" } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => stored("t3rabbit/stuck").length === 1); yield* tick2(w, wf); const early = runsOf("t3rabbit-warning").length; let back = later(31 * 60_000); yield* tick2(w, wf); yield* until(() => /stuck/.test(runsOf("t3rabbit-warning")[0]?.title)); yield* tick2(w, wf); const warned = runsOf("t3rabbit-warning"), check = checks().at(-1); edit((s) => { s.works = true; }); back(); back = later(3 * 60 * 60_000); yield* until(() => runsOf()[0].status === "completed", 60_000); yield* tick2(w, wf); back(); yield* until(() => said(w).length === 1);
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); yield* tick2(w, wf); const early = runsOf("t3rabbit-warning").length; let back = later(31 * 60_000); yield* tick2(w, wf); yield* until(() => /stuck/.test(runsOf("t3rabbit-warning")[0]?.title)); yield* tick2(w, wf); const warned = runsOf("t3rabbit-warning"), check = checks().at(-1); yield* sleeps("review 2"); edit((s) => { s.works = true; }); back(); back = later(3 * 60 * 60_000); yield* until(() => runsOf()[0].status === "completed", 60_000); yield* tick2(w, wf); back(); yield* until(() => said(w).length === 1);
     return [...eq("early", early, 0), ...eq("warned", warned.length, 1), ...has("title", warned[0]?.title ?? "", "PR reviews are stuck"), ...eq("check", check, "error: The review can't run just now. It is tried again."), ...eq("then", checks().at(-1), "success: Nothing found"), ...eq("forgotten", stored("t3rabbit/stuck"), []), ...eq("told", said(w).length, 1)];
   })),
-  test("a security review that fails three times doesn't hold up the rest", {}, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { ending: "failed", detail: "limit" }, "security 2": { ending: "failed", detail: "limit" }, "security 3": { ending: "failed", detail: "limit" }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "security").length >= 1); yield* Effect.sleep(500); let back = later(6 * 60_000); yield* until(() => said(w, "security 2").length >= 1, 40_000); yield* Effect.sleep(500); back(); back = later(12 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); back(); yield* go(w, wf);
-    return [...eq("comments", comments().length, 1), ...eq("by", posted()[0]?.startsWith(`${ASTRA}\n\nReviewed `), true), ...has("message", said(w)[0] ?? "", "Gemini 4 Neon's security review failed, so the next review tries it again."), ...has("check", checks().at(-1) ?? "", "1 finding. The security review failed"), ...eq("not secured", stored("t3rabbit/pr/")[0].secured, undefined)];
+  test("a security review that fails three times doesn't hold up the rest", {}, () => ({ review: rev2([A], { needsSecurityReview: true }), security: LIMIT, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("security"); let back = later(6 * 60_000); yield* sleeps("security 2"); back(); back = later(12 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); back(); yield* go(w, wf);
+    return [...eq("comments", comments().length, 1), ...eq("by", posted()[0]?.startsWith(`${ASTRA}\n\nReviewed `), true), ...has("message", said(w)[0] ?? "", "The security review failed, so the next review tries it again."), ...has("check", checks().at(-1) ?? "", "1 finding. The security review failed"), ...eq("not secured", stored("t3rabbit/pr/")[0].secured, undefined)];
   })),
   test("the user stops the reviewer: that push gets no review", {}, () => ({ review: { ending: "stopped", detail: "The turn was stopped." } }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); return [...eq("status", runsOf()[0].status + ": " + runsOf()[0].detail, "stopped: You stopped the reviewer."), ...eq("reviews", said(w, "review").length, 1), ...eq("check", checks().at(-1), "error: You stopped the reviewer.")]; })),
   test("the user cancels a review: that push gets none, and the check isn't left waiting", {}, () => ({ review: () => ({ ...rev2([]), held: () => true }) }), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1); yield* wf.cancel(runsOf()[0].id, "Not now"); yield* until(over); yield* go(w, wf, 2); return [...eq("reviews", runsOf().length, 1), ...eq("check", checks().at(-1), "error: Not now")]; })),
@@ -445,7 +468,7 @@ const scenarios: any[] = [
 
   // ---- where it goes
   test("someone else's repo: only the thread is told", { pr: { perm: "READ", private: false } }, () => ({ review: rev2([A, B]), tell: { reply: "Skipped B, it is fine" }, replies: { ending: "failed", detail: "limit" } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(over); return [...eq("news", news(w), [`${ASTRA}\n\nStarted reviewing ${L7}.@T-author`]), ...eq("on GitHub", [posted(), comments(), checks()], [[], [], []]), ...eq("message", said(w), [`${ASTRA}\n\nReviewed ${L7}. Make these changes and push. Only skip one if it's wrong, or too unlikely to be worth the code it adds, and say why.\n\n- a.txt:1: **Minor: T**\n\n  Wrong value\n\n- src/long.ts:50: **Major: T**\n\n  Bad word`]), ...eq("remembered", stored("t3rabbit/pr/")[0].answer, "Skipped B, it is fine")];
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(over); return [...eq("news", news(w), [`> **T3Rabbit**\n\nStarted reviewing ${L7}.@T-author`]), ...eq("on GitHub", [posted(), comments(), checks()], [[], [], []]), ...eq("message", said(w), [`${ASTRA}\n\nReviewed ${L7}. Make these changes and push. Only skip one if it's wrong, or too unlikely to be worth the code it adds, and say why.\n\n- a.txt:1: **Minor: T**\n\n  Wrong value\n\n- src/long.ts:50: **Major: T**\n\n  Bad word`]), ...eq("remembered", stored("t3rabbit/pr/")[0].answer, "Skipped B, it is fine")];
   })),
   test("someone else's repo: the next review knows what the agent said", { pr: { perm: "READ" } }, () => ({ review: [rev2([A, B]), rev2([], { earlier: { E1: { is: "fixed", reason: "" }, E2: { is: "dropped", reason: "" } } })], tell: [() => { push(); return { reply: "Skipped B, it is fine" }; }, { reply: "" }] }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf); const p = said(w, "review")[1]!; return [...has("points", p, "- E2 src/long.ts:50: **Major: T**\n\n  Bad word"), ...has("answer", p, "Skipped B, it is fine"), ...has("message", said(w)[1]!, "found nothing to change"), ...eq("kept", stored("t3rabbit/pr/")[0].kept, [])];
@@ -483,8 +506,8 @@ const scenarios: any[] = [
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 1); yield* Effect.sleep(1500); yield* tick2(w, wf); const before = said(w, "replies").length; edit((s) => { s.threads[0].status = "completed"; s.items = [{ type: "assistant_message", text: "It is fine as it is" }, { type: "command_execution" }]; }); const back = later(11 * 60_000); yield* until(over, 40_000); yield* go(w, wf, 2); back(); const p = said(w, "replies")[0] ?? "";
     return [...eq("before", before, 0), ...eq("after", said(w, "replies").length, 1), ...has("first", p, "A helper is on it"), ...has("last", p, "It is fine as it is")];
   })),
-  test("a security review that failed is made up for by the next review", {}, () => ({ review: [rev2([], { needsSecurityReview: true, securityReason: "auth" }), rev2([])], security: { ending: "failed", detail: "limit" }, "security 2": { ending: "failed", detail: "limit" }, "security 3": { ending: "failed", detail: "limit" } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "security").length >= 1); yield* Effect.sleep(500); let back = later(6 * 60_000); yield* until(() => said(w, "security 2").length >= 1, 40_000); yield* Effect.sleep(500); back(); back = later(12 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); const due = stored("t3rabbit/pr/")[0].unsecured; const before = w.turns.length; edit((s) => { s.secures = true; }); push(); yield* tick2(w, wf); yield* until(() => w.turns.slice(before).some((t: any) => stepOf(t) === "security")); back();
+  test("a security review that failed is made up for by the next review", {}, () => ({ review: [rev2([], { needsSecurityReview: true, securityReason: "auth" }), rev2([])], security: LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("security"); let back = later(6 * 60_000); yield* sleeps("security 2"); back(); back = later(12 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); const due = stored("t3rabbit/pr/")[0].unsecured; const before = w.turns.length; edit((s) => { s.secures = true; }); push(); yield* tick2(w, wf); yield* until(() => w.turns.slice(before).some((t: any) => stepOf(t) === "security")); back();
     return [...eq("due", due, "auth"), ...has("brief", w.turns.slice(before).find((t: any) => stepOf(t) === "security")!.prompt, "Why it was asked for: auth")];
   })),
   test("a PR whose comments can't be read doesn't hold up the others", {}, () => ({ review: rev2([A]), tell: { reply: "" }, remind: { reply: "" }, replies: { output: { rulings: { E1: { is: "dropped", reason: "ok" } } } } }), Effect.fn(function* (w: any, wf: any) {
@@ -607,6 +630,143 @@ const scenarios: any[] = [
   })),
   test("a message about a commit that is replaced by then isn't sent", { threads: [], devices: [device("a", "unreachable")] }, () => ({ review: [rev2([A]), rev2([], E1("fixed"))] }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); const back = later(61_000); yield* tick2(w, wf); yield* until(over); push(); yield* tick2(w, wf); yield* tick2(w, wf); back(); const b2 = later(3 * 61_000); yield* go(w, wf, 2); edit((s) => { s.threads = [thread()]; }); yield* go(w, wf, 2); b2(); return eq("messages", said(w).map((m: string) => m.includes("nothing to change")), [true]);
+  })),
+
+  // ---- which model reviews
+  test("all set up: the same models as ever, at high effort and standard speed", { threads: [thread({ model: "claude-sonnet-5-6" })] }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [B] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", w.turns.slice(0, 2).map((t: any) => t.model), [{ instanceId: "codex", model: "gpt-6.3-astra", options: [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "default" }] }, { instanceId: "antigravity", model: "gemini-4-neon", options: [{ id: "thought_level", value: "high" }] }]);
+  })),
+  ...([["Claude", [CLAUDE], "claude-opus-5-6", OPUS], ["Codex", [{ ...CLAUDE, constraints: SIGNED_OUT }, CODEX, { ...ANTIGRAVITY, constraints: OFF }], "gpt-6.3-astra", ASTRA]] as const).flatMap(([who, providers, model, sign]) => ["claude-opus-5-6", "gpt-6.3-astra"].map((wrote) => test(`only ${who} is set up, and ${wrote} wrote the PR`, { providers, threads: [thread({ model: wrote })] }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [B] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const name = sign.slice(SIGN.length); return [...eq("models", models(w), [`review: ${model}`, `security: ${model}`]), ...eq("signed", signers(), [name, name]), ...has("message", said(w)[0] ?? "", `${sign} and ${name}\n\nReviewed `), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+  })))),
+  test("no model is set up: one message says so, until there is one", { providers: [{ ...CODEX, constraints: MISSING }, { ...CLAUDE, constraints: SIGNED_OUT }, { ...ANTIGRAVITY, constraints: OFF }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const sha = commit(); edit((s) => { s.prs.push({ ...s.prs[0], url: url8, number: 8, sha }); s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: url8 }] })); });
+    yield* on(w, wf); push(); push(1); yield* go(w, wf, 2); push(); const back = later(2 * DAY); yield* go(w, wf, 2); back();
+    const warned = runsOf("t3rabbit-warning"), runs = runsOf(), check = checks().at(-1), none1 = turns(w); edit((s) => { s.providers = [CLAUDE]; }); push(); yield* go(w, wf);
+    return [...eq("message", warned.map((r: any) => `${r.status}: ${r.title}`), ["waiting: No model that can review PRs is set up in T3 Code."]), ...eq("runs", runs.map((r: any) => r.status), ["stopped", "stopped", "stopped"]), ...eq("check", check, "error: No model that can review PRs is set up in T3 Code."), ...eq("no agents", none1, []), ...eq("then", models(w), ["review: claude-opus-5-6"]), ...eq("taken back", runsOf("t3rabbit-warning").map((r: any) => r.status), ["cancelled"]), ...eq("stuck", stored("t3rabbit/stuck"), [])];
+  })),
+  test("none on the list is set up: the default model reviews", { providers: [{ ...CODEX, constraints: OFF }, { ...CLAUDE, models: CLAUDE.models.slice(3) }], defaultModel: "claude-sonnet-5-6" }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: default", "security: default"]), ...eq("signed", signers(), ["Claude Sonnet 5.6"])];
+  })),
+  test("none on the list is set up, and there is no default model", { providers: [OPENCODE] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("status", runsOf().map((r: any) => `${r.status}: ${r.detail}`), ["stopped: No model that can review PRs is set up in T3 Code."]), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
+  })),
+  test("the first model is at its limit: the next one reviews right away, and is named, though it wrote the PR", { providers: [CODEX, CLAUDE] }, () => ({ review: limited(/astra/, rev2([A])), tell: () => { reply(0, "No"); return { reply: "" }; }, replies: limited(/astra/, { output: { rulings: { E1: { is: "still needed", reason: "It crashes" } } } }) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.3-astra", "review 2: claude-opus-5-6", "replies: gpt-6.3-astra", "replies 2: claude-opus-5-6"]), ...eq("signed", signers().slice(0, 3), ["Claude Opus 5.6", "-", "Claude Opus 5.6"]), ...eq("review", posted()[0]?.startsWith(`${OPUS}\n\nReviewed `), true), ...eq("messages", said(w).slice(0, 2).map((m: string) => m.startsWith(`${OPUS}\n\nRe`)), [true, true]), ...eq("checks", checks().filter((c: string) => c.startsWith("error")), []), ...eq("stuck", stored("t3rabbit/stuck"), [])];
+  })),
+  test("a model that runs out of time is moved on from, unlike one that the user stops", {}, () => ({ review: (t: any) => /astra/.test(t.model.model) ? { ending: "stopped", detail: "it was not done after 1h" } : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.3-astra", "review 2: gemini-4-neon"]), ...eq("check", checks().at(-1), "success: Nothing found")];
+  })),
+  test("a push while the first model fails: the next one doesn't review the old commit", {}, () => ({ review: (t: any) => { if (read().prs[0].again) return rev2([]); push(); edit((s) => { s.prs[0].again = true; }); return LIMIT; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.3-astra", "review: gpt-6.3-astra"]), ...eq("first", runsOf()[0].detail, "A newer push replaced this one.")];
+  })),
+  test("Claude is signed out: Opus doesn't run on another provider, unless the list says so", { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, ANTIGRAVITY, { ...OPENCODE, models: [{ id: "openrouter/anthropic/claude-opus-5-6" }] }], threads: [thread({ model: "gemini-4-neon" })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), ["review: gemini-4-neon"]);
+  })),
+  test("a list can name the provider, and it is the only one then", { providers: [CLAUDE, ANTIGRAVITY, { ...CLAUDE, providerInstanceId: "claude-work" }] }, () => ({ review: (t: any) => t.model.instanceId === "claude-work" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", w.turns.slice(0, 2).map((t: any) => t.model), [{ instanceId: "claude-work", model: "claude-opus-5-6", options: [{ id: "effort", value: "high" }] }, { instanceId: "antigravity", model: "claude-opus-5-5", options: [{ id: "thought_level", value: "high" }] }]);
+  }), listed('"opus@claude-work", "opus@antigravity"')),
+  test("a provider is off for the project: the model's other one takes over, but not when it is at its limit", { providers: [CLAUDE, { ...CLAUDE, providerInstanceId: "claude-work" }, { ...CLAUDE, providerInstanceId: "claude-spare" }, ANTIGRAVITY], offHere: ["claudeAgent"], threads: [thread({ model: "gpt-6.3-astra" })] }, () => ({ review: (t: any) => t.model.model === "gemini-4-neon" ? rev2([]) : LIMIT }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("ran on", w.turns.slice(0, 2).map((t: any) => t.model?.instanceId), ["claude-work", "antigravity"]), ...eq("check", checks().at(-1), "success: Nothing found")];
+  })),
+  test("every provider on the list is off for the project: the default model reviews, right away", { offHere: ["codex", "claudeAgent", "antigravity"], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review 4: default"]), ...eq("status", runsOf()[0].status, "completed"), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+  })),
+  test("every provider is off for the project, the default one too: one message says so", { offHere: ["codex", "claudeAgent", "antigravity", "default"], defaultModel: "qwen4-35b" }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), []), ...eq("status", `${runsOf()[0].status}: ${runsOf()[0].detail}`, "stopped: No model that can review PRs is set up in T3 Code."), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
+  })),
+  test("a list without the default model: nothing else reviews", { providers: [OPENCODE, { ...CODEX, constraints: OFF }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), []), ...eq("status", runsOf()[0].status, "stopped"), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
+  }), listed('"astra", "opus"')),
+  test("T3 Code can't reach a provider for a moment: the default model doesn't step in", { providers: [OPENCODE, { ...CODEX, constraints: ["Timed out while checking Codex."] }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w), status = runsOf()[0].status; edit((s) => { s.providers = [OPENCODE, CODEX]; }); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); back();
+    return [...eq("no agents", none1, []), ...eq("status", status, "waiting"), ...eq("then", models(w), ["review: gpt-6.3-astra"])];
+  })),
+  ...["opencode/opus-5-7", "opus", "amazon-bedrock/us.anthropic.claude-opus-5-7-v1:0", "vertex:claude_opus_5_7", "Claude-Opus-5-7"].flatMap((id) => [ANTIGRAVITY, OPENCODE].map((other) => test(`Opus as ${id} on ${other.displayName}: a plain name only runs on Claude`, { providers: [{ ...other, models: [{ id }] }, CLAUDE] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const on1 = w.turns[0]?.model.instanceId, before = turns(w).length; edit((s) => { s.providers[1].constraints = SIGNED_OUT; }); push(); yield* go(w, wf);
+    return [...eq("with Claude", on1, "claudeAgent"), ...eq("without", models(w).length, 1), ...eq("nothing more", turns(w).length, before), ...eq("status", runsOf().at(-1).detail, "No model that can review PRs is set up in T3 Code.")];
+  }), listed('"opus"')))),
+  test("Antigravity's own model in capitals is still its own", { providers: [{ ...ANTIGRAVITY, models: [{ id: "Gemini-4-Neon" }] }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), ["review: Gemini-4-Neon"]);
+  })),
+  ...([["omlx/qwen4", "OMLX/qwen4-35b", ["openrouter/qwen4-90b", "openrouter/omlx/qwen4-90b", "cloud-omlx/qwen4-90b", "openrouter/omlx-qwen4-90b", "omlx-qwen4-90b"]], ["anthropic/claude-opus", "anthropic/claude-opus-5-5", ["openrouter/anthropic/claude-opus-5-6"]]] as const).map(([name, own, others]) => test(`a list can name what is before the slash too: ${name}`, { providers: [{ ...OPENCODE, models: [...others, own].map((id) => ({ id })) }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const first = models(w); edit((s) => { s.providers[0].models.pop(); }); push(); yield* go(w, wf); return [...eq("models", first, [`review: ${own}`]), ...eq("without it", models(w).length, 1), ...eq("status", runsOf().at(-1).status, "stopped")];
+  }), listed(`"${name}@opencode"`))),
+  ...([
+    ["another one with the same name, from elsewhere, reviews", "omlx/qwen4-35b", ["omlx/qwen4", "openrouter/qwen/qwen4-coder"], ["openrouter/qwen/qwen4-coder-90b", "omlx/qwen4-35b"]],
+    ["that one on another provider comes last too", "claude-opus-5-6", ["anthropic/claude-opus", "omlx/qwen4"], ["omlx/qwen4-35b", "anthropic/claude-opus-5-5"]],
+  ] as const).map(([name, wrote, names, [other, own]]) => test(`${wrote} wrote the PR: ${name}`, { providers: [{ ...OPENCODE, models: [{ id: own }, { id: other }] }], threads: [thread({ model: wrote })] }, () => ({ review: (t: any) => t.model.model === other ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), [`review: ${other}`, `review 2: ${own}`]);
+  }), listed(names.map((one) => `"${one}@opencode"`).join(", ")))),
+  ...([["opus", CLAUDE, "claude-opus-5-6", CODEX, ["claude-opus-5-7", "opus-5-7"]], ["astra", CODEX, "gpt-6.3-astra", CLAUDE, ["gpt-6.4-astra", "astra"]], ["neon", ANTIGRAVITY, "gemini-4-neon", CLAUDE, ["gemini-5-neon"]]] as const).map(([name, maker, own, other, ids]) => test(`${name} on ${other.displayName}, which doesn't make it, is only used if the list says so`, { providers: [{ ...other, models: [...ids, "qwen4-35b"].map((id) => ({ id })) }, maker] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const first = models(w); edit((s) => { s.providers[1].constraints = SIGNED_OUT; }); push(); yield* go(w, wf); return [...eq("models", first, [`review: ${own}`]), ...eq("signed out", models(w).length, 1), ...eq("status", runsOf().at(-1).status, "stopped")];
+  }), listed(`"${name}", "qwen4"`))),
+  ...([
+    ["one is off for the project and one signed out", '"opus", "neon"', { providers: [CLAUDE, { ...ANTIGRAVITY, constraints: SIGNED_OUT }, { ...CODEX, constraints: ["Timed out while checking Codex."] }], offHere: ["claudeAgent"] }],
+    ["the only one is signed out", '"opus"', { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, { ...CODEX, constraints: ["Timed out while checking Codex."] }] }],
+  ] as const).map(([name, names, state]) => test(`${name}, and one that isn't on the list can't be reached: one message says so, and it ends`, state, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), []), ...eq("status", `${runsOf()[0].status}: ${runsOf()[0].detail}`, "stopped: No model that can review PRs is set up in T3 Code."), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
+  }), listed(names))),
+  test("only the default model is on the list, and T3 Code has only just started: it is asked to look again", { providers: [{ ...CODEX, constraints: UNCHECKED }], refreshed: [CODEX], defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: default"]), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+  }), listed('"default"')),
+  test("only the default model is on the list, and its provider can't be reached: it is tried again", { providers: [{ ...CODEX, constraints: ["Timed out while checking Codex."] }], defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); let back = later(6 * 60_000); yield* sleeps("review 2"); back(); back = later(12 * 60_000); yield* sleeps("review 3"); back(); const none1 = turns(w), warned = runsOf("t3rabbit-warning").length; edit((s) => { s.providers = [CODEX]; }); back = later(80 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); back();
+    return [...eq("no agents", none1, []), ...eq("warned", warned, 0), ...eq("then", models(w), ["review: default"])];
+  }), listed('"default"')),
+  test("the default model in capitals, with spaces: not a model of that name", { providers: [{ ...OPENCODE, models: [{ id: "default" }] }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", w.turns[0]?.model, undefined), ...eq("status", runsOf()[0].status, "completed")];
+  }), listed('"astra", " Default "')),
+  test("the only provider on the list is off for the project, while another can't be reached: one message says so, and it ends", { providers: [{ ...CLAUDE, providerInstanceId: "claude-work" }, { ...CODEX, constraints: ["Timed out while checking Codex."] }], offHere: ["claude-work"] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), []), ...eq("status", `${runsOf()[0].status}: ${runsOf()[0].detail}`, "stopped: No model that can review PRs is set up in T3 Code."), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
+  }), listed('"opus@claude-work"')),
+  ...[true, false].map((isIn) => test(`T3 Code can't reach the provider for longer: the default model ${isIn ? "reviews after two waits" : "doesn't review if it isn't on the list"}`, { providers: [OPENCODE, { ...CODEX, constraints: ["Timed out while checking Codex."] }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); let back = later(6 * 60_000); yield* sleeps("review 2"); const early = models(w); back(); back = later(12 * 60_000); yield* (isIn ? until(() => runsOf()[0].status === "completed", 40_000) : sleeps("review 3")); back();
+    return [...eq("before", early, []), ...eq("models", models(w), isIn ? ["review: default"] : []), ...eq("status", runsOf()[0].status, isIn ? "completed" : "waiting"), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+  }), listed(isIn ? '"astra", "default"' : '"astra"'))),
+  test("T3 Code has only just started: the first on the list is looked at again, though the next one is there", { providers: [CLAUDE, { ...CODEX, constraints: UNCHECKED }], refreshed: [CLAUDE, CODEX] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
+  })),
+  test("looking again fails: the one that is there reviews", { providers: [CLAUDE, { ...CODEX, constraints: UNCHECKED }], refreshDown: true }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), ["review: claude-opus-5-6"]);
+  })),
+  test("a provider that the list names has no models for a moment: the default model doesn't step in", { providers: [{ ...OPENCODE, models: [] }, CLAUDE], refreshed: [OPENCODE, CLAUDE], defaultModel: "claude-sonnet-5-6" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), ["review: omlx/qwen4-35b"]);
+  }), listed('"qwen4@opencode", "default"')),
+  ...([
+    ["a provider that checks nothing has to ask before it runs anything", '"qwen4@my-agent", "opus"', [REGISTRY, CLAUDE], ["approval-required", "auto"]],
+    ["the default model may be on a provider that checks nothing, so it has to ask", '"default"', [REGISTRY, OPENCODE], ["approval-required"]],
+    ["a provider that checks nothing isn't ready yet, but may be by the time the default model starts", '"default"', [{ ...REGISTRY, constraints: UNCHECKED }, OPENCODE], ["approval-required"]],
+    ["the same, when it can't be reached", '"default"', [{ ...REGISTRY, constraints: ["Timed out."] }, OPENCODE], ["approval-required"]],
+    ["a provider that checks nothing is ready only once it is searched", '"qwen4@my-agent", "opus"', [{ ...REGISTRY, constraints: SIGNED_OUT }, CLAUDE], ["approval-required", "auto"], [REGISTRY, CLAUDE]],
+    ["the default model is on a provider that checks what it runs", '"default"', [{ ...REGISTRY, constraints: OFF }, OPENCODE], ["auto"]],
+  ] as const).map(([name, names, providers, modes, searched]) => test(name, { providers, searched, defaultModel: "qwen4-35b" }, () => ({ review: (t: any) => t.model?.instanceId === "my-agent" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("modes", w.turns.filter((t: any) => t.thread === undefined).map((t: any) => t.launch?.runtimeMode), modes);
+  }), listed(names))),
+  test("the default model's thread is gone: its review is posted all the same", { providers: [OPENCODE], defaultModel: "qwen4-35b", reviewsLost: true }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: default", "security: default"]), ...eq("status", runsOf()[0].status, "completed"), ...eq("signed", signers(), ["T3 Code's default model"])];
+  })),
+  test("a model's own provider and newest version come first", { providers: [ANTIGRAVITY, { ...CLAUDE, providerInstanceId: "claude-work" }, CLAUDE], threads: [thread({ model: "gemini-4-neon" })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("model", w.turns[0]?.model, { instanceId: "claudeAgent", model: "claude-opus-5-6", options: [{ id: "effort", value: "high" }] });
+  })),
+  test("only older versions are there, which T3 Code leaves out unless asked: the newest, not in fast mode", { providers: [{ ...CLAUDE, models: [{ id: "claude-opus-4-20250514", old: true }, { id: "claude-opus-4-8", old: true, options: [effort("effort"), { id: "fastMode", values: [false, true] }] }, { id: "claude-sonnet-5-6" }] }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("model", w.turns[0]?.model, { instanceId: "claudeAgent", model: "claude-opus-4-8", options: [{ id: "effort", value: "high" }, { id: "fastMode", value: false }] });
+  })),
+  ...([["T3 Code can't list its models", { modelsDown: true }], ["T3 Code can't reach the only provider", { providers: [{ ...CODEX, constraints: ["Timed out while checking Codex."] }, { ...CLAUDE, constraints: OFF }] }]] as const).map(([name, state]) => test(`${name}: that is an outage, and it is tried again`, state, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const status = runsOf()[0].status, warned = runsOf("t3rabbit-warning").length, check = checks().at(-1), none1 = turns(w); edit((s) => { s.modelsDown = false; s.providers = [CODEX]; }); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); back();
+    return [...eq("status", status, "waiting"), ...eq("warned", warned, 0), ...eq("check", check, "pending: Reviewing"), ...eq("no agents", none1, []), ...eq("then", models(w), ["review: gpt-6.3-astra"]), ...eq("stuck", stored("t3rabbit/stuck"), [])];
+  }))),
+  test("T3 Code has only just started: it is asked to look again", { providers: [{ ...CODEX, constraints: UNCHECKED }, { ...CLAUDE, constraints: OFF }], refreshed: [CODEX] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
+  })),
+  test("a security review without Antigravity: another model than the first does it, and is named", { pr: { private: true }, providers: [CODEX, CLAUDE], threads: [thread({ model: "claude-sonnet-5-6" })] }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [B] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.3-astra", "security: claude-opus-5-6"]), ...eq("signed", signers(), ["GPT-6.3 Astra", "Claude Opus 5.6"]), ...has("review", posted()[0] ?? "", `${ASTRA} and Claude Opus 5.6\n\nReviewed `), ...has("message", said(w)[0] ?? "", `${ASTRA} and Claude Opus 5.6\n\nReviewed `)];
+  })),
+  test("Neon fails at a security review: the next one does it right away, and is named", { pr: { private: true } }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: limited(/neon/, { output: { points: [B] } }), tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.3-astra", "security: gemini-4-neon", "security 2: claude-opus-5-6"]), ...eq("signed", signers(), ["GPT-6.3 Astra", "Claude Opus 5.6"]), ...has("message", said(w)[0] ?? "", `${ASTRA} and Claude Opus 5.6\n\nReviewed `), ...eq("secured", typeof stored("t3rabbit/pr/")[0].secured, "object")];
+  })),
+  test("the user stops the security reviewer: that ends the review", {}, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { ending: "stopped", detail: "interrupted" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.3-astra", "security: gemini-4-neon"]), ...eq("status", runsOf()[0].detail, "You stopped the reviewer.")];
   })),
 
   // ---- cleanup
