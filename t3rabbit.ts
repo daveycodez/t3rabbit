@@ -1736,14 +1736,15 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
 });
 
 /**
- * The PR under other names that its repo had, if a check of this commit is noted there. GitHub is only asked if there can be
- * one, and it fails if GitHub can't tell just now.
+ * The PR under other names that its repo had, if a check of this commit is noted there, or a security review is owed for it
+ * and nothing is noted yet. GitHub is only asked if there can be one, and it fails if GitHub can't tell just now.
  */
 const othersWithCheck = Effect.fn(function* ({ url, number, sha }: Pr) {
   const others: Array<string> = [];
   for (const { key, value } of yield* store.entries(PRS, State)) {
     const other = key.slice(PRS.length);
-    const hasIt = [value.status, ...(value.pending ?? [])].some((one) => one?.sha === sha && !!one.check);
+    const its = [value.status, ...(value.pending ?? [])].filter((one) => one?.sha === sha);
+    const hasIt = its.length === 0 ? value.owed?.sha === sha : its.some((one) => !!one?.check);
     if (!hasIt || other === url || !other.endsWith(`/${number}`)) continue;
     const repo = yield* Effect.catch(Effect.map(prNow(other), (now) => now.repo), (error) => (error.message.includes("Could not resolve") ? Effect.succeed("") : Effect.fail(error)));
     if (repo === repoOf(url)) others.push(other);
@@ -1768,7 +1769,7 @@ const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "er
       stale: true,
       next: showsAgain(next, pr.sha),
       status: status?.sha === pr.sha ? { ...status, check: undefined } : status,
-      pending: pending?.flatMap((one) => (one.sha !== pr.sha ? [one] : last.owed?.sha === pr.sha ? [saysOwed(pr.sha, "")] : [])),
+      pending: [...(pending ?? []).filter(({ sha }) => sha !== pr.sha), ...(last.owed?.sha === pr.sha && status?.sha !== pr.sha ? [saysOwed(pr.sha, "")] : [])],
     }));
   }
 });
@@ -1798,11 +1799,12 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
   // That review still goes on, and ends it later.
   if (says === CANT_RUN) return yield* showCheck(pr, is, says);
   const isOwed = state?.owed?.sha === pr.sha;
-  const comesBack = [CLOSED, MOVED, CHANGED, NOT_TRUSTED].includes(says) || (isOwed && says === NOT_POSTED);
+  const comesBack = [CLOSED, MOVED, CHANGED, NOT_TRUSTED].includes(says) || (isOwed && [NOT_POSTED, REPLACED].includes(says));
   const isThere = is !== "error" || its.check.startsWith("pending");
-  if (!isThere && comesBack) return;
+  if (!isThere && comesBack && says !== REPLACED) return;
   const now = isThere ? undefined : Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
-  const isUp = (isThere || (now !== undefined && whyOff(pr, now) === "")) && (yield* isChecked(pr, is, says));
+  // A newer push that replaced it may have been told already.
+  const isUp = (is === "error" && its.check === checkOf(is, says, pr.url)) || ((isThere || (now !== undefined && whyOff(pr, now) === "")) && (yield* isChecked(pr, is, says)));
   // Until the next try, comments can be resolved and the repo can become public. So that one doesn't have the counts.
   const { next: owed } = saysOwed(pr.sha, "");
   const next = is === "pending" || (isOwed && comesBack) ? owed : { is, says: is === "error" ? says : "Reviewed" };
@@ -2019,7 +2021,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
         const isLeft = isWaiting && end[0] !== "pending";
         if (isLeft && !(yield* put(...end))) return yield* lacksCheck;
         // What is there isn't from here, so this is shown once something may be posted again.
-        if (off !== "" && !status.check) yield* note(pr.url, (state) => ({ ...state, stale: true }));
+        if ((!pr.posts || off !== "") && !status.check) yield* note(pr.url, (state) => ({ ...state, stale: true }));
         return yield* stopShowing(pr.url, { ...(seen === undefined ? {} : { seen }), ...(isLeft ? { check: checkOf(...end) } : {}) });
       }
       // It doesn't wait for the comment, which some repos don't take. GitHub keeps every check, so none is written twice.
@@ -2077,7 +2079,7 @@ const showOwed = Effect.fn(function* (pr: Pr) {
 const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, why: string, run?: string) {
   let isIts = false;
   yield* setStatus(pr.url, (last, { owed, reviewed }) => {
-    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && (owed?.sha === pr.sha || isPending(last))))));
+    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && (owed?.sha === pr.sha || isPending(last) || why === NOT_POSTED)))));
     // What it said first is why. That it can't run just now is no end yet.
     const isSaid = last?.is === "ended" && run !== undefined && last.endedBy === run && last.why !== CANT_RUN;
     if (!isIts || isSaid) return last;
