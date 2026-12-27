@@ -262,7 +262,8 @@ const State = Schema.Struct({
   next: Schema.optional(Schema.Struct({ sha: Schema.String, since: Schema.Number })),
   /**
    * The commits that GitHub shows as pending, with that check, until a status goes by them. With `next`, there comes none any
-   * more, and that is what the check still has to say. It can take a while if the user can't put one meanwhile.
+   * more, and that is what the check still has to say. It can take a while if the user can't put one meanwhile. One that says
+   * that the PR closed stays here while a security review is owed, as that is still to come if the PR is opened again.
    */
   pending: Schema.optional(
     Schema.Array(
@@ -1762,7 +1763,7 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
     pending: pending.flatMap((one) =>
       one.sha !== pr.sha ? [one]
       : !isUp ? [{ ...one, next, tries: one.tries + 1, notBefore: retryAt(one.tries + 1) }]
-      : is === "pending" ? [{ sha: one.sha, check: checkOf(is, says, pr.url), tries: 0, notBefore: 0 }]
+      : is === "pending" || (says === CLOSED && state.owed?.sha === one.sha) ? [{ sha: one.sha, check: checkOf(is, says, pr.url), tries: 0, notBefore: 0 }]
       : [],
     ),
   }));
@@ -1895,6 +1896,8 @@ const putComment = Effect.fn(function* (pr: Pr, { id, posting, run }: Status, sa
   return addComment.commentEdge.node.id as string;
 });
 
+/** Whether the last check of a status still has to change. */
+const isPending = (status: Status | undefined) => status?.check?.startsWith("pending") === true;
 /** What a status says, without how that got to GitHub. */
 const contentOf = ({ id: _, posting: __, check: ___, seen: ____, failed: _____, ...content }: Status) => JSON.stringify(content);
 /**
@@ -1909,7 +1912,7 @@ const setStatus = (url: string, change: (last: Status | undefined, state: State)
     const { seen: _, failed: __, check, ...status } = next;
     const before = pending.find(({ sha }) => sha === next.sha);
     const last = state.status?.sha === next.sha ? undefined : state.status;
-    const left = last?.check?.startsWith("pending") ? [{ sha: last.sha, check: last.check, next: { is: "error" as const, says: whyNone(state, last, repoOf(url)) ?? REPLACED }, tries: 0, notBefore: 0 }] : [];
+    const left = last?.check !== undefined && isPending(last) ? [{ sha: last.sha, check: last.check, next: { is: "error" as const, says: whyNone(state, last, repoOf(url)) ?? REPLACED }, tries: 0, notBefore: 0 }] : [];
     return { ...state, pending: [...pending.filter((one) => one !== before), ...left], status: { ...status, check: before?.check ?? (last === undefined ? check : undefined) } };
   });
 /** Leaves it at what GitHub shows, until there is another review. */
@@ -1957,18 +1960,18 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       const last = checkOf(check, says, link);
       const put = (...[is, says, link]: [typeof check, string, string]) => Effect.map(Effect.option(putCheck({ ...pr, sha: status.sha }, is, says, link)), (went) => pr.checks && Option.isSome(went));
       const lacksCheck = Effect.fail(new Error("GitHub didn't take the check."));
-      const isPending = status.check?.startsWith("pending") === true;
+      const isWaiting = isPending(status);
       if (!isAllowed) {
         // Nothing is posted there any more. Only a check from before doesn't stay pending, and tells nothing of the review.
         // One that waits for a security review has that said instead, as it won't show here.
         const end = check === "pending" && status.is === "reviewed" ? (["error", off || OFF_LIST, pr.url] as const) : ([check, says, link] as const);
-        const isLeft = isPending && end[0] !== "pending";
+        const isLeft = isWaiting && end[0] !== "pending";
         if (isLeft && !(yield* put(...end))) return yield* lacksCheck;
         return yield* stopShowing(pr.url, isLeft ? { check: checkOf(...end) } : {});
       }
       // It doesn't wait for the comment, which some repos don't take. GitHub keeps every check, so none is written twice.
       // Once its opener gets no reviews, only one that is pending still has to change.
-      const isFine = status.check === last || (!gets && !isPending);
+      const isFine = status.check === last || (!gets && !isWaiting);
       const isPut = !isFine && (yield* put(check, says, link));
       // Where the user can't put one, only one from before is still to be changed, once they can again.
       const isUp = isPut || isFine || (!pr.checks && status.check === undefined);
@@ -2007,7 +2010,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
 const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, why: string, run?: string) {
   let isIts = false;
   yield* setStatus(pr.url, (last, { owed }) => {
-    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && (owed?.sha === pr.sha || last.check?.startsWith("pending") === true)))));
+    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && (owed?.sha === pr.sha || isPending(last))))));
     // What it said first is why. That it can't run just now is no end yet.
     const isSaid = last?.is === "ended" && run !== undefined && last.endedBy === run && last.why !== CANT_RUN;
     return isIts && !isSaid ? { ...last!, sha: pr.sha, is: "ended", why, endedBy: run } : last;
@@ -4630,7 +4633,8 @@ const unlisted = Effect.fn(function* (url: string) {
   const by = opener.isUser || opener.isBot ? {} : { by: opener.name };
   const pr: Pr = { url, sha, repo, number: Number(url.split("/")[6]), title: "", ...by, posts, checks: isPusher(permission), isPrivate };
   const its = isMoved ? Option.getOrUndefined(yield* stateOf(url.replace(repoOf(url), repo)).get) : undefined;
-  const taken = [its?.status, its?.next, ...(its?.pending ?? [])].map((one) => one?.sha);
+  // One that only waits for its review there may never get a check.
+  const taken = [its?.status, ...(its?.pending ?? [])].flatMap((one) => (one?.check === undefined ? [] : [one.sha]));
   return { pr, now, isTaken: (sha: string) => taken.includes(sha), bySettings: reviewerBySettings(opener, repo, permission) };
 });
 /**
@@ -4640,7 +4644,7 @@ const unlisted = Effect.fn(function* (url: string) {
 const refreshPending = Effect.fn(function* () {
   for (const { key, value } of yield* store.entries(PRS, State)) {
     const url = key.slice(PRS.length);
-    const left = (value.pending ?? []).filter(({ sha, next, notBefore }) => notBefore <= Date.now() && (value.closed !== undefined || (next !== undefined && sha !== value.next?.sha)));
+    const left = (value.pending ?? []).filter(({ sha, check, next, notBefore }) => notBefore <= Date.now() && (value.closed === undefined ? next !== undefined && sha !== value.next?.sha : next !== undefined || check.startsWith("pending")));
     if (left.length === 0 || (yield* reviewOf(url))) continue;
     const at = Option.getOrUndefined(yield* Effect.option(unlisted(url)));
     if (at === undefined) continue;
@@ -4670,26 +4674,24 @@ const refreshPending = Effect.fn(function* () {
 });
 /**
  * Shows again how a PR stands when one of its comments was resolved, or opened again, as nothing else tells of that. Also
- * when it didn't get to GitHub before, on a closed PR too, and when one closed while its check waits for a security review.
- * While a review goes on, that shows it. On a PR that gets no reviews any more, only that one ended still has to get there.
+ * when it didn't get to GitHub before, on a closed PR too. While a review goes on, that shows it. On a PR that gets no
+ * reviews any more, only that one ended still has to get there.
  */
 const refreshStatuses = Effect.fn(function* (open: ReadonlyMap<string, Effect.Success<ReturnType<typeof openPrs>>["prs"][number]>) {
   const now = Date.now();
   const states = (yield* store.entries(PRS, State)).map(({ key, value }) => ({ url: key.slice(PRS.length), ...value }));
-  const isPending = (status: Status | undefined) => status?.check?.startsWith("pending") === true;
   /** Whether something of it still has to get to GitHub, whatever is resolved there. */
-  const isLeft = ({ status, closed }: (typeof states)[number]) => status!.seen === undefined || status!.failed !== undefined || (closed !== undefined && isPending(status));
-  const its = states.filter((one) => one.status !== undefined && (isLeft(one) || open.has(one.url)) && (one.status.failed?.notBefore ?? 0) <= now);
+  const isLeft = (status: Status) => status.seen === undefined || status.failed !== undefined;
+  const its = states.filter(({ url, status }) => status !== undefined && (isLeft(status) || open.has(url)) && (status.failed?.notBefore ?? 0) <= now);
   if (its.length === 0) return;
   // Without a comment by a review there is nothing to resolve.
   const resolved = yield* resolvedOn(its.flatMap(({ url, posted }) => {
     const listed = open.get(url);
     return listed?.pr.posts && listed.isOn && Object.keys(posted ?? {}).length > 0 ? [listed.pr] : [];
   }));
-  for (const one of its) {
-    const { url, status } = one;
+  for (const { url, status } of its) {
     const seen = resolved.get(url) ?? status!.seen ?? "";
-    if ((status!.seen === seen && !isLeft(one)) || (yield* reviewOf(url))) continue;
+    if ((status!.seen === seen && !isLeft(status!)) || (yield* reviewOf(url))) continue;
     // Whether its opener gets reviews doesn't matter for these two: `showStatus` asks, and ends what is left.
     const isEnd = status!.is === "ended" && status!.seen === undefined;
     const listed = open.get(url);
@@ -4767,17 +4769,30 @@ const end = Effect.fn(function* (url: string) {
   }
   yield* untoldOf(url).delete;
 });
-/** Does so for one that isn't open any more. Returns false when it turns out to be. */
+/** Does so for one that isn't open any more, and returns whether it is that, or still open, or gone for good. */
 const close = Effect.fn(function* (url: string) {
-  const isOpen = yield* Effect.match(prNow(url), {
+  const is = yield* Effect.match(prNow(url), {
     // GitHub still finds one by the old name of its repo. It goes on under the new one.
-    onSuccess: ({ open, repo }) => open && repo.toLowerCase() === repoOf(url).toLowerCase(),
+    onSuccess: ({ open, repo }) => (open && repo.toLowerCase() === repoOf(url).toLowerCase() ? "open" : "closed"),
     // GitHub leaves out PRs that it can't show just then. One that is gone for good has nothing to show.
-    onFailure: ({ message }) => !message.includes("Could not resolve"),
+    onFailure: ({ message }) => (message.includes("Could not resolve") ? "gone" : "open"),
   });
-  if (!isOpen) yield* end(url);
-  return !isOpen;
+  if (is !== "open") yield* end(url);
+  return is;
 });
+/**
+ * Has a PR's status and check shown again if they go by a security review that is still to come: that depends on whether the
+ * PR is open. If the check has no status, it only has to change here once the PR is opened again.
+ */
+const showsOwed = ({ status, pending, ...state }: State): State => {
+  const { owed, closed } = state;
+  const next = { is: "pending" as const, says: `Reviewed. ${STILL_OWED}` };
+  return {
+    ...state,
+    status: status && owed?.sha === status.sha ? { ...status, failed: { tries: 0, notBefore: 0 } } : status,
+    pending: closed === undefined ? pending?.map((one) => (one.sha === owed?.sha ? { ...one, next, tries: 0, notBefore: 0 } : one)) : pending,
+  };
+};
 
 /**
  * Notes since when this computer reviews each repo. Notes on GitHub from before that say nothing of a second computer now:
@@ -4813,16 +4828,19 @@ const look = Effect.fn(function* () {
   const open = new Map(prs.map(({ pr }) => [pr.url, pr]));
   for (const [url, state] of states) {
     if (open.has(url)) {
-      // A security review that didn't come as it was closed is still to come again, and its check has to say so.
-      if (state.closed !== undefined) {
-        yield* note(url, ({ closed: _, status, ...rest }) => ({ ...rest, status: status && rest.owed?.sha === status.sha ? { ...status, failed: { tries: 0, notBefore: 0 } } : status }));
-      }
-    } else if (state.closed === undefined && state.isOthers && !repos.has(repoOf(url))) {
-      // GitHub said that its repo is gone, or that the user can't see it any more.
-      yield* end(url);
-      yield* stateOf(url).delete;
+      if (state.closed !== undefined) yield* note(url, ({ closed: _, ...rest }) => showsOwed(rest));
     } else if (state.closed === undefined) {
-      if (yield* close(url)) yield* note(url, (last) => ({ ...last, closed: now }));
+      // GitHub said that there is no such repo, or that the user can't see it any more. Or it has another name now: then a
+      // check that is pending still has to end.
+      const isLost = state.isOthers === true && !repos.has(repoOf(url));
+      if (isLost && !isPending(state.status) && !state.pending?.length) {
+        yield* end(url);
+        yield* stateOf(url).delete;
+        continue;
+      }
+      const is = yield* close(url);
+      if (is === "gone" && isLost) yield* stateOf(url).delete;
+      else if (is !== "open") yield* note(url, (last) => (is === "gone" ? { ...last, closed: now, pending: undefined } : showsOwed({ ...last, closed: now })));
     } else if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* stateOf(url).delete;
   }
 
