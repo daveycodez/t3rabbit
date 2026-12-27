@@ -87,7 +87,8 @@ const effort = (id: string) => ({ id, values: ["low", "medium", "high", "xhigh"]
 const CODEX = { providerInstanceId: "codex", driverKind: "codex", displayName: "Codex", models: [{ id: "gpt-6-astra", old: true }, { id: "gpt-6.2-sol", options: [effort("reasoningEffort"), tier] }, { id: "gpt-6.3-astra", options: [effort("reasoningEffort"), tier, { id: "cyberAccessProgram", values: ["standard"] }] }, { id: "gpt-6.2-astra", old: true }] };
 const CLAUDE = { providerInstanceId: "claudeAgent", driverKind: "claudeAgent", displayName: "Claude", models: [{ id: "claude-opus-5-5", options: [effort("effort"), { id: "fastMode", values: [false, true] }] }, { id: "claude-opus-5-6", options: [effort("effort"), { id: "ultracode", values: [false, true] }] }, { id: "claude-opus-4-20250514", old: true }, { id: "claude-sonnet-5-6", options: [effort("effort")] }] };
 const ANTIGRAVITY = { providerInstanceId: "antigravity", driverKind: "antigravity", displayName: "Antigravity", models: [{ id: "gemini-pro-orchestrator-neon" }, { id: "gemini-4-neon", options: [effort("thought_level")] }, { id: "claude-opus-5-5", options: [effort("thought_level")] }] };
-const OPENCODE = { providerInstanceId: "opencode", driverKind: "opencode", displayName: "OpenCode", models: [{ id: "omlx/qwen4-35b" }] };
+const OPENCODE = { providerInstanceId: "opencode", driverKind: "opencode", displayName: "OpenCode", runtimeModes: ["approval-required", "auto", "full-access"], models: [{ id: "omlx/qwen4-35b" }] };
+const REGISTRY = { providerInstanceId: "my-agent", driverKind: "acpRegistry", displayName: "My agent", models: [{ id: "qwen4-35b" }] };
 const OFF = ["Provider instance is disabled."], SIGNED_OUT = ["Sign in first.", "Provider is not authenticated."], MISSING = ["Provider executable is not installed.", "The CLI is not on PATH."], UNCHECKED = ["Provider executable is not installed."];
 const capabilities = ({ search, refresh }: any) => {
   if (refresh) edit((s) => { s.providers = s.refreshed ?? s.providers; });
@@ -703,6 +704,13 @@ const scenarios: any[] = [
   test("a provider that the list names has no models for a moment: the default model doesn't step in", { providers: [{ ...OPENCODE, models: [] }, CLAUDE], refreshed: [OPENCODE, CLAUDE], defaultModel: "claude-sonnet-5-6" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("models", models(w), ["review: omlx/qwen4-35b"]);
   }), listed('"qwen4@opencode", "default"')),
+  ...([
+    ["a provider that checks nothing has to ask before it runs anything", '"qwen4@my-agent", "opus"', [REGISTRY, CLAUDE], ["approval-required", "auto"]],
+    ["the default model may be on a provider that checks nothing, so it has to ask", '"default"', [REGISTRY, OPENCODE], ["approval-required"]],
+    ["the default model is on a provider that checks what it runs", '"default"', [{ ...REGISTRY, constraints: OFF }, OPENCODE], ["auto"]],
+  ] as const).map(([name, names, providers, modes]) => test(name, { providers, defaultModel: "qwen4-35b" }, () => ({ review: (t: any) => t.model?.instanceId === "my-agent" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("modes", w.turns.filter((t: any) => t.thread === undefined).map((t: any) => t.launch?.runtimeMode), modes);
+  }), listed(names))),
   test("the default model's thread is gone: its review is posted all the same", { providers: [OPENCODE], defaultModel: "qwen4-35b", reviewsLost: true }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w), ["review: default", "security: default"]), ...eq("status", runsOf()[0].status, "completed"), ...eq("signed", signers(), ["T3 Code's default model"])];
   })),

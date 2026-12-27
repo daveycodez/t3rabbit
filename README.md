@@ -71,6 +71,8 @@ These lists also decide who gets to see your code:
 - `"default"` is T3 Code's default model. It reviews when none of the others is set up. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. Take it out, and nothing that isn't on the list ever reviews.
 - With just one model on the list, no other takes over.
 
+A reviewer reads code that others may have written, so it shouldn't run just anything. Most providers check that themselves. For those that don't, such as ones from the ACP Registry, T3 Code asks you first, and the review waits for your answer.
+
 ## More than one computer
 
 You can run T3Rabbit on several computers, as long as each repo is reviewed by only one of them. Otherwise every push gets a review from each. Split the repos with `REVIEW`:

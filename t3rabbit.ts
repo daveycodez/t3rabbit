@@ -1158,7 +1158,8 @@ const isOut = (constraints: ReadonlyArray<string>) =>
 /**
  * The models on a list that are set up, best first. Each comes with every provider that has it, as one can be off for a
  * project. Those in `last` come after the others, in that order. `unsure` says why T3 Code can't tell just now about a
- * provider that matters to the list, and `none` whether no provider at all can be used.
+ * provider that matters to the list, and `none` whether no provider at all can be used. `unguarded` are the providers that
+ * may run anything in "auto". T3 Code has the others check what they run, or ask, but these don't say which modes they have.
  */
 const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
   withTools(async (call) => {
@@ -1206,7 +1207,10 @@ const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
         return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
       });
       const models = matches.flatMap(({ its }): ReadonlyArray<ReadonlyArray<Model>> => (its.length === 0 ? [] : [its.map(({ model }) => model)]));
-      return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none };
+      const unguarded = providers
+        .filter(({ canRunChildTask, driverKind, runtimeModes }) => canRunChildTask && !(driverKind in MAKERS) && runtimeModes === undefined)
+        .map(({ providerInstanceId }) => providerInstanceId as string);
+      return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, unguarded };
     };
     let found = await look(false);
     if (found.unsure !== null) {
@@ -1221,7 +1225,12 @@ const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
       last.findLastIndex((one) => entries.some(({ name }) => isSame(name, one) && isNamed(name, best!.model) && isFrom(name, best!.model)));
     return { ...found, models: found.models.toSorted((a, b) => place(a) - place(b)) };
   });
-const Able = Schema.Struct({ models: Schema.Array(Schema.Array(Model)), unsure: Schema.NullOr(Schema.String), none: Schema.Boolean });
+const Able = Schema.Struct({
+  models: Schema.Array(Schema.Array(Model)),
+  unsure: Schema.NullOr(Schema.String),
+  none: Schema.Boolean,
+  unguarded: Schema.Array(Schema.String),
+});
 
 const NO_MODEL = "No model that can review PRs is set up in T3 Code.";
 const DEFAULT_NAME = "T3 Code's default model";
@@ -1416,7 +1425,7 @@ const review = workflow(
         const failed: Array<string> = [];
         const able = yield* step.try(`${name}: which models${again}`, { returns: Able }, modelsFor(list, last));
         if (able.outcome === "failed") failed.push(able.reason);
-        const { models, unsure, none } = able.outcome === "failed" ? { models: [], unsure: null, none: true } : able.value;
+        const { models, unsure, none, unguarded } = able.outcome === "failed" ? { models: [], unsure: null, none: true, unguarded: [] } : able.value;
         /** Whether none on the list could even start. Only then T3 Code takes its default model, which it does without a `model`. */
         let isMissing = able.outcome === "done";
         // A provider that T3 Code can't tell about may be back in a moment, so it gets two waits first.
@@ -1441,7 +1450,8 @@ const review = workflow(
             agent.try(`${name}${nth}`, {
               project: REVIEW_PROJECT,
               ...(model === undefined ? {} : { model }),
-              runtimeMode: "auto",
+              // What it reads can be from anyone. Which provider has the default model isn't known here.
+              runtimeMode: (model === undefined ? unguarded.length > 0 : unguarded.includes(model.instanceId)) ? "approval-required" : "auto",
               title: `${name === "security" ? "Security review" : name === "replies" ? "Replies on" : "Review"} ${label}`,
               brief,
               returns,
