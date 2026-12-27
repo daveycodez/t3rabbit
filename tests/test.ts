@@ -67,7 +67,7 @@ const database = (use = rows as readonly (typeof rows)[number][], under: readonl
   const db = path.join(dir, "statev2.sqlite"); fs.rmSync(db, { force: true });
   const q = (v: any) => v === null ? "NULL" : `'${v}'`, runsMade = new Map<string, string>();
   for (const [, w, r, ended] of use) if (r && r !== "r-missing") runsMade.set(r, `INSERT INTO workflow_runs VALUES(${q(r)},${q(w)},${q(ended === null ? null : ago(ended))});`);
-  execFileSync("/usr/bin/sqlite3", [db, `CREATE TABLE workflow_runs(run_id TEXT, workflow TEXT, ended_at TEXT); CREATE TABLE workflow_steps(run_id TEXT, name TEXT, thread_id TEXT);
+  const made = new DatabaseSync(db); made.exec(`CREATE TABLE workflow_runs(run_id TEXT, workflow TEXT, ended_at TEXT); CREATE TABLE workflow_steps(run_id TEXT, name TEXT, thread_id TEXT);
     CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT); INSERT INTO workflow_steps VALUES('r1','fix','author-of-r1'); ${[...runsMade.values()].join("")}
     ${use.map(([id, w, r, , idle, del, st]) => `INSERT INTO orchestration_v2_projection_threads VALUES(${q(id)},${q(ago(idle))},${q(del ? ago(1) : null)},${q(JSON.stringify({ lineage: st ? { workflowStep: true } : {}, ...(w ? { workflowRun: { environmentId: "e", runId: r, workflow: w, step: "review" } } : {}) }))});`).join("")}
     ${under.map(([id, parent, idle, del]) => `INSERT INTO orchestration_v2_projection_threads VALUES(${q(id)},${q(ago(idle))},${q(del ? ago(1) : null)},${q(JSON.stringify({ lineage: { parentThreadId: parent, relationshipToParent: "subagent" } }))});`).join("")}
@@ -75,7 +75,7 @@ const database = (use = rows as readonly (typeof rows)[number][], under: readonl
     CREATE TABLE orchestration_v2_projection_provider_threads(thread_id TEXT, payload_json TEXT); ${Object.entries(left).map(([id, pendingBackgroundTasks]) => `INSERT INTO orchestration_v2_projection_provider_threads VALUES(${q(id)},${q(JSON.stringify({ pendingBackgroundTasks }))});`).join("")}
     CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT, status TEXT); CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT, status TEXT);
     ${Object.entries(runsOf).map(([id, status]) => `INSERT INTO orchestration_v2_projection_runs VALUES(${q(id)},${q(status)});`).join("")}
-    ${Object.entries(asks).map(([id, status]) => `INSERT INTO orchestration_v2_projection_runtime_requests VALUES(${q(id)},${q(status)});`).join("")}`]);
+    ${Object.entries(asks).map(([id, status]) => `INSERT INTO orchestration_v2_projection_runtime_requests VALUES(${q(id)},${q(status)});`).join("")}`); made.close(); return db;
 };
 const t3Server = (reply: (request: any) => any = () => ({ _tag: "Success", value: { sequence: 1 } })) => Effect.promise(async () => {
   const got: any[] = [], opened: any[] = [];
@@ -88,6 +88,8 @@ const t3Server = (reply: (request: any) => any = () => ({ _tag: "Success", value
   fs.writeFileSync(path.join(process.env.HOME!, ".t3/userdata/server-runtime.json"), JSON.stringify({ origin: `http://127.0.0.1:${server.address().port}` }));
   return { got, opened, close: () => { for (const c of server.clients) c.terminate(); server.close(); } };
 });
+/** Deletes old review threads, and gives the run once it is over. */
+const cleans = Effect.fn(function* (wf: any) { const { runId } = yield* wf.start("t3rabbit-cleanup", { scheduledAt: "2026-01-01T00:00:00.000Z" }, { idempotencyKey: `c${++k}` }); yield* wf.waitFor(runId, (run: any) => ENDS.includes(run.status)).pipe(Effect.timeoutOption("40 seconds")); return runsOf("t3rabbit-cleanup").find((run: any) => run.id === runId); });
 /** Changes a list of reviewers to this. */
 const setting = (name: string, to: string) => (source: string) => source.replace(new RegExp(`^(const ${name}: .+ = )\\{\\n[\\s\\S]*?\\n\\};$`, "m"), (_, start) => `${start}${to};`);
 const listed = (names: string, use: number | string = 1) => setting("REVIEWERS", `{ "*": { use: ${use}, from: [${names}] } }`);
@@ -189,13 +191,15 @@ const reset = (o: any = {}) => {
   fs.writeFileSync(S, JSON.stringify({ threads: [thread()], prs: [{ url, number: 7, title: "Add it", repo: "me/app", sha, state: "OPEN", ...its }], ...rest }));
   answersAt(usual); fs.writeFileSync(path.join(process.env.HOME!, ".t3/userdata/environment-id"), "home\n"); lastPush = "";
   fs.mkdirSync(path.join(process.env.HOME!, ".codex")); fs.writeFileSync(path.join(process.env.HOME!, ".codex/auth.json"), "made up");
+  // Where T3 Code has its database. What T3Rabbit looks up there are the steps of the engine under test.
+  fs.symlinkSync(process.env.STEPS_DB!, path.join(process.env.HOME!, ".t3/userdata/statev2.sqlite"));
   return sha;
 };
 const url8 = "https://github.com/me/app/pull/8";
 const A = { where: "a.txt:1", title: "T.", problem: "Wrong value", severity: "minor", isSecurity: false }, B = { where: "src/long.ts:50", title: "T.", problem: "Bad word", severity: "major", isSecurity: false }, C = { where: "README.md:1", title: "T.", problem: "Say so", severity: "minor", isSecurity: false };
 const rev2 = (points: any[], o: any = {}) => ({ output: { points: points.map((p) => ({ isSecurity: false, severity: "minor", title: "T", ...p })), needsSecurityReview: false, securityReason: "no", ...o } });
 const E1 = (is: string, reason = "because") => ({ earlier: { E1: { is, reason } } });
-const sql = (q: string) => { if (/^\s*SELECT\b/i.test(q)) { const db = new DatabaseSync(process.env.STEPS_DB!, { readOnly: true, timeout: 3000 }); try { return db.prepare(q).all() as any[]; } finally { db.close(); } } const out = execFileSync("/usr/bin/sqlite3", ["-json", "-cmd", ".timeout 3000", process.env.STEPS_DB!, q], { encoding: "utf8" }).trim(); return out === "" ? [] : JSON.parse(out.slice(out.indexOf("["))); };
+const sql = (q: string) => { const isRead = /^\s*SELECT\b/i.test(q), db = new DatabaseSync(process.env.STEPS_DB!, { readOnly: isRead, timeout: 3000 }); try { if (isRead) return db.prepare(q).all() as any[]; db.exec(q); return []; } finally { db.close(); } };
 const runsOf = (name = "t3rabbit") => sql(`SELECT run_id AS id, status, detail, title, idempotency_key AS key FROM workflow_runs WHERE workflow = '${name}' ORDER BY started_at, rowid`);
 const stored = (key: string) => sql(`SELECT value_json AS v FROM workflow_store WHERE key LIKE '${key}%'`).map((r: any) => JSON.parse(r.v));
 /** Whether nothing goes on any more. A warning is there until the user has seen it. */
@@ -1552,14 +1556,34 @@ const scenarios: any[] = [
     }) };
   })(),
 
-  // ---- cleanup
+  // ---- cleanup. tests/bin/sqlite3 fails, so none of this needs that command.
   ...[
     ["old review threads are deleted, and nothing else", rows],
     ["threads of other workflows are left alone, also of one called pr-review", [...rows, ["other-pr-review", "pr-review", "r6", 90, 90, 0, 1], ["other-like-it", "t3rabbit-too", "r7", 90, 90, 0, 1]]],
-  ].map(([name, use]: any) => world(name, none, Effect.fn(function* (w: any, wf: any) {
-    reset(); database(use); const server = yield* t3Server(); const { runId } = yield* wf.start("t3rabbit-cleanup", { scheduledAt: "2026-01-01T00:00:00.000Z" }, { idempotencyKey: `c${++k}` }); const end: any = yield* w.reaches(wf, runId, ...ENDS); server.close(); answersAt(usual);
-    return [...eq("said", end.value?.detail, "Deleted 2 old review threads."), ...eq("deleted", server.got.map((m: any) => m.payload.threadId).sort(), ["old-review", "old-security"])];
+  ].map(([name, use]: any) => world(name, none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); database(use); const server = yield* t3Server(); const end = yield* cleans(wf); server.close(); answersAt(usual);
+    return [...eq("said", end?.detail, "Deleted 2 old review threads."), ...eq("deleted", server.got.map((m: any) => m.payload.threadId).sort(), ["old-review", "old-security"])];
   }))),
+  // The lock is let go by a timer here, so this also shows that nothing else stands still meanwhile.
+  world("cleanup waits for a database that is in use, and T3 Code goes on meanwhile", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); const busy = new DatabaseSync(database()); busy.exec("BEGIN EXCLUSIVE"); let isFree = false; setTimeout(() => { isFree = true; busy.close(); }, 1500);
+    const server = yield* t3Server(), end = yield* cleans(wf); server.close(); answersAt(usual);
+    return [...eq("free", isFree, true), ...eq("said", end?.detail, "Deleted 2 old review threads."), ...eq("deleted", server.got.length, 2)];
+  })),
+  { ...world("the database can only be read", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); const db = database(), end = yield* cleans(wf), left = new DatabaseSync(db, { readOnly: true }), n = left.prepare("SELECT count(*) AS n FROM workflow_runs").get()!.n; left.close();
+    return [...eq("said", [end?.status, end?.title, end?.detail], ["stopped", "Can't delete old review threads", "Can't read T3 Code's database: attempt to write a readonly database"]), ...eq("runs left", n, 5)];
+  })), change: (source: string) => source.replace("`WITH RECURSIVE", "`DELETE FROM workflow_runs WHERE ended_at < $before RETURNING run_id AS id; WITH RECURSIVE") },
+  // Its read never ends, and says every 20 ms that it still goes on. T3 Code lets a step go on when its run is cancelled.
+  { name: "a read ends when T3 Code's engine stops", agent: none, check: Effect.fn(function* (w: any) {
+    reset(); const beat = `${database()}.beat`, went = (ms: number) => Effect.gen(function* () { fs.rmSync(beat, { force: true }); for (let i = 0; i < ms / 20 && !fs.existsSync(beat); i++) yield* Effect.sleep(20); return fs.existsSync(beat); });
+    const began = yield* w.server(Effect.fn(function* (wf: any) { yield* wf.start("t3rabbit-cleanup", { scheduledAt: "2026-01-01T00:00:00.000Z" }, { idempotencyKey: `c${++k}` }); return yield* went(10_000); }));
+    yield* Effect.sleep(500); return [...eq("began", began, true), ...eq("goes on", yield* went(1000), false)];
+  }), change: (source: string) => source.replace("  let rows;\n", '  for (;;) { require("node:fs").writeFileSync(workerData.file + ".beat", ""); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); }\n  let rows;\n') },
+  world("a database that is gone is said so, and not made anew", none, Effect.fn(function* (_w: any, wf: any) {
+    reset(); const db = database(); fs.rmSync(db); const end = yield* cleans(wf);
+    return [...eq("said", [end?.status, end?.title, end?.detail], ["stopped", "Can't delete old review threads", "Can't read T3 Code's database: unable to open database file"]), ...eq("made", fs.existsSync(db), false)];
+  })),
 ];
 let first = "";
 
