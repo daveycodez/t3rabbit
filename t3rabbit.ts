@@ -2169,7 +2169,7 @@ const review = workflow(
             ...where,
             ...remembered,
             ...since(before.state.secured?.sha, diffs.security),
-            `Why it was asked for: ${securityReason}`,
+            `Why it was asked for: ${barred(securityReason)}`,
             ...(first.points.length === 0 ? [] : [`These were found already, so leave them out:\n\n${first.points.map(barredItem).join("\n\n")}`]),
             ...(open.length === 0 ? [] : [`These earlier comments are still open, so leave them out too:\n\n${listing(open)}`]),
             ...settled,
