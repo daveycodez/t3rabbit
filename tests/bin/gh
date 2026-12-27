@@ -27,7 +27,7 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect");
-  fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("drafts") ? "reviews" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
+  fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
   const at = s.failOn?.findIndex((f) => q.includes(f.on) && --f.left < 0) ?? -1; let after = false;
   if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (!f.after) { save(); die("HTTP 502"); } after = true; } else if (s.failOn) save();
   const mine = s.prs.find((p) => p.repo === `${v.owner}/${v.name}` && p.number === v.number);
@@ -49,7 +49,16 @@ if (v.query?.includes("state headRefOid baseRefName")) {
     const nodes = ids.map((r) => { const all = open.filter((p) => p.repo === r), as = JSON.stringify(all); if (was[r]?.as !== as) was[r] = { as, at: all.length && all.every((p) => p.updatedAt) ? all.map((p) => p.updatedAt).sort().at(-1) : now() }; return { id: `ID:${r}`, nameWithOwner: r, viewerPermission: first(r).perm ?? s.perm ?? "ADMIN", isPrivate: first(r).private ?? true, pullRequests: { totalCount: all.length, nodes: all.slice(0, 1).map((p) => ({ updatedAt: was[r].at, headRefOid: p.sha })) } }; });
     fs.writeFileSync(U, JSON.stringify(was)); say({ nodes });
   } else if (q.includes("node(id: $repo)")) say({ node: { pullRequests: list(open.filter((p) => `ID:${p.repo}` === v.repo)) } });
-  else if (q.includes("drafts:")) {
+  else if (q.includes("pr0:")) {
+    say(Object.fromEntries([...q.matchAll(/(pr\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\) \{ pullRequest\(number: (\d+)\)/g)].map(([, as, owner, name, number]) => { const p = s.prs.find((p) => p.repo === `${owner}/${name}` && p.number === +number) ?? die("Could not resolve to a Repository"); return [as, { pullRequest: { reviewThreads: { nodes: (p.threads ?? []).slice(-100).map((t) => ({ id: t.id, isResolved: t.resolved })) } } }]; })));
+  } else if (q.includes("comments(first: 100, after")) {
+    const from = v.after ? +v.after : 0, all = mine.talk ?? [];
+    say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: mine.url, comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => ({ id, body: c.body, author: written(c).author })) } } } });
+  } else if (q.includes("addComment(")) {
+    if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const p = s.prs.find((p) => p.url === v.subject), c = id("IC"); (p.talk ??= []).push({ id: c, body: v.body, by: "me" }); (s.talked ??= []).push(v.body); save(); if (!after) say({ addComment: { commentEdge: { node: { id: c } } } });
+  } else if (q.includes("updateIssueComment(")) {
+    if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const c = s.prs.flatMap((p) => p.talk ?? []).find((c) => c.id === v.id); if (!c || (c.by ?? "me") !== "me") die("Could not resolve to a node with the global id"); c.body = v.body; (s.talked ??= []).push(v.body); save(); if (!after) say({ updateIssueComment: { issueComment: { id: v.id } } });
+  } else if (q.includes("drafts:")) {
     const all = mine.reviews ?? []; say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: mine.url, reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, reviewThreads: { nodes: (mine.threads ?? []).slice(-100).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map(written) } })) } } } });
   } else if (q.includes("reviewThreads(")) {
     const from = v.after ? +v.after : 0, all = mine.threads ?? [];
