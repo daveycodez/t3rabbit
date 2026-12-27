@@ -277,8 +277,6 @@ const State = Schema.Struct({
       }),
     ),
   ),
-  /** All commits that got a check for the PR at this address. A retry from its old one can come after any number of pushes. */
-  checked: Schema.optional(Schema.Array(Schema.String)),
   /** The thread that had the PR last. */
   author: Schema.optional(Author),
   /**
@@ -1735,18 +1733,28 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
 });
 
 /**
- * Whether the check of a commit isn't up to a PR any more: its repo got another name, and the PR has put one there at its new
- * address. GitHub is only asked if there is such a PR.
+ * Takes the check of a commit off what is noted of the PR under another name of its repo, as the commit has a newer one now.
+ * So nothing that is still to come from there writes over it. GitHub is only asked if there is such a PR.
  */
-const isTaken = Effect.fn(function* ({ url, number, sha }: Pr) {
-  const others = (yield* store.entries(PRS, State)).flatMap(({ key, value }) => (value.checked?.includes(sha) && key.endsWith(`/${number}`) ? [key.slice(PRS.length)] : [])).filter((other) => other !== url);
-  return others.length > 0 && others.includes(url.replace(repoOf(url), (yield* prNow(url)).repo));
+const takeOver = Effect.fn(function* ({ url, number, sha }: Pr) {
+  for (const { key, value } of yield* store.entries(PRS, State)) {
+    const other = key.slice(PRS.length);
+    const hasIt = [value.status, ...(value.pending ?? [])].some((one) => one?.sha === sha && one.check !== undefined);
+    if (!hasIt || other === url || !other.endsWith(`/${number}`)) continue;
+    const now = Option.getOrUndefined(yield* Effect.option(prNow(other)));
+    if (now?.repo.toLowerCase() !== repoOf(url).toLowerCase()) continue;
+    yield* note(other, ({ status, pending, ...state }) => ({
+      ...state,
+      status: status?.sha === sha ? { ...status, check: undefined } : status,
+      pending: pending?.filter((one) => one.sha !== sha),
+    }));
+  }
 });
-/** Puts a check on a commit. All of them go through here. One that isn't up to the PR any more counts as put. */
+/** Puts a check on a commit. All of them go through here. */
 const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", description: string, link = pr.url) {
-  if (!pr.checks || (yield* isTaken(pr))) return;
+  if (!pr.checks) return;
   yield* gh(`repos/${pr.repo}/statuses/${pr.sha}`, { state, context: NAME, description: description.slice(0, 140), target_url: link });
-  yield* note(pr.url, ({ checked = [], ...last }) => ({ ...last, checked: [...new Set([...checked, pr.sha])] }));
+  yield* takeOver(pr);
 });
 /** Shows on a commit how its review is going. Nothing depends on it, so a failure is let go. */
 const showCheck = (...check: Parameters<typeof putCheck>) => Effect.ignore(Effect.retry(putCheck(...check), { times: 2 }));
@@ -4806,14 +4814,15 @@ const close = Effect.fn(function* (url: string) {
 });
 /**
  * Has a PR's status and check shown again if they go by a security review that is still to come: that depends on whether the
- * PR is open. If the check has no status, it only has to change here once the PR is opened again.
+ * PR is open. If the check has no status, it only has to change here once the PR is opened again. So does one that was taken
+ * over while the repo had another name.
  */
 const showsOwed = ({ status, pending, ...state }: State): State => {
   const { owed, closed } = state;
   const next = { is: "pending" as const, says: `Reviewed. ${STILL_OWED}` };
   return {
     ...state,
-    status: status && owed?.sha === status.sha ? { ...status, failed: { tries: 0, notBefore: 0 } } : status,
+    status: status && (owed?.sha === status.sha || (closed === undefined && status.check === undefined)) ? { ...status, failed: { tries: 0, notBefore: 0 } } : status,
     pending: closed === undefined ? pending?.map((one) => (one.sha === owed?.sha ? { ...one, next, tries: 0, notBefore: 0 } : one)) : pending,
   };
 };
