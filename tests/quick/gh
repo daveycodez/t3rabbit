@@ -1,7 +1,8 @@
 #!/bin/bash
 # Has server.js run ../bin/gh or ../bin/t3 with these arguments. Starting Node for each call took most of the tests' time.
+args=("$@"); [ "${args[*]: -2}" = "--input -" ] && args[$#-1]=$(cat) # The script gets what is sent to it in place of the "-".
 exec 3<>"/dev/tcp/127.0.0.1/$FAKE_PORT" || exit 1
-printf '%s\0' "$FAKE_TOKEN" "${0##*/}" "$#" "$@" >&3
+printf '%s\0' "$FAKE_TOKEN" "${0##*/}" "$#" "${args[@]}" >&3
 IFS= read -r code <&3
 IFS= read -r -d '' error <&3
 printf '%s' "$error" >&2
