@@ -1,0 +1,10 @@
+#!/bin/bash
+# Has server.js run ../bin/gh or ../bin/t3 with these arguments. Starting Node for each call took most of the tests' time.
+exec 3<>"/dev/tcp/127.0.0.1/$FAKE_PORT" || exit 1
+printf '%s\0' "$FAKE_TOKEN" "${0##*/}" "$#" "$@" >&3
+IFS= read -r code <&3
+IFS= read -r -d '' error <&3
+printf '%s' "$error" >&2
+[ "$code" = 0 ] && exec cat <&3
+cat <&3
+exit "${code:-1}"
