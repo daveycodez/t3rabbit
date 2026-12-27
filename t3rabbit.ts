@@ -220,10 +220,10 @@ const State = Schema.Struct({
   /** A newer commit that waits for its review. */
   next: Schema.optional(Schema.Struct({ sha: Schema.String, since: Schema.Number })),
   /**
-   * The commits that GitHub shows as pending, until a status goes by them. With `why`, there comes none, and the check still
+   * The commits that GitHub shows as pending, and what it says there, until a status goes by them. With `why`, there comes none, and the check still
    * has to say so. That can take a while if the user can't put one meanwhile.
    */
-  pending: Schema.optional(Schema.Array(Schema.Struct({ sha: Schema.String, why: Schema.optional(Schema.String), tries: Schema.Number, notBefore: Schema.Number }))),
+  pending: Schema.optional(Schema.Array(Schema.Struct({ sha: Schema.String, says: Schema.String, why: Schema.optional(Schema.String), tries: Schema.Number, notBefore: Schema.Number }))),
   /** The thread that had the PR last. */
   author: Schema.optional(Author),
   /** When the PR closed. Kept for a while, so that reopening it is not taken for a push. */
@@ -1460,14 +1460,14 @@ const retryAt = (tries: number) => Date.now() + (tries < 3 ? 1 : 60) * MINUTE;
 /** Shows that a commit waits for its review, and notes that this has to end. */
 const showPending = Effect.fn(function* (pr: Pr, says: string) {
   if (!(yield* isChecked(pr, "pending", says))) return;
-  yield* note(pr.url, (state) => ({ ...state, pending: [...(state.pending ?? []).filter(({ sha }) => sha !== pr.sha), { sha: pr.sha, tries: 0, notBefore: 0 }].slice(-20) }));
+  yield* note(pr.url, (state) => ({ ...state, pending: [...(state.pending ?? []).filter(({ sha }) => sha !== pr.sha), { sha: pr.sha, says, tries: 0, notBefore: 0 }].slice(-20) }));
 });
 /** Shows why a commit gets no review that has a status. If its check is pending, the watcher tries until that is there. */
 const endCheck = Effect.fn(function* (pr: Pr, why: string) {
   const isUp = yield* isChecked(pr, "error", why);
   yield* note(pr.url, ({ pending = [], ...state }) => ({
     ...state,
-    pending: pending.flatMap((one) => (one.sha !== pr.sha ? [one] : isUp ? [] : [{ sha: one.sha, why, tries: one.tries + 1, notBefore: retryAt(one.tries + 1) }])),
+    pending: pending.flatMap((one) => (one.sha !== pr.sha ? [one] : isUp ? [] : [{ ...one, why, tries: one.tries + 1, notBefore: retryAt(one.tries + 1) }])),
   }));
 });
 
@@ -1591,17 +1591,22 @@ const putComment = Effect.fn(function* (pr: Pr, { id, posting, run }: Status, sa
   return addComment.commentEdge.node.id as string;
 });
 
-/** The check of a review that has started, which is there before the comment, as a status notes it. */
-const startedOn = (pr: Pr) => `pending: Reviewing ${pr.url}`;
+/** A check as a status notes it. */
+const checkOf = (state: string, says: string, link: string) => `${state}: ${says} ${link}`;
 /** What a status says, without how that got to GitHub. */
 const contentOf = ({ id: _, posting: __, check: ___, seen: ____, failed: _____, ...content }: Status) => JSON.stringify(content);
-/** Changes what a PR's check and comment have to say. `showStatus` puts it on GitHub. */
-const setStatus = (url: string, change: (last: Status | undefined, state: State) => Status | undefined) =>
-  note(url, (state) => {
-    const next = change(state.status, state);
-    if (next === undefined || next === state.status) return state;
-    const { seen: _, failed: __, ...status } = next;
-    return { ...state, status };
+/**
+ * Changes what a PR's check and comment have to say. `showStatus` puts it on GitHub. From then on, the check of its commit
+ * goes by this: if it is pending, it still has to change, and the one of another commit says nothing of it.
+ */
+const setStatus = (url: string, change: (last: Status | undefined) => Status | undefined) =>
+  note(url, ({ pending = [], ...state }) => {
+    const next = change(state.status);
+    if (next === undefined || next === state.status) return { ...state, pending };
+    const { seen: _, failed: __, check, ...status } = next;
+    const before = pending.find(({ sha }) => sha === next.sha);
+    const its = before !== undefined ? checkOf("pending", before.says, url) : next.sha === state.status?.sha ? check : undefined;
+    return { ...state, pending: pending.filter((one) => one !== before), status: { ...status, check: its } };
   });
 /** Leaves it at what GitHub shows, until there is another review. */
 const stopShowing = (url: string, shown: Pick<Status, "check" | "seen"> = {}) =>
@@ -1634,7 +1639,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found }: { r
       const isSame = (now: Status) => contentOf(now) === contentOf(status);
       // A review from before can have more in it than may be told now.
       const link = changed ? pr.url : status.link;
-      const last = `${check}: ${says} ${link}`;
+      const last = checkOf(check, says, link);
       const put = Effect.map(Effect.option(putCheck({ ...pr, sha: status.sha }, check, says, link)), (went) => pr.checks && Option.isSome(went));
       const lacksCheck = Effect.fail(new Error("GitHub didn't take the check."));
       if (!isAllowed) {
@@ -1669,12 +1674,15 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found }: { r
     }),
   );
 });
-/** Says why a commit gets no review, or no more of it: on the commit, and in the PR's comment if that goes by this commit or `run`. */
-const showEnd = Effect.fn(function* (pr: Pr, why: string, run?: string) {
+/**
+ * Says why a commit gets no review, or no more of it: on the commit, and in the PR's comment if that goes by this commit or
+ * `run`. A security review that comes after the rest may not have got as far as to put itself there.
+ */
+const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, why: string, run?: string) {
   let isIts = false;
   yield* setStatus(pr.url, (last) => {
-    isIts = last !== undefined && (run === undefined ? last.sha === pr.sha : last.run === run);
-    return isIts ? { ...last!, is: "ended", why } : last;
+    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || pr.of === "security")));
+    return isIts ? { ...last!, sha: pr.sha, is: "ended", why } : last;
   });
   yield* isIts ? showStatus(pr) : endCheck(pr, why);
 });
@@ -2673,6 +2681,8 @@ const CheckedOut = Schema.Struct({ code: Schema.String, diff: Schema.String, bas
 const CLOSED = "The PR is no longer open.";
 const REPLACED = "A newer push replaced this one.";
 const MOVED = "The repo has another name now.";
+/** What a commit says whose review only went to a thread, if it was to be posted at first. */
+const NOT_POSTED = "The review isn't posted, as what may be posted in the repo changed.";
 const CHANGED = "It is reviewed again, as what may be posted in the repo changed.";
 const OFF_LIST = "No review, as the settings leave this one out.";
 const STOPPED = "You stopped the reviewer.";
@@ -2764,7 +2774,7 @@ const review = workflow(
         if (end.outcome === "completed" || end.reason === LATER) return;
         // It never got to say how it went. One of a commit that is replaced says so on that one.
         const why = REASONS.find((reason) => reason === end.reason) ?? (end.outcome === "cancelled" ? "The review was cancelled." : "The review failed.");
-        if (pr.shows) yield* showEnd(pr, why, end.id);
+        yield* showEnd(pr, why, end.id);
         // The PR may come back to this commit, or be opened again. If something changed, the next look starts another one.
         if ([REPLACED, CLOSED, CHANGED].includes(end.reason ?? "")) {
           yield* note(pr.url, ({ latest: _, ...state }) => ({
@@ -2790,7 +2800,7 @@ const review = workflow(
         { returns: Schema.Void },
         Effect.gen(function* () {
           // The comment only changes once this is done, but it goes by this one now. The one of a push says who reviews first.
-          if (pr.of !== "push") yield* setStatus(pr.url, (last) => last && { ...last, run: run.id, ...(pr.of === "replies" && pr.checks ? { check: startedOn(pr) } : {}) });
+          if (pr.of !== "push") yield* setStatus(pr.url, (last) => last && { ...last, run: run.id });
           // The check of one that comes after the rest says already that it is to come.
           if (pr.of !== "security") yield* showPending(pr, "Reviewing");
         }),
@@ -3141,6 +3151,9 @@ const review = workflow(
             // Someone replied to a comment of long ago, and nothing is known of any review since.
             const { check, says } = statusSays(pr, state, { sha: pr.sha, is: "reviewed", by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate }, found, whatChanged(pr, yield* prNow(pr.url)) !== "");
             yield* check === "error" ? endCheck(pr, says) : showCheck(pr, check, says);
+          } else if (pr.of !== "replies") {
+            // It could be posted when GitHub was told that it is to come.
+            yield* showEnd(pr, NOT_POSTED, run.id);
           }
           const { forMe, open } = standingOf(comments, went.loose ?? state.status?.loose ?? []);
           return { counts: countsOf(pr, forMe.length + keptForMe, open.length + (state.kept?.length ?? 0) - keptForMe), forAgent: comments.filter(needsAgent), forMe };
@@ -3331,8 +3344,7 @@ const review = workflow(
           "say who reviews",
           { returns: Schema.Void },
           Effect.gen(function* () {
-            yield* setStatus(pr.url, (last, { pending }) => ({ id: last?.id, posting: last?.posting, run: run.id, sha: pr.sha, is: "reviewing", ...(pr.checks || pending?.some(({ sha }) => sha === pr.sha) ? { check: startedOn(pr) } : {}), by: expected.map(nameOf), securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate }));
-            yield* note(pr.url, ({ pending = [], ...state }) => ({ ...state, pending: pending.filter(({ sha }) => sha !== pr.sha) }));
+            yield* setStatus(pr.url, (last) => ({ id: last?.id, posting: last?.posting, run: run.id, sha: pr.sha, is: "reviewing", by: expected.map(nameOf), securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate }));
             yield* showStatus(pr, { isReview: true, found: NOTHING_ON_PR });
           }),
         );
@@ -3797,7 +3809,7 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     if (value.shown) continue;
     for (const pr of open.values()) {
       const run = yield* reviewOf(pr.url);
-      if (run?.id === id && !run.key.includes(IN_THREAD)) yield* showEnd(pr, CANT_RUN, id);
+      if (run?.id === id && !run.key.includes(IN_THREAD)) yield* showEnd({ ...pr, sha: run.key.split("@")[1]!.split("#")[0]! }, CANT_RUN, id);
     }
     yield* stuckOf(id).update((last) => (Option.isSome(last) ? { ...last.value, shown: true } : undefined));
   }

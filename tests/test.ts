@@ -336,6 +336,11 @@ const PATHS: [string, string?][] = [
 const talk = (i = 0): string[] => (pr(i).talk ?? []).map((c: any) => c.body.replace(mark, "")), talked = (): string[] => (read().talked ?? []).map((body: string) => body.replace(mark, ""));
 /** As if what it says didn't get to GitHub. */
 const unseen = () => sql("UPDATE workflow_store SET value_json = json_remove(value_json, '$.status.seen') WHERE key LIKE 't3rabbit/pr/%'");
+/** A push whose review, which is this many runs then, is cancelled while its checkout waits. The user can do less in the repo by then. */
+const cancelsCheckout = Effect.fn(function* (w: any, wf: any, nth: number, perm = "READ") {
+  const sha = push(); let back = later(2 * 60_000); yield* tick2(w, wf); back(); const first = checks(sha); edit((s) => { s.prs[0].perm = perm; s.viewDown = true; }); back = later(4 * 60_000); yield* tick2(w, wf); yield* until(() => runsOf().length === nth && runsOf()[nth - 1].status === "paused");
+  yield* wf.cancel(runsOf()[nth - 1].id); yield* until(over); edit((s) => { s.viewDown = false; }); yield* go(w, wf, 2); back(); return { sha, first };
+});
 const short = (sha: string) => `\`${sha.slice(0, 7)}\``;
 const linkOf = (i: number) => `${url}#c${pr().threads[i].id}`;
 /** What the comment, the check and the last message say of how it went. */
@@ -1706,11 +1711,29 @@ const scenarios: any[] = [
     yield* pushes(w, wf); const all = () => read().statuses.map((s: any) => [s.says, s.link]), before = all(); edit((s) => { Object.assign(s.prs[0], { private: false, perm: "READ" }); }); reply(0, "Why?"); yield* go(w, wf); const without = all();
     edit((s) => { s.prs[0].perm = "ADMIN"; }); const back = later(80 * 60_000); yield* go(w, wf, 2); back(); return [...eq("before", before.at(-1), ["1 finding", reviewUrl()]), ...eq("read", said(w, "replies").length, 1), ...eq("without", without, before), ...eq("after", all(), [...before, ["1 finding", url]])];
   }), ANYWHERE),
-  ...[true, false].map((isUp) => test(`one comment: a review is cancelled during its checkout, while the user can't put checks: ${isUp ? "the one that it was about to start ends once they can" : "it never had one, so it gets none"}`, { threads: [] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); push(); yield* tick2(w, wf); let back = later(61_000); yield* go(w, wf, 2); back(); const before = talk(), can = (perm: string) => edit((s) => { s.prs[0].perm = perm; }); if (!isUp) can("READ");
-    const sha = push(); back = later(2 * 60_000); yield* tick2(w, wf); back(); const first = checks(sha); can("READ"); edit((s) => { s.viewDown = true; }); back = later(4 * 60_000); yield* tick2(w, wf); yield* until(() => runsOf().length === 2 && runsOf()[1].status === "paused"); yield* wf.cancel(runsOf()[1].id); yield* until(over); edit((s) => { s.viewDown = false; }); yield* go(w, wf, 2); back(); const without = checks(sha);
-    can("ADMIN"); back = later(80 * 60_000); yield* go(w, wf, 2); const then = checks(sha); yield* go(w, wf, 2); back(); return [...eq("first", first, isUp ? ["pending: About to start"] : []), ...eq("without", without, first), ...eq("then", then, isUp ? [...first, "error: The review was cancelled."] : []), ...eq("written once", checks(sha), then), ...eq("the comment", talk(), before), ...eq("runs", runsOf().length, 2)];
-  }), ANYWHERE)),
+  ...([["", ANYWHERE], [", or have it posted", undefined]] as const).flatMap(([orPosted, change]) => [
+    ...[true, false].map((isUp) => test(`one comment: a review is cancelled during its checkout, while the user can't put checks${orPosted}: ${isUp ? "the one that it was about to start ends once they can" : "it never had one, so it gets none"}`, { threads: [] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+      yield* pushes(w, wf); let back = later(61_000); yield* go(w, wf, 2); back(); const before = talk(), can = (perm: string) => edit((s) => { s.prs[0].perm = perm; }); if (!isUp) can("READ");
+      const { sha, first } = yield* cancelsCheckout(w, wf, 2); const without = checks(sha);
+      can("ADMIN"); back = later(80 * 60_000); yield* go(w, wf, 2); const then = checks(sha); yield* go(w, wf, 2); back(); return [...eq("first", first, isUp ? ["pending: About to start"] : []), ...eq("without", without, first), ...eq("then", then, isUp ? [...first, "error: The review was cancelled."] : []), ...eq("written once", checks(sha), then), ...eq("the comment", [before.length, talk()], [1, before]), ...eq("runs", runsOf().length, 2)];
+    }), change)),
+    test(`one comment: a late security review is cancelled during its checkout, while the user can't put checks${orPosted}: nothing promises it once they can`, { threads: [SONNET] }, () => ({ review: rev2([A]), security: LIMIT, tell: { reply: "" }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+      const sha = yield* pushes(w, wf), before = checks(sha).at(-1); edit((s) => { s.prs[0].perm = "READ"; s.viewDown = true; }); let back = later(6 * 60_000); yield* tick2(w, wf); yield* until(() => runsOf().length === 2 && runsOf()[1].status === "paused"); yield* wf.cancel(runsOf()[1].id); yield* until(over); back(); edit((s) => { s.viewDown = false; s.prs[0].perm = "ADMIN"; });
+      back = later(90 * 60_000); yield* go(w, wf, 2); const wrote = [checks().length, talked().length]; yield* go(w, wf, 2); back(); return [...eq("before", before, "pending: 1 finding. The security review is still to come"), ...eq("check", checks(sha).at(-1), "error: The review was cancelled."), ...eq("comment", talk()[0]?.split("\n")[2], `${short(sha)}: The review was cancelled.`), ...eq("written once", [checks().length, talked().length], wrote)];
+    }), both(listed('"astra"'), secures('"neon"', ", always: true"), ...(change === undefined ? [] : [change]))),
+  ]),
+  test("one comment: a review was to be posted, and then only goes to its thread: its check doesn't stay pending", { threads: [] }, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); const sha = push(); yield* tick2(w, wf); edit((s) => { s.prs[0].perm = "READ"; }); let back = later(61_000); yield* go(w, wf, 2); back(); const without = checks(sha); edit((s) => { s.prs[0].perm = "ADMIN"; }); back = later(80 * 60_000); yield* go(w, wf, 2); back();
+    return [...eq("reviewed", said(w, "review").length, 1), ...eq("without", without, ["pending: About to start"]), ...eq("then", checks(sha), [...without, "error: The review isn't posted, as what may be posted in the repo changed."]), ...eq("comment", talk(), [])];
+  })),
+  test("one comment: a review is cancelled during its checkout, and a reply is read before the user can put checks again: the check says the same as the comment", { threads: [] }, () => ({ review: rev2([A]), replies: OK }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); let back = later(61_000); yield* go(w, wf, 2); back(); const { sha } = yield* cancelsCheckout(w, wf, 2); reply(0, "No"); yield* go(w, wf, 2); const comment = talk()[0]?.split("\n")[2];
+    edit((s) => { s.prs[0].perm = "ADMIN"; }); back = later(80 * 60_000); yield* go(w, wf, 3); back(); return [...eq("read", said(w, "replies").length, 1), ...eq("comment", comment, `${short(sha)}: This commit got no review. The next push gets one.`), ...eq("checks", checks(sha), ["pending: About to start", "error: This commit got no review. The next push gets one."])];
+  }), ANYWHERE),
+  test("one comment: a review is cancelled, and then the reading of a reply too: both say so of the last commit", { threads: [] }, () => ({ review: rev2([A]), replies: { ...OK, held: () => true } }), Effect.fn(function* (w: any, wf: any) {
+    const one = yield* pushes(w, wf); const back = later(61_000); yield* go(w, wf, 2); back(); const was = checks(one), { sha } = yield* cancelsCheckout(w, wf, 2, "ADMIN"); reply(0, "No"); yield* tick2(w, wf); yield* until(() => said(w, "replies").length === 1); yield* wf.cancel(runsOf().find((r: any) => r.status === "waiting").id); yield* until(over); yield* go(w, wf, 2);
+    return [...eq("check", checks(sha).slice(-2), ["pending: Reviewing", "error: The review was cancelled."]), ...eq("comment", talk()[0]?.split("\n")[2], `${short(sha)}: The review was cancelled.`), ...eq("the one before", checks(one), was)];
+  })),
   (() => { let agent: any; return { name: "one comment: T3 Code restarts while a review goes on: there is still one", agent: (t: any) => (agent ??= by({ review: () => ({ ...rev2([]), held: () => read().hold === true }) }))(t), check: Effect.fn(function* (w: any) {
     agent = undefined; reset({ hold: true }); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => w.turns.length === 1); return []; })); const before = talk();
     return yield* w.server(Effect.fn(function* (wf: any) { yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf, 2); return [...eq("before", before.map((one) => one.includes("Reviewing")), [true]), ...eq("after", talk().map((one) => one.split(": ")[1]), ["nothing left to fix."])]; }));
