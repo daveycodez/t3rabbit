@@ -10,7 +10,7 @@
 // whole old file until no run of the old version is left.
 import { execFile } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -1410,10 +1410,13 @@ const openThread = Effect.fn(function* (pr: Pr, title: string, message: string, 
   const { projects, home, defaultsOf, offIn, isFree } = yield* providersFor(pr.repo);
   /** The project that turned off the default model of this one. It can be another one with the same repo. */
   const offFor = (one: any) => defaultsOf(one).slice(0, 1).map(({ instanceId }) => offIn(instanceId))[0];
+  const canOpen = (one: any) => isFree || (defaultsOf(one).length > 0 && offFor(one) === undefined);
   const isIts = (one: any) => one.repositoryIdentity?.canonicalKey?.toLowerCase() === `github.com/${pr.repo}`.toLowerCase();
-  const off = offFor(home);
-  const project = inProject || off !== undefined ? projects.find((one) => isIts(one) && offFor(one) === undefined) : undefined;
-  if (project === undefined && off !== undefined) return yield* Effect.fail(new Error(`${DEFAULT_NAME} is turned off for the project ${off}.`));
+  const project = inProject || !canOpen(home) ? projects.find((one) => isIts(one) && canOpen(one)) : undefined;
+  if (project === undefined && !canOpen(home)) {
+    const off = offFor(home);
+    return yield* Effect.fail(new Error(off === undefined ? "There is no default model in T3 Code." : `${DEFAULT_NAME} is turned off for the project ${off}.`));
+  }
   // By itself, T3 Code takes another model for one that is hidden or at its limit, which can be on a provider that is off.
   const [model] = isFree ? [] : defaultsOf(project ?? home);
   const named = model === undefined ? [] : ["--provider", model.instanceId, "--model", model.model, ...model.options.flatMap(({ id, value }) => ["--option", `${id}=${value}`])];
@@ -1577,9 +1580,11 @@ const isOut = (constraints: ReadonlyArray<string>) =>
 const OFF_AT_FIRST = ["cursor", "githubCopilot", "fx", "kiro", "muse", "pi", "opencode", "antigravity"];
 /** Whether a provider is on for a project, by the same rules as in T3 Code. */
 const isOnFor = (settings: any, projectId: string | undefined, instanceId: string): boolean => {
+  const own = settings.providerInstances[instanceId];
+  // T3 Code no longer runs these, whatever is set.
+  if (own?.driver === "grok") return false;
   const chosen = settings.projectSettingsOverrides[projectId ?? ""]?.providerInstances?.[instanceId]?.enabled;
   if (chosen !== undefined) return chosen;
-  const own = settings.providerInstances[instanceId];
   if (own === undefined) return ["codex", "claudeAgent"].includes(instanceId);
   if (own.enabled === false || own.config?.enabled === false) return false;
   return own.enabled ?? own.config?.enabled ?? !OFF_AT_FIRST.includes(own.driver);
@@ -1602,20 +1607,23 @@ const isAddressOf = Effect.fn(function* (address: string, repo: string) {
 
 /** The remotes of a folder's repo. One that is gone or has no repo has none. If it can't be read, nobody knows. */
 const remotesIn = Effect.fn(function* (folder: string) {
-  // Git passes over a repo that it may not read as if it weren't there, so this looks for that first.
-  const isRepo = yield* disk(async () => {
-    for (let at = folder; ; at = dirname(at)) {
-      const why = await access(join(at, ".git/HEAD")).then(() => null, (error) => error);
-      if (why === null) return true;
-      if (!["ENOENT", "ENOTDIR"].includes(why.code)) throw why;
-      if (at === dirname(at)) return false;
+  const isGone = ({ code }: { readonly code: string }) => ["ENOENT", "ENOTDIR"].includes(code);
+  const place = yield* disk(async () => {
+    const real = await realpath(folder).catch((error) => (isGone(error) ? null : Promise.reject(error)));
+    if (real === null) return null;
+    for (let at = real; ; at = dirname(at)) {
+      // In a worktree it is a file. An empty folder is no repo.
+      const inIt = await readdir(join(at, ".git")).catch((error) => (isGone(error) ? (error.code === "ENOENT" ? [] : [".git"]) : Promise.reject(error)));
+      if (inIt.length > 0 || at === dirname(at)) return { real, repo: inIt.length > 0 ? at : null };
     }
   });
-  // LC_ALL has git say why in English.
-  return yield* Effect.catch(sh("env", ["LC_ALL=C", "git", "-C", folder, "remote", "-v"]), (error) =>
-    /fatal: cannot change to .*: (No such file or directory|Not a directory)/.test(error.message) || (!isRepo && error.message.includes("fatal: not a git repository ("))
-      ? Effect.succeed("")
-      : Effect.fail(error),
+  if (place === null) return "";
+  const { real, repo } = place;
+  // Git passes over a repo that is broken or that it may not read, and takes one further up. This has it stop there.
+  const limit = repo === null ? [] : [`GIT_CEILING_DIRECTORIES=${dirname(repo)}`];
+  // LC_ALL has it say why in English.
+  return yield* Effect.catch(sh("env", ["LC_ALL=C", ...limit, "git", "-C", real, "remote", "-v"]), (error) =>
+    repo === null && error.message.includes("fatal: not a git repository (") ? Effect.succeed("") : Effect.fail(error),
   );
 });
 
