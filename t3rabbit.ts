@@ -2022,7 +2022,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       if (!isAllowed) {
         // Nothing is posted there any more. Only a check from before doesn't stay pending, and tells nothing of the review.
         // One that waits for a security review has that said instead, as it won't show here.
-        const end = check === "pending" && status.is === "reviewed" ? (["error", off || OFF_LIST, pr.url] as const) : ([check, says, link] as const);
+        const end = check === "pending" && status.is !== "reviewing" ? (["error", off || OFF_LIST, pr.url] as const) : ([check, says, link] as const);
         const isLeft = isWaiting && end[0] !== "pending";
         if (isLeft && !(yield* put(...end))) return yield* lacksCheck;
         // What is there says something else, so this is shown once something may be posted again.
