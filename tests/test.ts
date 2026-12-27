@@ -1142,6 +1142,9 @@ const scenarios: any[] = [
     ["nor one that a later list has all the repos of", '["me/*"]', '{ "*": { from: ["opus"] }, "me/*": { from: ["astra"] } }', []],
     ["but one that some of the repos match does", '["me/*"]', '{ "*": { from: ["astra"] }, "*/api": { from: ["opus"] } }', ["*/api"]],
     ["and one for a repo by its name", '["me/*"]', '{ "*": { from: ["astra"] }, "Me/api": { from: ["opus"] } }', ["Me/api"]],
+    ["nor one whose only repo is left out once more", '["*", "!other/*", "*/api", "!other/api"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', []],
+    ["nor one whose only repo has a list of its own", '["*", "!other/*", "*/api"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] }, "other/api": { from: ["astra"] } }', []],
+    ["but it does without that", '["*", "!other/*", "*/api"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', ["other/*"]],
     ["and one of a repo that is reviewed after all", '["*", "!other/*", "other/app"]', '{ "*": { from: ["astra"] }, "other/*": { from: ["opus"] } }', ["other/*"]],
   ] as const).map(([name, review, reviewers, lacks]) => test(`setup: ${name}`, { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...eq("warned", warnings(), lacks.map((one) => `waiting: ${NO_MODEL.replace("PRs", `PRs of ${one}`)}`)), ...eq("on", welcomes().length, lacks.length === 0 ? 1 : 0)];

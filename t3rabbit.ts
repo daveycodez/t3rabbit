@@ -2225,29 +2225,21 @@ const setUpOneOf = (list: ReadonlyArray<string>) => {
   return named.length === 0 ? "Choose a default model there." : `Set up one of these there: ${named.join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""}`;
 };
 const OTHERS = "all other repos";
-/** Whether a repo can match both of these entries. */
-const canMatchBoth = (a: string, b: string): boolean =>
-  a === "" || b === "" ? /^\**$/.test(a + b)
-  : a[0] === "*" ? canMatchBoth(a.slice(1), b) || canMatchBoth(a, b.slice(1))
-  : b[0] === "*" ? canMatchBoth(b, a)
-  : a[0]!.toLowerCase() === b[0]!.toLowerCase() && canMatchBoth(a.slice(1), b.slice(1));
-/** The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model. */
+/**
+ * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
+ * To find those, this tries every owner in the settings with every name there, and with some that aren't.
+ */
 const reviewerLists = () => {
   const keys = Object.keys(REVIEWERS);
-  const reviewed = [...REVIEW.filter((one) => !one.startsWith("!")), ...keys.filter((key) => key.startsWith("!")).map((key) => key.slice(1))].filter((one) => has(REVIEW, one));
-  /** Whether any repo that is reviewed goes by this list. */
-  const isUsed = (repos: string) =>
-    REVIEW.some(
-      (one, at) =>
-        !one.startsWith("!") &&
-        has(REVIEW, one) &&
-        canMatchBoth(one, repos) &&
-        // A later list has all of those.
-        keys.findLastIndex((key) => matches(key, one)) <= keys.indexOf(repos) &&
-        !REVIEW.slice(at).some((later) => later.startsWith("!") && matches(later, repos)),
-    );
-  const lists = Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (repos.startsWith("!") || !isUsed(repos) ? [] : [{ repos, from }]));
-  return reviewed.every((one) => has(keys, one)) ? lists : [...lists, { repos: OTHERS, from: ["default"] }];
+  const parts = [...REVIEW, ...keys, "*/*"].map((entry) => entry.replace(/^!/, "").replaceAll("*", "any-other").split("/"));
+  const owners = [...new Set(parts.map(([owner]) => owner))];
+  const names = [...new Set(parts.map(([, name = "any-other"]) => name))];
+  const repos = owners.flatMap((owner) => names.map((name) => `${owner}/${name}`)).filter((repo) => has(REVIEW, repo));
+  const used = new Set(repos.map((repo) => entryFor(keys, repo)));
+  return [
+    ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (used.has(repos) ? [{ repos, from }] : [])),
+    ...(used.has(undefined) ? [{ repos: OTHERS, from: ["default"] }] : []),
+  ];
 };
 /** Says that a list has no model that can review, or takes that back. Each list has its own message, as T3 Code may not be able to tell about another. */
 const reportNoModel = (repos: string, details: ReadonlyArray<string>) =>
