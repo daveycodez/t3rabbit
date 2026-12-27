@@ -80,6 +80,7 @@ const ALSO_REVIEW = {
 > [!WARNING]
 > `full` lets the reviewer run commands on your computer while it reads what is in the PR. On a public repo, only name people you trust. `readOnly` is meant for `"*"`, and for Dependabot, whose PRs have release notes written by others.
 
+- It goes by who opened the PR. Whoever can push to its branch can also change what the reviewer reads and runs, such as others who can push to the repo. `"!name"` doesn't stop that.
 - `"team"` is everyone who can push to the repo. GitHub only says who can on repos you can push to yourself. If GitHub can't say, they aren't on the team.
 - `"octocat"` is the person with that GitHub username. A bot needs `[bot]` after its name, such as `"dependabot[bot]"`, as somebody else could take the name without it.
 - `"!name"` leaves someone out, and the last one that matches counts. The same goes for the repos. Who is in both lists gets `full`.
