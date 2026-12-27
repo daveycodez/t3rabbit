@@ -2077,7 +2077,8 @@ const showOwed = Effect.fn(function* (pr: Pr) {
  * Says why a commit gets no review, or no more of it: on the commit, and in the PR's comment if that goes by this commit or
  * `run`. A security review that comes after the rest may not have got as far as to put itself there. It is still owed then,
  * the check waits for it, or only its result is noted. If the comment goes by nothing yet, it goes by this from then on,
- * unless the opener gets no reviews any more. So does a review of a push that wasn't to be posted, on a commit that had one.
+ * unless the opener gets no reviews any more. So does a review of a push that wasn't to be posted, if there is a
+ * comment.
  */
 const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, reason: string, run?: string) {
   let isIts = false;
@@ -2085,8 +2086,10 @@ const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies"
   yield* setStatus(pr.url, (last, { owed, reviewed, secured, pending = [] }) => {
     const isOwed = owed?.sha === pr.sha;
     // Its result is noted already then, so there is no other one once the PR is back as it was.
-    if (run !== undefined && pr.of === "security" && !isOwed && [CLOSED, MOVED].includes(reason)) why = CANCELLED;
-    if (run !== undefined && pr.of === "security" && last?.sha !== pr.sha && ![CANT_RUN, OFF_LIST].includes(why) && !(isOwed && comesBack(why, isOwed)) && pending.some(({ sha }) => sha === pr.sha)) {
+    if (run !== undefined && pr.of === "security" && !isOwed && comesBack(reason, isOwed)) why = CANCELLED;
+    const isFirst = pr.of === "push" ? last !== undefined && why === NOT_POSTED
+      : pr.of === "security" && ![CANT_RUN, OFF_LIST].includes(why) && !(isOwed && comesBack(why, isOwed)) && pending.some(({ sha }) => sha === pr.sha);
+    if (run !== undefined && last?.sha !== pr.sha && isFirst) {
       isIts = true;
       return { run, sha: pr.sha, is: "ended", why, endedBy: run, by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate, id: last?.id, posting: last?.posting };
     }
