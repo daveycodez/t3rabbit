@@ -434,14 +434,14 @@ type Place = { readonly path: string; readonly from: number | null; readonly to:
 const placeName = ({ path, from, to }: Place) => (to === null ? path : `${path}:${from === to ? to : `${from}-${to}`}`);
 
 const COMMENTS = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
-  viewer { id login }
+  viewer { id }
   repository(owner: $owner, name: $name) { id pullRequest(number: $number) {
-    reviews(last: 100) { nodes { body createdAt state author { login } lastEditedAt editor { login } } }
+    reviews(last: 100) { nodes { body createdAt lastEditedAt state author { ... on User { id } } } }
     reviewThreads(first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
         id isResolved path line startLine originalLine originalStartLine
-        comments(first: 100) { nodes { body url createdAt state author { login } lastEditedAt editor { login } } }
+        comments(first: 100) { nodes { body url createdAt lastEditedAt state author { ... on User { id } } } }
       }
     }
   } }
@@ -485,11 +485,11 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
   do {
     const { viewer, repository }: any = yield* graphql(COMMENTS, { ...inRepo(pr), after });
     const { reviews, reviewThreads: page } = repository.pullRequest;
-    const isMine = (one: any) => one.author?.login === viewer.login && one.state !== "PENDING";
+    const isMine = (one: any) => one.author?.id === viewer.id && one.state !== "PENDING";
     computer = yield* computerIn(repository, viewer);
-    // GitHub also counts it as an edit when a draft is submitted.
-    const isUnchanged = (one: any) => isMine(one) && (one.lastEditedAt === null || one.editor?.login === viewer.login);
-    written.push(...[...reviews.nodes, ...page.nodes.flatMap((thread: any) => thread.comments.nodes)].filter(isUnchanged));
+    // T3Rabbit never edits what it has posted. Others who can write to the repo could.
+    const isAsPosted = (one: any) => isMine(one) && one.lastEditedAt === null;
+    written.push(...[...reviews.nodes, ...page.nodes.flatMap((thread: any) => thread.comments.nodes)].filter(isAsPosted));
     for (const thread of page.nodes) {
       const [first, ...rest] = thread.comments.nodes.filter(isMine);
       if (first === undefined || MARK.exec(first.body)?.[1] !== "comment") continue;

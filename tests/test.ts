@@ -160,7 +160,7 @@ const comments = (i = 0) => (pr(i).threads ?? []).filter((t: any) => t.comments[
 const posted = (i = 0) => (pr(i).reviews ?? []).filter((r: any) => r.body !== "").map((r: any) => r.body.replace(mark, ""));
 const checks = (sha?: string) => (read().statuses ?? []).filter((s: any) => sha === undefined || s.sha === sha).map((s: any) => `${s.state}: ${s.says}`);
 /** What an agent does on GitHub, from the user's account, `ago` milliseconds ago. */
-const reply = (i: number, body: string, o: any = {}) => edit((s) => { const p = s.prs[o.pr ?? 0]; p.threads[i].comments.push({ body, url: "r", createdAt: new Date(Date.now() - (o.ago ?? 120_000)).toISOString(), state: "SUBMITTED", by: o.by === undefined ? "me" : o.by }); p.reviews.push({ id: `R${++n}`, state: "COMMENTED", body: "", url: "" }); });
+const reply = (i: number, body: string, o: any = {}) => edit((s) => { const p = s.prs[o.pr ?? 0]; p.threads[i].comments.push({ body, url: "r", createdAt: new Date(Date.now() - (o.ago ?? 120_000)).toISOString(), state: "SUBMITTED", by: o.by === undefined ? "me" : o.by, edited: o.edited }); p.reviews.push({ id: `R${++n}`, state: "COMMENTED", body: "", url: "" }); });
 const resolveAll = () => edit((s) => { for (const t of s.prs[0].threads ?? []) t.resolved = true; });
 /** Answers of each step in turn; the last one stays. */
 const by = (answers: Record<string, any>) => { const used: Record<string, number> = {}; return (t: any) => { if (isNews(t)) return { reply: "OK", held: () => read().newsHeld === true }; const s = stepOf(t), base = s.replace(/ \d+$/, ""); const list = [answers[s] ?? answers[base] ?? (s === "tell" || s === "remind" ? { reply: "ok" } : { ending: "failed", detail: `unexpected ${s}` })].flat(); const r = list[Math.min(used[t.key] ??= Object.keys(used).filter((k) => k.split("/").slice(1, -1).join("/") === s).length, list.length - 1)]; return typeof r === "function" ? r(t) : r; }; };
@@ -198,7 +198,7 @@ const looks = Effect.fn(function* (w: any, wf: any, times = 3) { for (let i = 0;
 const TOO = "Another computer reviews the PRs of me/app too.";
 const gotIt = Effect.fn(function* (wf: any) { for (const { id } of runsOf("t3rabbit-warning").filter((r: any) => r.status === "waiting")) yield* wf.signal({ runId: id, wait: "look" }, { choice: "Got it" }, { id: `g${++k}` }); yield* until(over); });
 /** Something T3Rabbit wrote on another computer, unless it says otherwise. */
-const noted = (o: any = {}) => edit((s) => { const p = s.prs[0], body = o.body ?? "Hm\n\n<!-- t3rabbit:review:r1:other-computer -->"; (p.reviews ??= []).push({ id: `R${++n}`, state: o.state ?? "COMMENTED", body, url: "", createdAt: new Date(Date.now() - (o.ago ?? 0)).toISOString(), by: o.by === undefined ? "me" : o.by, editedBy: o.editedBy }, { id: `R${++n}`, state: "COMMENTED", body: "", url: "" }); });
+const noted = (o: any = {}) => edit((s) => { const p = s.prs[0], body = o.body ?? "Hm\n\n<!-- t3rabbit:review:r1:other-computer -->"; (p.reviews ??= []).push({ id: `R${++n}`, state: o.state ?? "COMMENTED", body, url: "", createdAt: new Date(Date.now() - (o.ago ?? 0)).toISOString(), by: o.by === undefined ? "me" : o.by, edited: o.edited }, { id: `R${++n}`, state: "COMMENTED", body: "", url: "" }); });
 const ids = () => [...new Set([...fs.readFileSync(S, "utf8").matchAll(/<!-- t3rabbit:\w+:[^\s:]+:(\S+) -->/g)].map(([, id]) => id))];
 
 const scenarios: any[] = [
@@ -237,7 +237,7 @@ const scenarios: any[] = [
   }), LISTS),
   test("what doesn't show another computer gives no warning", {}, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* looks(w, wf);
-    noted({ by: "mallory" }); noted({ by: null }); noted({ editedBy: "mallory" }); noted({ editedBy: null }); noted({ ago: DAY }); noted({ state: "PENDING" }); noted({ body: "Old\n\n<!-- t3rabbit:review:r1 -->" }); noted({ body: "It ends with `<!-- t3rabbit:review:r1:other-computer -->`, I think" }); noted({ body: "I disagree with this:\n\n> Hm\n>\n> <!-- t3rabbit:comment:r1:other-computer -->" }); reply(0, "Forged\n\n<!-- t3rabbit:comment:r1:other-computer -->", { by: "mallory", ago: 0 });
+    noted({ by: "mallory" }); noted({ by: null }); noted({ by: "bot:me" }); noted({ edited: true }); noted({ ago: DAY }); noted({ state: "PENDING" }); noted({ body: "Old\n\n<!-- t3rabbit:review:r1 -->" }); noted({ body: "It ends with `<!-- t3rabbit:review:r1:other-computer -->`, I think" }); noted({ body: "I disagree with this:\n\n> Hm\n>\n> <!-- t3rabbit:comment:r1:other-computer -->" }); for (const o of [{ by: "mallory" }, { edited: true }]) reply(0, "Forged\n\n<!-- t3rabbit:comment:r1:other-computer -->", { ...o, ago: 0 });
     yield* looks(w, wf); const none = warnings(); reply(0, "Real\n\n<!-- t3rabbit:answer:r1:other-computer -->", { ago: 0 }); yield* looks(w, wf);
     const log = () => fs.readFileSync(path.join(F, "gh.log"), "utf8").trim().split("\n"), before = log().length; yield* looks(w, wf, 2);
     return [...eq("none", none, []), ...eq("a reply counts", warnings(), [`waiting: ${TOO}`]), ...eq("asks GitHub for no more than the open PRs", [...new Set(log().slice(before))], ["prs"])];
