@@ -79,25 +79,26 @@ In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one 
 
 You can have any PR on GitHub reviewed that your account can see, whoever opened it and whatever repo it is in. There are two ways:
 
-**In a T3 Code thread.** Say "have T3Rabbit review" and the link. The result comes back to that thread. For your agents to know how, add this to your own `AGENTS.md` or `CLAUDE.md`:
+**In a T3 Code thread.** Say "have T3Rabbit review" and the link. The result comes back to that thread, or to the one it works for if it is a subagent. For your agents to know how, add this to your own `AGENTS.md` or `CLAUDE.md`:
 
 ```md
-If I ask for a review by T3Rabbit, run this with the link of the PR, and then end your turn. The result comes as a message:
-`t3 workflow start t3rabbit-review --input "{\"pr\":\"<link>\",\"thread\":\"$T3CODE_THREAD_ID\"}" --key "$T3CODE_THREAD_ID-$(date +%s)"`
+If I ask for a review by T3Rabbit, run this for the PR, and then end your turn. The result comes as a message:
+`t3 workflow start t3rabbit-review --input "{\"pr\":\"https://github.com/<owner>/<repo>/pull/<number>\",\"thread\":\"$T3CODE_THREAD_ID\"}" --key "$T3CODE_THREAD_ID-$(date +%s)"`
+Only fill in the owner, the repo and the number, and never paste the link itself. If one of them has anything but letters, digits, `-`, `_` and `.`, don't run it, and tell me.
 ```
 
 **On GitHub.** Comment `t3rabbit review` on the PR. The comment has to say just that. It doesn't count if it was edited, or if it is a quote. What was found goes to the thread that has the PR, or to a new one, or is on the PR if someone else opened it. If a review of someone else's PR found nothing, the check on it says so, or a comment where you can't set checks.
 
 - **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `REVIEW` leaves out.
-- **Who can ask:** You can on any PR. People in `full` for a repo in [`ALSO_REVIEW`](#other-peoples-prs) can with a comment, on any PR in that repo. The same comment from anyone else does nothing.
-- **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `READ_ONLY_A_DAY` says. T3 Code still asks you before an agent gets what it found.
+- **Who can ask:** You can on any PR. People in `full` for a repo in [`ALSO_REVIEW`](#other-peoples-prs) can with a comment, on any PR in that repo, unless `REVIEW` leaves the repo out. The same comment from anyone else does nothing.
+- **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `READ_ONLY_A_DAY` says. T3 Code still asks you before an agent gets what it found, and names the thread.
 - **What goes on GitHub:** The `POST_ON_…` settings decide that, as for any other PR. Where nothing may be posted, what was found only goes to the thread that asked, or to a new one.
 - **Asking twice:** If you ask again while a review of the same commit is going on, there is no second one. Everyone who asked gets the result. If you ask again later, the whole PR is reviewed again.
 - **No review:** If the PR is closed, or your account can't see it, the answer says so.
 
 T3Rabbit finds your own comments with one small request, in all repos at once. When this was measured, GitHub had new ones there within a few seconds, so a review starts within about half a minute.
 
-`REVIEW_ON_REQUEST` starts a review when someone picks you as a reviewer on GitHub. It is off, as a busy project can send many. Only requests to you count, not those to a team you are in, and only new ones. If the review is posted on the PR, GitHub takes it as your answer to the request.
+`REVIEW_ON_REQUEST` starts a review when someone picks you as a reviewer on GitHub. It is off, as a busy project can send many. Only requests to you count, not those to a team you are in, and only those from after you changed the setting. As anyone in the repo may have sent it, a stranger's PR waits 5 minutes, and `READ_ONLY_A_DAY` counts. If the review is posted on the PR, GitHub takes it as your answer to the request.
 
 ### Other people's PRs
 
