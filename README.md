@@ -28,7 +28,6 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 - T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
 - The [GitHub CLI](https://cli.github.com), signed in
-- The `sqlite3` command on your `PATH`, version 3.33 or newer for its JSON output. Macs come with it, many Linux systems don't. Without it, old review threads stay, and so do outdated messages that wait in a thread's queue.
 - At least one AI model set up in T3 Code. T3Rabbit looks for Astra, Opus and Neon, which come with Codex, Claude and Antigravity. Without any of them it uses your default model. With two or more, the model that wrote the code isn't the one that reviews it.
 
 ## Install
