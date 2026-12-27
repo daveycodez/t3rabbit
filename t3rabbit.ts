@@ -330,9 +330,8 @@ const Untold = Schema.Struct({
   to: Schema.optional(Schema.String),
   /** Whether it only says what was found, as someone else deals with it. So it counts whatever becomes of the PR. */
   isReport: Schema.optional(Schema.Boolean),
-  /** Whether another thread gets a message about the same review too: the one that has the PR, or `taker` if that asked. */
-  isExtra: Schema.optional(Schema.Boolean),
-  taker: Schema.optional(Schema.String),
+  /** The threads that get a message about the same review before this one: by who asked, or null for the one that has the PR. */
+  others: Schema.optional(Schema.Array(Schema.NullOr(Schema.String))),
   /** Whether nobody looks at the PR any more after this, so that no answer to it is read. */
   isOnce: Schema.optional(Schema.Boolean),
   /** The review it is about. */
@@ -3615,7 +3614,7 @@ const review = workflow(
         }),
       );
     });
-    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "isExtra" | "taker"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
+    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "others"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
       // Its id comes first, as only that tells it from what an earlier review said. See `hasMessage`.
       const itsId = `> **${NAME}** · Review \`${run.id}\``;
       const careful = says.replace(`> **${NAME}**`, () => itsId).replace("\n\n", () => `\n\n${CAREFUL}\n\n`);
@@ -4065,9 +4064,11 @@ const review = workflow(
       const finds = (asks ? Math.max(posted.length, forAgent.length) : 0) + kept.length + stillKept.length;
       yield* tell(says, { asks, finds, lacks: isHidden, isClean: found + finds === 0, comments, ...(taker === undefined ? {} : { to: taker }) });
     }
+    const others: Array<string | null> = isTold ? [taker ?? null] : [];
     for (const to of asked.threads.filter((one) => one !== taker)) {
       const { says, more } = report();
-      yield* tell(says, { ...more, to, isExtra: isTold, ...(taker === undefined ? {} : { taker }) });
+      yield* tell(says, { ...more, to, others: [...others] });
+      others.push(to);
     }
     if (asked.onGitHub && isTheirs && pr.posts && !pr.checks && posted.length === 0) {
       // Nothing else there shows that it was reviewed. It doesn't tell whether anything was kept off GitHub.
@@ -4755,7 +4756,14 @@ const look = Effect.fn(function* () {
       yield* change(pr.url, { owed: undefined });
     }
     const run = active.get(pr.url);
-    let asks = state?.asks ?? [];
+    // Read again now that it is known what goes on: a review can have been for some of them, and be over since.
+    let asks = state?.asks?.length ? (Option.getOrUndefined(yield* stateOf(pr.url).get)?.asks ?? []) : [];
+    /** Whether it waits until nobody has pushed for a while. */
+    const isPatient = ({ from, isRetry }: Ask) => from === "request" || isRetry === true;
+    const hasMoved = (ask: Ask) => ask.run === undefined && isPatient(ask) && ask.sha !== pr.sha;
+    if (asks.some(hasMoved)) {
+      asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.map((ask) => (hasMoved(ask) ? { ...ask, sha: pr.sha, at: now } : ask))))?.asks ?? [];
+    }
     if (asks.some((ask) => ask.run !== undefined && ask.run !== run?.id)) {
       // Their review is over. It says so itself, but for one that came just too late for it, or if that was cut off.
       const all = yield* runs({ workflow: review, keyPrefix: `${pr.url}@`, limit: 50 });
@@ -4814,7 +4822,7 @@ const look = Effect.fn(function* () {
       : "readOnly";
     // The user and those they trust don't have to wait, but one ask doesn't get a stranger who goes on pushing more reviews.
     // Who had GitHub ask can be anyone.
-    const isAtOnce = isAsked && asks.some(({ from, isRetry }) => from !== "request" && !isRetry);
+    const isAtOnce = isAsked && asks.some((ask) => !isPatient(ask));
     const isSpent = reviewer === "readOnly" && !isAtOnce && startsOf(state).length >= READ_ONLY_A_DAY;
     if (isPushed || isAsked) {
       const run = yield* reviewOf(pr.url);
@@ -4866,7 +4874,7 @@ const look = Effect.fn(function* () {
   }
   const lastAsked = Option.match(yield* linkedEntry.get, { onNone: () => 0, onSome: ({ at }) => at });
   if (pushed.length === 0 && untold.every(({ message }) => message.notBefore > now) && now - lastAsked < ASK_DEVICES_EVERY) return started;
-  const all = yield* allThreads([...open.keys()], untold.map(({ url, message }) => ({ url, title: message.opened })), untold.flatMap(({ message: { to, taker } }) => [to, taker].filter((one) => one !== undefined)));
+  const all = yield* allThreads([...open.keys()], untold.map(({ url, message }) => ({ url, title: message.opened })), untold.flatMap(({ message: { to, others = [] } }) => [to, ...others].filter((one) => typeof one === "string")));
   yield* reportTrouble(
     "devices",
     "PR reviews can't find threads on your linked devices. This computer's own threads still get theirs.",
@@ -4917,9 +4925,12 @@ const look = Effect.fn(function* () {
     const asker = message.to === undefined ? null : all.nowAt(message.to);
     const author = asker ?? owner;
     const to = author?.threadId ?? null;
-    const taker = message.taker === undefined ? null : all.nowAt(message.taker);
-    if (message.isExtra && to !== null && to === (taker ?? owner)?.threadId) {
-      // It gets the other message, as when both were for one that moved.
+    /** Two that asked can be for the same thread by now, as when one moved or is the helper of the other. That gets just one. */
+    const isToo = (message.others ?? []).some((one) => {
+      const other = (one === null ? null : all.nowAt(one)) ?? owner;
+      return other?.threadId === author?.threadId && other?.environment === author?.environment;
+    });
+    if (isToo) {
       yield* forget;
       continue;
     }
