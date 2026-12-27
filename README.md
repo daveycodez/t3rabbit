@@ -92,7 +92,7 @@ const ALSO_REVIEW = {
 - `"!name"` leaves someone out, and the last one that matches counts. The same goes for the repos. Who is in both lists gets `full`.
 - `"*"` is everybody. It does nothing in `full`, as any stranger could then get commands to run on your computer. T3 Code shows a warning if it is there.
 
-**People** get the findings as comments on their PR and fix them there. T3Rabbit answers them and you, and nobody else. Only you can say "remember" and "forget". Your threads hear nothing, except of a security problem on a public repo.
+**People** get the findings as comments on their PR and fix them there. T3Rabbit answers them and you, and nobody else. Only you can say "remember" and "forget". Your threads hear nothing, except of a security problem on a public repo, or that a security review failed there.
 
 As comments are all that people get, their PRs are only reviewed in repos where T3Rabbit may comment. If you can push to a repo but aren't its admin, add it to `POST_ON_TEAM_REPOS` too. T3 Code shows a warning if one is missing.
 
