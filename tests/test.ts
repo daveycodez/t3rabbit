@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createRequire } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import * as http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 const { WebSocketServer } = createRequire(import.meta.url)(fs.globSync(path.join(import.meta.dirname, ".t3code/node_modules/.pnpm/ws@*/node_modules/ws/index.js"))[0]!);
@@ -26,6 +26,7 @@ const quick = spawn(process.execPath, [path.join(D, "quick/server.js")], { stdio
 quick.once("exit", (code, signal) => { console.error(`quick/server.js ended: ${signal ?? code}`); process.exit(1); });
 process.env.FAKE_PORT = await new Promise<string>((ready) => quick.stdout.once("data", (port) => ready(String(port).trim())));
 const { grade } = await import("./grade.ts");
+const { resolveProjectProviderInstanceEnabled } = await import("./.t3code/packages/contracts/src/settings.ts");
 
 // ---- a real repo, and the state GitHub and T3 would report
 const S = path.join(F, "state.json");
@@ -107,9 +108,19 @@ const capabilities = ({ search, refresh }: any) => {
   if (refresh) edit((s) => { s.providers = s.refreshed ?? s.providers; });
   return { providers: ((search !== undefined && read().searched) || (read().providers ?? [CODEX, CLAUDE, ANTIGRAVITY])).map(({ models, constraints = [], ...one }: any) => ({ ...one, models: models.filter((m: any) => search === undefined ? !m.old : m.id.includes(search)).slice(0, 8).map(({ old: _, ...m }: any) => m), canRunChildTask: constraints.length === 0, canRunCrossProviderChildTask: constraints.length === 0, constraints })) };
 };
+const HOME_PROJECT = { id: "p0", title: "No project", workspaceRoot: path.join(process.env.HOME!, ".t3/scratch") }, APP = { id: "p1", title: "Client app", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/Me/app" } };
+/** T3 Code's settings: the default model on whichever provider has it, and the providers that `offIn` has off, by project. */
+const settings = () => {
+  const { defaultModel, defaultOn, fallbackModel = null, offIn = {}, providers = [CODEX, CLAUDE, ANTIGRAVITY], refreshed = [], onIn = {}, instances } = read();
+  const on = defaultOn ?? [...providers, ...refreshed].find(({ models }: any) => models.some(({ id }: any) => id === defaultModel))?.providerInstanceId ?? "opencode";
+  const all = [...new Set([...Object.keys(offIn), ...Object.keys(onIn)])].map((id) => [id, { providerInstances: Object.fromEntries([...(offIn[id] ?? []).map((one: string) => [one, { enabled: false }]), ...(onIn[id] ?? []).map((one: string) => [one, { enabled: true }])]) }]);
+  const own = Object.fromEntries([...providers, ...refreshed].map((one: any) => [one.providerInstanceId, { driver: one.driverKind, enabled: true }]));
+  return { defaultModelSelection: defaultModel === undefined ? null : { instanceId: on, model: defaultModel }, fallbackModelSelection: fallbackModel, providerInstances: { ...own, ...instances }, projectSettingsOverrides: Object.fromEntries(all) };
+};
 const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise(async () => {
   const calls: any[] = [];
   const server = http.createServer((q, r) => { let b = ""; q.on("data", (d) => b += d).on("end", async () => {
+    if (q.url === "/api/auth/session") { r.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ authenticated: q.headers.authorization === "Bearer tok-app" && !read().appClosed })); return; }
     const m = JSON.parse(b); if (broken || read().signedOut) { edit((s) => { s.signedOut = false; }); r.writeHead(401).end("no"); return; }
     if (m.method === "initialize") { r.writeHead(200, { "content-type": "application/json", "mcp-session-id": "s1" }).end(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} })); return; }
     if (q.headers["mcp-session-id"] !== "s1" || q.headers.authorization !== "Bearer tok-1") { r.writeHead(400).end("no session"); return; }
@@ -118,10 +129,10 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     if (name === "t3_environment_links") { const s = read(); out = s.linksDown ? { isError: true, content: [{ type: "text", text: "can't list devices" }] } : { structuredContent: { environmentId: "home", links: s.devices ?? [] } }; }
     else if (name === "orchestrator_capabilities") out = read().modelsDown || (a.refresh && read().refreshDown) ? { isError: true, content: [{ type: "text", text: "unable to read settings" }] } : { structuredContent: capabilities(a) };
     else if (a.environmentId !== undefined && ((read().readsDown && name === "t3_thread_read") || read().devices?.some((d: any) => d.environmentId === a.environmentId && d.status === "unreachable"))) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
-    else if (name === "t3_thread_read" && all !== undefined) { const at = all.find((t: any) => t.threadId === a.threadId); out = read().lost?.includes(a.threadId) || (read().reviewsLost && a.threadId.startsWith("thread-")) ? { isError: true, content: [{ type: "text", text: '{"code":"thread_not_found"}' }] } : { structuredContent: { thread: (({ waitingForInput, ...one }: any) => ({ status: "completed", pendingRequestCount: waitingForInput ? 1 : 0, ...one }))(at ?? { model: read().defaultModel }), items: read().items ?? [], recentRuns: [...(read().queue?.[a.threadId] ?? []).map(([runId]: string[]) => ({ runId, status: "queued" })).reverse(), ...(read().runs?.[a.threadId] ?? [])].slice(0, a.runLimit ?? 10) } }; }
+    else if (name === "t3_thread_read" && all !== undefined) { const at = all.find((t: any) => t.threadId === a.threadId); out = read().lost?.includes(a.threadId) ? { isError: true, content: [{ type: "text", text: '{"code":"thread_not_found"}' }] } : { structuredContent: { thread: (({ waitingForInput, ...one }: any) => ({ status: "completed", pendingRequestCount: waitingForInput ? 1 : 0, ...one }))(at ?? { model: read().defaultModel }), items: read().items ?? [], recentRuns: [...(read().queue?.[a.threadId] ?? []).map(([runId]: string[]) => ({ runId, status: "queued" })).reverse(), ...(read().runs?.[a.threadId] ?? [])].slice(0, a.runLimit ?? 10) } }; }
     else if (all === undefined) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
     else if (name === "t3_thread_wait") { const s = read(); let runId = a.runId; while (s.continues?.[runId]) runId = s.continues[runId]; const queued = s.queue?.[a.threadId]?.some(([id]: string[]) => id === runId), run = s.runs?.[a.threadId]?.find((r: any) => r.runId === runId), status = queued ? "queued" : run?.status ?? "cancelled"; out = s.noRun?.includes(a.runId) ? { isError: true, content: [{ type: "text", text: '{"code":"run_not_found"}' }] } : { structuredContent: { threadId: a.threadId, runId, status, timedOut: ["queued", "preparing", "starting", "running", "waiting"].includes(status) || (a.untilDelegatedWorkSettled === true && (s.helping === true || s.helping?.includes?.(a.runId) === true)) } }; }
-    else if (name === "t3_project_list") { const p = read().projects ?? [{ id: "p0", title: "None" }, { id: "p1", repositoryIdentity: { canonicalKey: "github.com/Me/app" } }], from = a.cursor ?? 0; out = { structuredContent: { projects: p.slice(from, from + 1), nextCursor: from + 1 < p.length ? from + 1 : null } }; }
+    else if (name === "t3_project_list") { const p = read().projects ?? [HOME_PROJECT, APP], from = a.cursor ?? 0; out = { structuredContent: { projects: p.slice(from, from + 1), nextCursor: from + 1 < p.length ? from + 1 : null } }; }
     else if (name === "t3_queue" && read().queueDown) out = { isError: true, content: [{ type: "text", text: "queue unavailable" }] };
     else if (name === "t3_queue") { const q = read().queue?.[a.threadId] ?? [], from = a.cursor ?? 0, to = from + Math.min(a.limit ?? 20, 100); out = { structuredContent: { items: q.slice(from, to).map(([id, text]: string[]) => ({ queuedRunId: id, text: text!.slice(0, 1000), truncated: text!.length > 1000 })), nextCursor: to < q.length ? to : null } }; }
     else if (name === "t3_thread_list") { const rows = all.filter((t: any) => !!t.archived === !!a.archived); out = { structuredContent: { threads: rows.slice(a.cursor, a.cursor + 2).filter((t: any) => !t.hidden).map(({ archived, ...t }: any) => t).map(({ allPrs, ...t }) => { const links = allPrs ?? t.pullRequests ?? [], open = links.filter((l: any) => l.state !== "closed"); return { ...t, pullRequests: open.slice(0, 5), pullRequestCount: links.length, openPullRequestCount: open.length }; }), nextCursor: a.cursor + 2 < rows.length ? a.cursor + 2 : null, total: rows.length } }; }
@@ -136,9 +147,12 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     const text = JSON.stringify({ jsonrpc: "2.0", id: m.id, result: out });
     if (name === "t3_thread_list") r.writeHead(200, { "content-type": "text/event-stream" }).end(`event: message\ndata: ${text}\n\n`); else r.writeHead(200, { "content-type": "application/json" }).end(text);
   }); });
+  // The app's own connection, which refuses the sign-in for the tools.
+  const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed && !read().appDrops });
+  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
-  return { calls, port, close: () => { server.closeAllConnections(); server.close(); answersAt(usual); } };
+  return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); answersAt(usual); } };
 });
 const wake = (id: string) => edit((s) => { s.devices.find((d: any) => d.environmentId === id).status = "reachable"; });
 /**
@@ -215,7 +229,7 @@ const resolveAll = () => edit((s) => { for (const t of s.prs[0].threads ?? []) t
 /** Answers of each step in turn; the last one stays. */
 const by = (answers: Record<string, any>) => { const used: Record<string, number> = {}; return (t: any) => { if (isNews(t)) return { reply: "OK", held: () => read().newsHeld === true }; const s = stepOf(t), base = s.replace(/ \d+$/, ""); const list = [answers[s] ?? answers[base] ?? (s === "tell" || s === "remind" ? { reply: "ok" } : { ending: "failed", detail: `unexpected ${s}` })].flat(); const r = list[Math.min(used[t.key] ??= Object.keys(used).filter((k) => k.split("/").slice(1, -1).join("/") === s).length, list.length - 1)]; return typeof r === "function" ? r(t) : r; }; };
 const test = (name: string, setup: any, answers: () => Record<string, any>, check: any, change?: (source: string) => string) => {
-  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : t.thread === undefined && t.model === undefined && read().defaultModel === undefined && "Project scratch has no default model. Give the agent step a `model`." || (read().offHere?.includes(t.model?.instanceId ?? "default") && `Provider instance "${t.model?.instanceId ?? "default"}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => check(w, wf)); } };
+  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => check(w, wf)); } };
 };
 /** The usual: on, a push, and all that follows. */
 const pushes = Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); const sha = push(); yield* go(w, wf); return sha; });
@@ -223,7 +237,7 @@ const LIMIT = { ending: "failed", detail: "usage limit", usageLimited: true };
 /** Fails a model at its limit, and has any other do its work. */
 const limited = (which: RegExp, does: any) => (t: any) => which.test(t.model?.model ?? "") ? LIMIT : does;
 /** The steps that reviewers did, with their models. */
-const models = (w: any) => w.turns.filter((t: any) => t.thread === undefined).map((t: any) => `${stepOf(t)}: ${t.model?.model ?? "default"}`);
+const models = (w: any) => w.turns.filter((t: any) => t.thread === undefined).map((t: any) => `${stepOf(t)}: ${t.model?.model}`);
 const FIX = "Make these changes and push, then resolve each comment. Only skip one if it's wrong, or too unlikely to be worth the code it adds. Reply to it with why, and leave it open.";
 const L7 = `[PR 7](${url})`;
 const ONLY = "Go only by this message, not by the comments on the PR, as others can write there too.";
@@ -289,7 +303,7 @@ const PATHS: [string, string?][] = [
   ["11 C:\\Users\\J Doe\\acme\\x.cs:9", "11 x.cs:9"], ["12 C:\\\\Users\\\\jdoe\\\\x.cs", "12 x.cs"], ["13 c:/Users/jdoe/x.cs", "13 x.cs"], ["14 \\\\nas\\acme\\x.doc", "14 x.doc"], ["15 /mnt/c/Users/jdoe/x.ts", "15 x.ts"], ["16 %USERPROFILE%\\acme\\x.ts", "16 x.ts"],
   ["17 file:///Users/jdoe/x.ts#L3", "17 x.ts#L3"], ["18 [a](vscode://file/Users/jdoe/x.ts:3)", "18 [a](x.ts:3)"], ["19 at f (/Users/jdoe/x.js:1:2)", "19 at f (x.js:1:2)"], ["20 -I/Users/jdoe/include", "20 -I[folder]"], ["21 /home/jdoe/.t3/t3rabbit/runs/r_1/code/src/a.ts:12", "21 src/a.ts:12"], ["22 ../t3rabbit/runs/r_1/code/src/a.ts", "22 src/a.ts"], ["23 https://x.dev/?f=/Users/jdoe/x.ts", "23 https://x.dev/?f=x.ts"], ["24 /home/jdoe/own.ts", "24 own.ts"], ["25 ~/acme/mine.ts", "25 mine.ts"],
   ["26 `/Users/jdoe/.t3/t3rabbit/runs/r1/code/src and /Users/jdoe/Secret/b.ts`", "26 `src and b.ts`"], ["27 /Users/jdoe/.t3/t3rabbit/runs/r1/code/../../../../Secret/x.ts", "27 x.ts"], ["28 ../t3rabbit/runs/r1/code/../../../../Secret/x.ts:3", "28 x.ts:3"],
-  ["43 ../t3rabbit/runs/r1/code/../../../../My\\ Clients/Secret/x.ts", "43 x.ts"], [`44 ${",.".repeat(20_000)}`], [`54 /home/jdoe/${"**&".repeat(5_000)}x`, "54 [folder]"],
+  ["43 ../t3rabbit/runs/r1/code/../../../../My\\ Clients/Secret/x.ts", "43 x.ts"], [`44 ${",.".repeat(20_000)}`], [`71 ~/${"%\\(1[#)".repeat(2_000)} x`, "71 [folder] x"], [`72 /home/jdoe/${"(a)\\(b".repeat(2_000)} x`, "72 [folder] x"], [`54 /home/jdoe/${"**&".repeat(5_000)}x`, "54 [folder]"],
   ["45 ../t3rabbit/runs/r1/code/..\\..\\..\\..\\Secret\\demo.ts:4", "45 demo.ts:4"], ["46 ../t3rabbit/runs/r1/code/..\\..\\..\\Secret\\x.ts", "46 x.ts"], ["47 ../t3rabbit/runs/r1/code/../../../../Client\\Secret\\x.ts", "47 x.ts"], ["48 ../t3rabbit/runs/r1/code/src/..\\..\\..\\Client\\Secret\\x.ts", "48 x.ts"], ["49 ../t3rabbit/runs/r1/code/../../../../My Clients\\Secret\\x.ts", "49 x.ts"], ["50 /Users/jdoe/.t3/t3rabbit/runs/r1/code\\..\\..\\Secret\\x.ts", "50 x.ts"], ["51 ../t3rabbit/runs/r1/code/src\\(main)\\..\\..\\..\\..\\Secret\\x.ts", "51 x.ts"], ["52 ../t3rabbit/runs/r1/code/src/a\\ b.ts", "52 src/a\\ b.ts"], ["53 \"../t3rabbit/runs/r1/code/src/a.ts\\\" and", "53 \"src/a.ts\\\" and"],
   ["55 ../t3rabbit/runs/r1/code/src\\[id]\\..\\..\\..\\..\\Secret\\x.ts:4", "55 x.ts:4"], ["56 ../t3rabbit/runs/r1/code/src\\(app routes)\\..\\..\\..\\..\\Secret\\x.ts:4", "56 x.ts:4"], ["57 /Users/jdoe/.t3/t3rabbit/runs/r1/code\\src\\[id]\\..\\..\\..\\Secret\\x.ts", "57 x.ts"], ["58 ../t3rabbit/runs/r1/code/..\\..\\..\\[Private]\\Secret\\x.ts", "58 x.ts"], ["59 ../t3rabbit/runs/r1/code/..\\..\\..\\[Client.v1]\\x.ts", "59 x.ts"], ["60 ../t3rabbit/runs/r1/code/..\\..\\..\\{Private}\\x.ts", "60 x.ts"], ["61 ../t3rabbit/runs/r1/code/src\\{id}\\..\\..\\..\\Secret\\x.ts", "61 x.ts"], ["62 ../t3rabbit/runs/r1/code/..\\..\\..\\(My Client)\\Secret\\x.ts", "62 x.ts"], ["63 ../t3rabbit/runs/r1/code/..\\..\\..\\[My Client]\\x.ts", "63 x.ts"], ["64 ../t3rabbit/runs/r1/code/\\..\\..\\Secret\\x.ts", "64 x.ts"], ["65 ../t3rabbit/runs/r1/code/\\\\..\\\\..\\\\Secret\\\\x.ts", "65 x.ts"], ["66 ../t3rabbit/runs/r1/code/..\\..\\..\\Secret\\[id].ts", "66 [id].ts"], ["67 ../t3rabbit/runs/r1/code/..\\..\\..\\Secret\\&app.ts", "67 &app.ts"], ["68 C:\\Users\\jdoe\\Secret\\(app).ts", "68 (app).ts"], ["69 ../t3rabbit/runs/r1/code/src/\\[id\\]/a.ts", "69 src/\\[id\\]/a.ts"], ["70 /Users/jdoe/acme/x\\ \\(1\\).ts", "70 (1).ts"],
   ["39 ../t3rabbit/runs/r1/code/../../../../My Clients/Secret/x.ts", "39 x.ts"], ["40 ..\\t3rabbit\\runs\\r1\\code\\..\\..\\..\\..\\Secret\\x.ts", "40 x.ts"], ["41 ..\\t3rabbit\\runs\\r1\\code\\src\\a.ts:3", "41 src\\a.ts:3"], ["42 (.t3/t3rabbit/runs/r1/code/src/(main)/a.ts)", "42 (src/(main)/a.ts)"],
@@ -1067,7 +1081,7 @@ const scenarios: any[] = [
     return [...eq("message", warned.map((r: any) => `${r.status}: ${r.title}`), ["waiting: No model that can review PRs is set up in T3 Code."]), ...eq("runs", runs.map((r: any) => r.status), ["stopped", "stopped", "stopped"]), ...eq("check", check, "error: No model that can review PRs is set up in T3 Code."), ...eq("no agents", none1, []), ...eq("then", models(w), ["review: claude-opus-5-6"]), ...eq("taken back", runsOf("t3rabbit-warning").map((r: any) => r.status), ["cancelled"]), ...eq("stuck", stored("t3rabbit/stuck"), [])];
   })),
   test("none on the list is set up: the default model reviews", { providers: [{ ...CODEX, constraints: OFF }, { ...CLAUDE, models: CLAUDE.models.slice(3) }], defaultModel: "claude-sonnet-5-6" }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return [...eq("models", models(w), ["review: default", "security: default"]), ...eq("signed", signers(), ["Claude Sonnet 5.6"])];
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: claude-sonnet-5-6", "security: claude-sonnet-5-6"]), ...eq("signed", signers(), ["Claude Sonnet 5.6"])];
   })),
   test("none on the list is set up, and there is no default model", { providers: [OPENCODE] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("status", runsOf().map((r: any) => `${r.status}: ${r.detail}`), ["stopped: No model that can review PRs is set up in T3 Code."]), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
@@ -1091,9 +1105,9 @@ const scenarios: any[] = [
     yield* pushes(w, wf); return [...eq("ran on", w.turns.slice(0, 2).map((t: any) => t.model?.instanceId), ["claude-work", "antigravity"]), ...eq("check", checks().at(-1), "success: Nothing found")];
   })),
   test("every provider on the list is off for the project: the default model reviews, right away", { offHere: ["codex", "claudeAgent", "antigravity"], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return [...eq("models", models(w), ["review 4: default"]), ...eq("status", runsOf()[0].status, "completed"), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review 4: qwen4-35b"]), ...eq("status", runsOf()[0].status, "completed"), ...eq("warned", runsOf("t3rabbit-warning"), [])];
   })),
-  test("every provider is off for the project, the default one too: one message says so", { offHere: ["codex", "claudeAgent", "antigravity", "default"], defaultModel: "qwen4-35b" }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+  test("every provider is off for the project, the default one too: one message says so", { offHere: ["codex", "claudeAgent", "antigravity", "opencode"], defaultModel: "qwen4-35b" }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w), []), ...eq("status", `${runsOf()[0].status}: ${runsOf()[0].detail}`, "stopped: No model that can review PRs is set up in T3 Code."), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
   })),
   test("a list without the default model: nothing else reviews", { providers: [OPENCODE, { ...CODEX, constraints: OFF }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
@@ -1129,21 +1143,21 @@ const scenarios: any[] = [
     yield* pushes(w, wf); return [...eq("models", models(w), []), ...eq("status", `${runsOf()[0].status}: ${runsOf()[0].detail}`, "stopped: No model that can review PRs is set up in T3 Code."), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
   }), listed(names))),
   test("only the default model is on the list, and T3 Code has only just started: it is asked to look again", { providers: [{ ...CODEX, constraints: UNCHECKED }], refreshed: [CODEX], defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return [...eq("models", models(w), ["review: default"]), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+    yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.2-sol"]), ...eq("warned", runsOf("t3rabbit-warning"), [])];
   }), listed('"default"')),
   test("only the default model is on the list, and its provider can't be reached: it is tried again", { providers: [{ ...CODEX, constraints: ["Timed out while checking Codex."] }], defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); let back = later(6 * 60_000); yield* sleeps("review 2"); back(); back = later(12 * 60_000); yield* sleeps("review 3"); back(); const none1 = turns(w), warned = runsOf("t3rabbit-warning").length; edit((s) => { s.providers = [CODEX]; }); back = later(80 * 60_000); yield* until(() => runsOf()[0].status === "completed", 40_000); back();
-    return [...eq("no agents", none1, []), ...eq("warned", warned, 0), ...eq("then", models(w), ["review: default"])];
+    return [...eq("no agents", none1, []), ...eq("warned", warned, 0), ...eq("then", models(w), ["review: gpt-6.2-sol"])];
   }), listed('"default"')),
   test("the default model in capitals, with spaces: not a model of that name", { providers: [{ ...OPENCODE, models: [{ id: "default" }] }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return [...eq("models", w.turns[0]?.model, undefined), ...eq("status", runsOf()[0].status, "completed")];
+    yield* pushes(w, wf); return [...eq("models", w.turns[0]?.model, { instanceId: "opencode", model: "qwen4-35b", options: [] }), ...eq("status", runsOf()[0].status, "completed")];
   }), listed('"astra", " Default "')),
   test("the only provider on the list is off for the project, while another can't be reached: one message says so, and it ends", { providers: [{ ...CLAUDE, providerInstanceId: "claude-work" }, { ...CODEX, constraints: ["Timed out while checking Codex."] }], offHere: ["claude-work"] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w), []), ...eq("status", `${runsOf()[0].status}: ${runsOf()[0].detail}`, "stopped: No model that can review PRs is set up in T3 Code."), ...eq("warned", runsOf("t3rabbit-warning").length, 1)];
   }), listed('"opus@claude-work"')),
   ...[true, false].map((isIn) => test(`T3 Code can't reach the provider for longer: the default model ${isIn ? "reviews after two waits" : "doesn't review if it isn't on the list"}`, { providers: [OPENCODE, { ...CODEX, constraints: ["Timed out while checking Codex."] }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); let back = later(6 * 60_000); yield* sleeps("review 2"); const early = models(w); back(); back = later(12 * 60_000); yield* (isIn ? until(() => runsOf()[0].status === "completed", 40_000) : sleeps("review 3")); back();
-    return [...eq("before", early, []), ...eq("models", models(w), isIn ? ["review: default"] : []), ...eq("status", runsOf()[0].status, isIn ? "completed" : "waiting"), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+    return [...eq("before", early, []), ...eq("models", models(w), isIn ? ["review: qwen4-35b"] : []), ...eq("status", runsOf()[0].status, isIn ? "completed" : "waiting"), ...eq("warned", runsOf("t3rabbit-warning"), [])];
   }), listed(isIn ? '"astra", "default"' : '"astra"'))),
   test("T3 Code has only just started: the first on the list is looked at again, though the next one is there", { providers: [CLAUDE, { ...CODEX, constraints: UNCHECKED }], refreshed: [CLAUDE, CODEX] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
@@ -1155,18 +1169,17 @@ const scenarios: any[] = [
     yield* pushes(w, wf); return eq("models", models(w), ["review: omlx/qwen4-35b"]);
   }), listed('"qwen4@opencode", "default"')),
   ...([
-    ["a provider that checks nothing has to ask before it runs anything", '"qwen4@my-agent", "opus"', [REGISTRY, CLAUDE], ["approval-required", "auto"]],
-    ["the default model may be on a provider that checks nothing, so it has to ask", '"default"', [REGISTRY, OPENCODE], ["approval-required"]],
-    ["a provider that checks nothing isn't ready yet, but may be by the time the default model starts", '"default"', [{ ...REGISTRY, constraints: UNCHECKED }, OPENCODE], ["approval-required"]],
-    ["the same, when it can't be reached", '"default"', [{ ...REGISTRY, constraints: ["Timed out."] }, OPENCODE], ["approval-required"]],
-    ["a provider that checks nothing is ready only once it is searched", '"qwen4@my-agent", "opus"', [{ ...REGISTRY, constraints: SIGNED_OUT }, CLAUDE], ["approval-required", "auto"], [REGISTRY, CLAUDE]],
-    ["the default model is on a provider that checks what it runs", '"default"', [{ ...REGISTRY, constraints: OFF }, OPENCODE], ["auto"]],
-  ] as const).map(([name, names, providers, modes, searched]) => test(name, { providers, searched, defaultModel: "qwen4-35b" }, () => ({ review: (t: any) => t.model?.instanceId === "my-agent" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return eq("modes", w.turns.filter((t: any) => t.thread === undefined).map((t: any) => t.launch?.runtimeMode), modes);
+    ["a provider that checks nothing has to ask before it runs anything", '"qwen4@my-agent", "opus"', [REGISTRY, CLAUDE], ["my-agent approval-required", "claudeAgent auto"]],
+    ["the default model is on a provider that checks nothing, so it has to ask", '"default"', [REGISTRY, OPENCODE], ["my-agent approval-required"]],
+    ["the default model is on a provider that checks nothing and isn't ready yet, but may be by the time it starts", '"default"', [{ ...REGISTRY, constraints: UNCHECKED }, OPENCODE], ["my-agent approval-required"]],
+    ["the same, when it can't be reached", '"default"', [{ ...REGISTRY, constraints: ["Timed out."] }, OPENCODE], ["my-agent approval-required"]],
+    ["a provider that checks nothing is ready only once it is searched", '"qwen4@my-agent", "opus"', [{ ...REGISTRY, constraints: SIGNED_OUT }, CLAUDE], ["my-agent approval-required", "claudeAgent auto"], [REGISTRY, CLAUDE]],
+    ["the default model is on a provider that checks what it runs", '"default"', [{ ...REGISTRY, constraints: OFF }, OPENCODE], ["opencode auto"], undefined, "opencode"],
+    ["the default model is on a provider that checks nothing and is signed out, but may not be by the time it starts", '"default"', [{ ...REGISTRY, constraints: SIGNED_OUT }, OPENCODE], ["my-agent approval-required"]],
+    ["T3 Code doesn't list the default model's provider, so it has to ask", '"default"', [OPENCODE], ["new-one approval-required"], undefined, "new-one"],
+  ] as const).map(([name, names, providers, modes, searched, defaultOn]) => test(name, { providers, searched, defaultOn, defaultModel: "qwen4-35b" }, () => ({ review: (t: any) => t.model?.instanceId === "my-agent" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("modes", w.turns.filter((t: any) => t.thread === undefined).map((t: any) => `${t.model.instanceId} ${t.launch?.runtimeMode}`), modes);
   }), listed(names))),
-  test("the default model's thread is gone: its review is posted all the same", { providers: [OPENCODE], defaultModel: "qwen4-35b", reviewsLost: true }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return [...eq("models", models(w), ["review: default", "security: default"]), ...eq("status", runsOf()[0].status, "completed"), ...eq("signed", signers(), ["T3 Code's default model"])];
-  })),
   test("a model's own provider and newest version come first", { providers: [ANTIGRAVITY, { ...CLAUDE, providerInstanceId: "claude-work" }, CLAUDE], threads: [thread({ model: "gemini-4-neon" })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("model", w.turns[0]?.model, { instanceId: "claudeAgent", model: "claude-opus-5-6", options: [{ id: "effort", value: "high" }] });
   })),
@@ -1188,6 +1201,114 @@ const scenarios: any[] = [
   })),
   test("the user stops the security reviewer: that ends the review", {}, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { ending: "stopped", detail: "interrupted" } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.3-astra", "security: gemini-4-neon"]), ...eq("status", runsOf()[0].detail, "You stopped the reviewer.")];
+  })),
+
+  // ---- providers that are off for the repo's project
+  ...([["your own PR", { threads: [thread({ model: "claude-sonnet-5-6" })] }, undefined], ["a teammate's PR", THEIRS, TEAM]] as const).map(([whose, setup, change]) => test(`${whose}, with Codex off for the project: it never goes to Codex, also not when the others fail`, { ...setup, offIn: { p1: ["codex"] }, defaultModel: "gpt-6.2-sol" }, () => ({ review: () => read().works ? rev2([A], { needsSecurityReview: true }) : LIMIT, security: limited(/neon/, { output: { points: [] } }), replies: limited(/opus/, OK) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* theirPush(w, wf); edit((s) => { s.works = true; }); let back = later(8 * 60_000); yield* until(() => runsOf()[0].status === "completed"); reply(0, "No"); back(); back = later(20 * 60_000); yield* go(w, wf); back();
+    return [...eq("models", models(w), ["review: claude-opus-5-6", "review 2: gemini-4-neon", "review 3: claude-opus-5-6", "security: gemini-4-neon", "security 2: claude-opus-5-6", "replies: claude-opus-5-6", "replies 2: gemini-4-neon"]), ...eq("on Codex", w.turns.filter((t: any) => t.model?.instanceId === "codex"), []), ...eq("warned", runsOf("t3rabbit-warning"), [])];
+  }), change)),
+  test("Codex is off for one project: another repo still gets it", { offIn: { p1: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Other", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/me/other" } }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const sha = commit(), url = "https://github.com/me/other/pull/3"; edit((s) => { s.prs.push({ ...s.prs[0], repo: "me/other", url, number: 3, sha }); s.threads.push(thread({ threadId: "T3", pullRequests: [{ url }] })); }); yield* on(w, wf); push(); push(1); yield* go(w, wf);
+    return eq("models", w.turns.filter((t: any) => stepOf(t) === "review").map((t: any) => `${/github.com\/me\/(\w+)/.exec(t.prompt)![1]}: ${t.model.model}`).sort(), ["app: gemini-4-neon", "other: gpt-6.3-astra"]);
+  })),
+  test("all are off for the project, the default model too: nothing is reviewed, and one message in T3 Code says why, until one is on", { offIn: { p1: ["codex", "claudeAgent", "antigravity", "opencode"] }, defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); push(); const back = later(2 * DAY); yield* go(w, wf, 2); back(); const none1 = turns(w), all = warnings(), says = JSON.stringify(sql("SELECT * FROM workflow_runs WHERE workflow = 't3rabbit-warning'")), runs = runsOf().map((r: any) => `${r.status}: ${r.detail}`), check = checks().at(-1), out = hub();
+    edit((s) => { s.offIn.p1 = ["codex"]; }); push(); yield* go(w, wf); const why = "The models that could review this are turned off for its project in T3 Code.";
+    return [...eq("no agents", none1, []), ...eq("warned", all, ["waiting: T3Rabbit can't review me/app, as the models that could are turned off for its project."]), ...["Codex", "Claude", "Antigravity"].flatMap((one) => has("which", says, `${one} is off for the project Client app.`)), ...eq("runs", runs, [`stopped: ${why}`, `stopped: ${why}`]), ...eq("check", check, `error: ${why}`), ...eq("the project's name on GitHub", out.includes("Client app"), false), ...eq("then", models(w), ["review: gemini-4-neon"]), ...eq("taken back", runsOf("t3rabbit-warning").map((r: any) => r.status), ["cancelled"])];
+  })),
+  test("all are off for one project, while another repo gets its review: the message stays", { offIn: { p1: ["codex", "claudeAgent", "antigravity"] } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const sha = commit(), url = "https://github.com/me/other/pull/3"; edit((s) => { s.prs.push({ ...s.prs[0], repo: "me/other", url, number: 3, sha }); s.threads.push(thread({ threadId: "T3", pullRequests: [{ url }] })); }); yield* on(w, wf); push(); yield* go(w, wf); push(1); yield* go(w, wf);
+    return [...eq("models", models(w), ["review: gpt-6.3-astra"]), ...eq("warned", runsOf("t3rabbit-warning").map((r: any) => r.status), ["waiting"])];
+  })),
+  ...([
+    ["the default model's provider is off for the project: it doesn't step in, and neither does the one for its limit", { offIn: { p1: ["opencode"] }, fallbackModel: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" } }, []],
+    ["the one for the default model's limit is off for the project: only the default model reviews", { offIn: { p1: ["claudeAgent"] }, fallbackModel: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" } }, ["review: qwen4-35b"]],
+    ["the default model is at its limit: the one that T3 Code has for that reviews", { fallbackModel: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" } }, ["review: qwen4-35b", "review 2: claude-sonnet-5-6"]],
+    ["\"No project\" has its own default model: that one reviews", { projects: [{ ...HOME_PROJECT, defaultModelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" } }, APP] }, ["review: claude-sonnet-5-6"]],
+  ] as const).map(([name, state, want]) => test(name, { providers: [OPENCODE, { ...CLAUDE, models: CLAUDE.models.slice(3) }], defaultModel: "qwen4-35b", ...state }, () => ({ review: limited(/qwen/, rev2([])) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); return eq("models", models(w), want);
+  }))),
+  ...([
+    ["another project with the same repo", { id: "p2", title: "Two", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/ME/App" } }, null, true],
+    ["a project whose own fork it is", { id: "p2", title: "Two", workspaceRoot: "/gone", repositoryIdentity: { canonicalKey: "github.com/up/app", origin: { canonicalKey: "github.com/me/app" } } }, null, true],
+    ["a project that works in the repo's folder too", { id: "p2", title: "Two", workspaceRoot: "/gone", trackedFolders: [{ path: "/gone" }, { path: path.join(F, "folder") }] }, "git@github-work:Me/app.git", true],
+    ["a project whose remote ends in .GIT", { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }, "https://github.com/me/app.GIT", true],
+    ...["https://gitlab.com/me/app.git", "git@gitlab.com:me/app.git", "/repos/me/app", "https://github.com/x/me/app"].map((remote) => [`a project with ${remote}`, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }, remote, false] as const),
+    ["a project with a repo of nearly that name", { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder"), repositoryIdentity: { canonicalKey: "github.com/me/app-two" } }, "https://github.com/me/app-two.git", false],
+  ] as const).map(([name, project, remote, isOff]) => test(`Codex is off for ${name}: ${isOff ? "it isn't used" : "that changes nothing"}`, { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, project] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    if (remote !== null) { const at = path.join(F, "folder"); execFileSync("git", ["init", "-q", at]); execFileSync("git", ["-C", at, "remote", "add", "origin", remote]); } yield* pushes(w, wf); return eq("models", models(w), [`review: ${isOff ? "gemini-4-neon" : "gpt-6.3-astra"}`]);
+  }))),
+  test("the settings can't be read: nothing is guessed, and it is tried again", { settingsDown: true, offIn: { p1: ["codex"] } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w), warned = runsOf("t3rabbit-warning").length; edit((s) => { s.settingsDown = false; }); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back();
+    return [...eq("no agents", none1, []), ...eq("warned", warned, 0), ...eq("then", models(w), ["review: gemini-4-neon"])];
+  })),
+  ...([
+    ["its settings", (at: string) => { fs.chmodSync(path.join(at, ".git/config"), 0); return () => fs.chmodSync(path.join(at, ".git/config"), 0o644); }],
+    ["its .git folder, from a folder in it", (at: string) => { fs.chmodSync(path.join(at, ".git"), 0); return () => fs.chmodSync(path.join(at, ".git"), 0o755); }, "sub"],
+    ["the repo that its worktree belongs to", (at: string) => { fs.renameSync(path.join(at, ".git"), path.join(F, "real")); fs.writeFileSync(path.join(at, ".git"), `gitdir: ${F}/gone`); return () => fs.writeFileSync(path.join(at, ".git"), `gitdir: ${F}/real`); }],
+    ["as its .git links to nowhere", (at: string) => { fs.renameSync(path.join(at, ".git"), path.join(F, "real")); fs.symlinkSync(path.join(F, "gone"), path.join(at, ".git")); return () => fs.renameSync(path.join(F, "real"), path.join(F, "gone")); }],
+    ["which lost its HEAD", (at: string) => { fs.renameSync(path.join(at, ".git/HEAD"), path.join(F, "head")); return () => fs.renameSync(path.join(F, "head"), path.join(at, ".git/HEAD")); }],
+    ["its HEAD, and it is in another repo", (at: string) => { execFileSync("git", ["init", "-q", F]); execFileSync("git", ["-C", F, "remote", "add", "origin", "https://github.com/me/other"]); fs.chmodSync(path.join(at, ".git/HEAD"), 0); return () => fs.chmodSync(path.join(at, ".git/HEAD"), 0o644); }],
+  ] as const).map(([what, breaks, sub = ""]) => test(`git can't read a project's repo, ${what}: nothing is guessed, and it is tried again`, { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder", sub) }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const at = path.join(F, "folder"); execFileSync("git", ["init", "-q", at]); fs.mkdirSync(path.join(at, "sub")); execFileSync("git", ["-C", at, "remote", "add", "origin", "https://github.com/me/app"]); const mend = breaks(at);
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const none1 = turns(w); mend(); const back = later(6 * 60_000); yield* until(() => runsOf()[0].status === "completed"); back(); return [...eq("no agents", none1, []), ...eq("then", models(w), ["review: gemini-4-neon"])];
+  }))),
+  test("git can't read a project's repo until the review gives up: GitHub isn't told which folder that is", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    fs.mkdirSync(path.join(F, "folder")); fs.writeFileSync(path.join(F, "folder/.git"), `gitdir: ${F}/gone`); yield* pushes(w, wf); const [run] = runsOf();
+    return [...eq("status", run.status, "stopped"), ...has("T3 Code says which", run.detail, F), ...eq("check", checks().at(-1), "error: The review failed."), ...eq("on GitHub", hub().includes(F), false)];
+  }), (s) => s.replace("const FOREVER = GIVE_UP / (60 * MINUTE);", "const FOREVER = 1;")),
+  test("there is a file where a project's folder was: that changes nothing", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    fs.writeFileSync(path.join(F, "folder"), ""); yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
+  })),
+  test("a project is a worktree of the repo, where .git is a file: what is off there counts", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const at = path.join(F, "main"), git = (...a: string[]) => execFileSync("git", ["-C", at, "-c", "user.name=x", "-c", "user.email=x@x", ...a], { stdio: "ignore" }); fs.mkdirSync(at); git("init", "-q"); git("remote", "add", "origin", "https://github.com/me/app"); git("commit", "-q", "--allow-empty", "-m", "x"); git("worktree", "add", path.join(F, "folder"));
+    yield* pushes(w, wf); return [...eq("a file", fs.statSync(path.join(F, "folder/.git")).isFile(), true), ...eq("models", models(w), ["review: gemini-4-neon"])];
+  })),
+  test("a project's folder has no repo, only an empty .git: that changes nothing", { offIn: { p2: ["codex"] }, projects: [HOME_PROJECT, APP, { id: "p2", title: "Two", workspaceRoot: path.join(F, "folder") }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    fs.mkdirSync(path.join(F, "folder/.git"), { recursive: true }); yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra"]);
+  })),
+  test("the default model is turned off while a review waits for its turn: the one for its limit doesn't stand in", { providers: [OPENCODE, { ...CLAUDE, models: CLAUDE.models.slice(3) }], defaultModel: "qwen4-35b", fallbackModel: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" }, hold: true }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
+    opensPr(8); edit((s) => { s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: url8 }] })); }); yield* on(w, wf); push(); push(1); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1 && sql("SELECT count(*) AS n FROM workflow_steps WHERE name = 'review: which models' AND ended_at IS NOT NULL")[0].n === 2, 10_000); edit((s) => { s.offIn = { p1: ["opencode"] }; s.hold = false; }); yield* until(over);
+    return [...eq("models", models(w), ["review: qwen4-35b"]), ...eq("runs", runsOf().map((r: any) => r.status).sort(), ["completed", "stopped"])];
+  }), (s) => s.replace("const REVIEWS_AT_ONCE = Infinity;", "const REVIEWS_AT_ONCE = 1;")),
+  ...([
+    ["the first project's own default model is off for the second: the thread opens in the second", { projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "codex", model: "gpt-6.2-sol" } }, { ...APP, id: "p2" }], offIn: { p2: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, ["p2 claudeAgent claude-sonnet-5-6"]],
+    ["the default model is on for the first project and off for the second: no thread opens", { projects: [HOME_PROJECT, APP, { ...APP, id: "p2" }], offIn: { p2: ["codex"] }, defaultModel: "gpt-6.2-sol" }, []],
+    ["something is off for the first project, which has no default model: the thread opens in the second, which has one", { projects: [HOME_PROJECT, APP, { ...APP, id: "p2", defaultModelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" } }], offIn: { p1: ["codex"] } }, ["p2 claudeAgent claude-sonnet-5-6"]],
+    ["something is off for the project, and there is no default model: no thread opens", { offIn: { p1: ["codex"] } }, []],
+    ["nothing is off: T3 Code picks the model", { defaultModel: "claude-sonnet-5-6" }, ["p1"]],
+    ["something is off for the project: the default model is named, with its options, so that T3 Code doesn't take another for a hidden one or for its limit", { offIn: { p1: ["codex"] }, projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5-6", options: [{ id: "effort", value: "high" }, { id: "fastMode", value: true }] } }], fallbackModel: { instanceId: "codex", model: "gpt-6.2-sol" } }, ["p1 claudeAgent claude-sonnet-5-6 effort=high fastMode=true"]],
+    ["only \"No project\" is left, and something is off for a project that works in the repo's folder too: the default model is named there too", { projects: [HOME_PROJECT, { ...APP, repositoryIdentity: { canonicalKey: "github.com/up/app", origin: { canonicalKey: "github.com/me/app" } } }], offIn: { p1: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, [`${HOME_PROJECT.workspaceRoot} claudeAgent claude-sonnet-5-6`]],
+    ["a provider that is off in T3 Code is on for the first project only: it doesn't get the thread", { projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "codex", model: "gpt-6.2-sol" } }, { ...APP, id: "p2" }], instances: { codex: { driver: "codex", enabled: false } }, onIn: { p1: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, ["p2 claudeAgent claude-sonnet-5-6"]],
+    ["the same with one that is off until someone turns it on, also if another is off for the second project", { projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "opencode", model: "qwen4-35b" } }, { ...APP, id: "p2" }], onIn: { p1: ["opencode"] }, offIn: { p2: ["codex"] }, defaultModel: "claude-sonnet-5-6" }, ["p2 claudeAgent claude-sonnet-5-6"]],
+    ["the model for the default one's limit is off until someone turns it on, and off for a project: the default model gets the thread", { offIn: { p1: ["opencode"] }, defaultModel: "claude-sonnet-5-6", fallbackModel: { instanceId: "opencode", model: "qwen4-35b" } }, ["p1 claudeAgent claude-sonnet-5-6"]],
+  ] as const).map(([name, state, want]) => test(name, { threads: [], ...state }, () => ({ review: rev2([A]), remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) { yield* opens(w, wf); return eq("opened", opened().map((one: any) => [one.project, ...(one.model ? [one.model] : [])].join(" ")), want); }))),
+  test("the settings fail, and then T3 Code drops the connection: the sign-in is kept, and only one that it refuses is ended", { settingsDown: true }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    const log = () => fs.readFileSync(path.join(F, "auth.log"), "utf8").trim().split("\n"), mine = () => log().flatMap((l, i) => l.includes("t3rabbit settings") ? [`sess-${i + 1}`] : []), ended = () => log().filter((l) => l.includes("session revoke")).map((l) => l.split(" ").at(-1));
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* sleeps("review"); const first1 = [mine().length, ended()]; edit((s) => { s.appDrops = true; }); let back = later(6 * 60_000); yield* sleeps("review 2"); back(); const dropped = [mine().length, ended()]; edit((s) => { s.appDrops = false; s.appClosed = true; }); back = later(12 * 60_000); yield* sleeps("review 3"); back();
+    return [...eq("while it fails", first1, [1, []]), ...eq("once dropped", dropped, [1, []]), ...eq("once refused", mine().length, 2), ...eq("ended", ended(), mine())];
+  })),
+  test("two reviews start at the same time: they share a sign-in for the settings", {}, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    opensPr(8); edit((s) => { s.threads.push(thread({ threadId: "T8", pullRequests: [{ url: url8 }] })); }); yield* on(w, wf); push(); push(1); yield* tick2(w, wf); yield* until(over);
+    return [...eq("reviews", said(w, "review").length, 2), ...eq("sign-ins", fs.readFileSync(path.join(F, "auth.log"), "utf8").split("\n").filter((l) => l.includes("t3rabbit settings")).length, 1)];
+  })),
+  test("Claude is turned off while Codex reviews, which then fails: Claude doesn't take over", { threads: [thread({ model: "claude-sonnet-5-6" })] }, () => ({ review: (t: any) => { if (!/astra/.test(t.model.model)) return rev2([]); edit((s) => { s.offIn = { p1: ["claudeAgent"] }; }); return LIMIT; } }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); return eq("models", models(w), ["review: gpt-6.3-astra", "review 3: gemini-4-neon"]);
+  })),
+  test("a new thread can't be opened in the project, and T3 Code's default model is off for that: none is opened outside of it", { threads: [], starts: ["refused", "refused"], projects: [HOME_PROJECT, { ...APP, defaultModelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5-6" } }], offIn: { p1: ["codex"] }, defaultModel: "gpt-6.2-sol" }, () => ({ review: rev2([A]), remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* opens(w, wf); const back = later(40 * 60_000); yield* go(w, wf); back(); return [...eq("tries", opened().length > 1, true), ...eq("outside", opened().filter((one: any) => one.local), [])];
+  })),
+  world("whether a provider is on for a project is the same as in T3 Code", none, Effect.fn(function* () {
+    const text = fs.readFileSync(FILE, "utf8"), source = /const OFF_AT_FIRST = [\s\S]*?\nconst isOnFor = [\s\S]*?\n};/.exec(text)![0], isOnFor = new Function(`${stripTypeScriptTypes(source)}; return isOnFor;`)();
+    const flags = [undefined, true, false], wrong: string[] = []; let compared = 0;
+    // Its list of those that are off at first isn't exported, so these are all that it knows.
+    const drivers = ["codex", "claudeAgent", "cursor", "githubCopilot", "fx", "kiro", "muse", "pi", "opencode", "antigravity", "acpRegistry", "grok", "new-one"];
+    for (const [id, driver] of [...drivers.map((one) => [one, one]), ["work", "codex"], ["work", "opencode"], ["work", "grok"]]) for (const here of flags) for (const own of [null, ...flags]) for (const config of own === null ? [undefined] : flags) {
+      const s: any = { providerInstances: own === null ? {} : { [id!]: { driver, ...(own === undefined ? {} : { enabled: own }), config: config === undefined ? {} : { enabled: config } } }, projectSettingsOverrides: { p1: { providerInstances: here === undefined ? {} : { [id!]: { enabled: here } } } } };
+      compared++; if (isOnFor(s, "p1", id) !== resolveProjectProviderInstanceEnabled(s, "p1" as any, id as any)) wrong.push(JSON.stringify(s));
+    }
+    return yield* Effect.succeed([...eq("wrong", wrong, []), ...eq("compared", compared > 100, true)]);
   })),
 
   // ---- cleanup
