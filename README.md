@@ -15,13 +15,14 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 4. The T3 Code thread that wrote the PR gets a message with the findings. Its agent fixes them, or replies with why not.
 5. The next push gets reviewed too, and T3Rabbit resolves what is fixed.
 
-- **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you.
+- **One comment shows how the PR stands:** It says what is still open, what needs your decision and how much is fixed. T3Rabbit posts it with the first review, also when nothing is found, and edits it from then on. The "T3Rabbit" check and the message to your agent have the same counts, in the same words.
+- **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you. The PR's comment, the check and the next message say "needs your decision" until you resolve the comment, or reply what you want.
 - **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
 - **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
 - **Any other PR:** It gets one review each time you [ask for it](#asking-for-a-review).
 - **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
-- **Security:** A PR gets a security review too if a reviewer says it needs one, or [always](#security-reviews) if you want. On a public repo, security problems only go to your thread. So does word of a security review that failed.
+- **Security:** A PR gets a security review too if a reviewer says it needs one, or [always](#security-reviews) if you want. On a public repo, security problems only go to your thread, and neither the check nor any comment counts them. So there it says "no open comments" instead of "nothing left to fix". Word of a security review that failed only goes to your thread too.
 - **What others write:** Only comments by you and whoever opened the PR count, without what they quote from others. The message to your agent has all it needs, and tells it not to go by the comments on the PR.
 - **Paths:** No path of anyone's computer goes on GitHub or to your threads. A file in the PR has its path in the repo, and of any other file only the name stays. What the PR's own code has can stay, if it isn't in someone's home folder.
 
@@ -87,7 +88,7 @@ If I ask for a review by T3Rabbit, run this for the PR, and then end your turn. 
 Only fill in the owner, the repo and the number, and never paste the link itself. If one of them has anything but letters, digits, `-`, `_` and `.`, don't run it, and tell me.
 ```
 
-**On GitHub.** Comment `t3rabbit review` on the PR. The comment has to say just that. It doesn't count if it was edited, or if it is a quote. What was found goes to the thread that has the PR, or to a new one, or is on the PR if someone else opened it. If a review of someone else's PR found nothing, the check on it says so, or a comment where you can't set checks.
+**On GitHub.** Comment `t3rabbit review` on the PR. The comment has to say just that. It doesn't count if it was edited, or if it is a quote. What was found goes to the thread that has the PR, or to a new one, or is on the PR if someone else opened it. T3Rabbit's one comment on the PR says how it went, also if nothing was found. On someone else's PR that only gets reviews when you ask, it doesn't show that a comment was resolved until the next review.
 
 - **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `REVIEW` leaves out.
 - **Who can ask:** You can on any PR. People in `full` for a repo in [`ALSO_REVIEW`](#other-peoples-prs) can with a comment, on any PR in that repo, unless `REVIEW` leaves the repo out. The same comment from anyone else does nothing.
@@ -161,7 +162,7 @@ The order in `REVIEWERS` stays, and those that can't be used are left out. If no
 - It has no thread in T3 Code. You see it under Workflows, and what it found where you always do.
 - Nothing is remembered or forgotten from these PRs, as those rules count for all later reviews of the repo.
 - No agent gets the findings until you say so, as an agent can run commands and push, and only the reviewer is limited. T3 Code asks you, and shows all that the agent would get. If you say yes, it goes to the thread that has the PR, or to a new one. That agent is told not to run what is in the PR, but nothing else stops it. If you say no, or don't answer for 7 days, none gets it. A newer push takes the question back, and you are asked again if it would go to another thread than you said yes to.
-- If nothing was found, the message goes to the thread without a question, or to a new one. It has only T3Rabbit's own words in it, and nothing from the PR, such as its title.
+- If nothing was found, and nothing is left for you to decide, the message goes to the thread without a question, or to a new one. It has only T3Rabbit's own words in it, and nothing from the PR, such as its title.
 
 > [!IMPORTANT]
 > A review is never an approval, and the check only says that a review is done. Don't let anything merge PRs just because the check is green. A PR can talk a reviewer into finding nothing.
@@ -212,7 +213,7 @@ const SECURITY_REVIEWERS = {
 };
 ```
 
-If it can't run just then, you get the rest of the review. The check on the PR stays pending until the security review is done, and T3Rabbit tries it until it works. If you stop it, the check shows an error until the next push gets one. Replies alone don't get one.
+If it can't run just then, you get the rest of the review. The check stays pending until the security review is done, and the PR's comment says that it is still to come. T3Rabbit tries it until it works. If you stop it, both say that the commit got none, until the next push gets one. Replies alone don't get one.
 
 #### Who sees your code
 
