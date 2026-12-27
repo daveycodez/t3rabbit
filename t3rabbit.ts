@@ -2077,21 +2077,25 @@ const showOwed = Effect.fn(function* (pr: Pr) {
  * Says why a commit gets no review, or no more of it: on the commit, and in the PR's comment if that goes by this commit or
  * `run`. A security review that comes after the rest may not have got as far as to put itself there. It is still owed then,
  * the check waits for it, or only its result is noted. If the comment goes by nothing yet, it goes by this from then on,
- * unless the opener gets no reviews any more.
+ * unless the opener gets no reviews any more. So does a review of a push that wasn't to be posted, on a commit that had one.
  */
-const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, why: string, run?: string) {
+const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, reason: string, run?: string) {
   let isIts = false;
+  let why = reason;
   yield* setStatus(pr.url, (last, { owed, reviewed, secured, pending = [] }) => {
-    if (run !== undefined && pr.of === "security" && last?.sha !== pr.sha && ![CANT_RUN, OFF_LIST].includes(why) && !comesBack(why, owed?.sha === pr.sha) && pending.some(({ sha }) => sha === pr.sha)) {
+    const isOwed = owed?.sha === pr.sha;
+    // Its result is noted already then, so there is no other one once the PR is back as it was.
+    if (run !== undefined && pr.of === "security" && !isOwed && [CLOSED, MOVED].includes(reason)) why = CANCELLED;
+    if (run !== undefined && pr.of === "security" && last?.sha !== pr.sha && ![CANT_RUN, OFF_LIST].includes(why) && !(isOwed && comesBack(why, isOwed)) && pending.some(({ sha }) => sha === pr.sha)) {
       isIts = true;
       return { run, sha: pr.sha, is: "ended", why, endedBy: run, by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate, id: last?.id, posting: last?.posting };
     }
-    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && ([owed?.sha, secured?.sha].includes(pr.sha) || isPending(last) || why === NOT_POSTED)))));
+    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || pr.of === "push" || (pr.of === "security" && (isOwed || secured?.sha === pr.sha || isPending(last) || why === NOT_POSTED)))));
     // What it said first is why. That it can't run just now is no end yet.
     const isSaid = last?.is === "ended" && run !== undefined && last.endedBy === run && last.why !== CANT_RUN;
     if (!isIts || isSaid) return last;
     // A closed PR can be opened again, and only the security review is still to come. So that goes by how the PR is then.
-    const isOpenEnd = why === CLOSED && owed?.sha === pr.sha && reviewed?.sha === pr.sha;
+    const isOpenEnd = why === CLOSED && isOwed && reviewed?.sha === pr.sha;
     return { ...last!, sha: pr.sha, ...(isOpenEnd ? { is: "reviewed", why: undefined, endedBy: undefined } : { is: "ended", why, endedBy: run }) };
   });
   yield* isIts ? showStatus(pr) : endCheck(pr, why);
@@ -3472,6 +3476,7 @@ const NOT_SECURED = "This commit got no security review. The next push gets one.
 const NOT_REVIEWED = "This commit got no review. The next push gets one.";
 /** What the check says if a review waits to be tried again. */
 const CANT_RUN = "The review can't run just now. It is tried again.";
+const CANCELLED = "The review was cancelled.";
 /** What the check says as long as a security review is owed. */
 const STILL_OWED = "The security review is still to come";
 
@@ -3558,7 +3563,7 @@ const review = workflow(
         if (end.outcome === "completed" && pr.reviewer === "full") yield* note(pr.url, ({ unsure: _, ...state }) => state);
         if (end.outcome === "completed" || end.reason === LATER) return;
         // It never got to say how it went. One of a commit that is replaced says so on that one.
-        const why = REASONS.find((reason) => reason === end.reason) ?? (end.outcome === "cancelled" ? "The review was cancelled." : "The review failed.");
+        const why = REASONS.find((reason) => reason === end.reason) ?? (end.outcome === "cancelled" ? CANCELLED : "The review failed.");
         // One that only reads what a thread said has no check, and the commit may have one of a review before it.
         if (pr.shows || pr.of !== "replies") yield* showEnd(pr, why, end.id);
         // The PR may come back to this commit, or be opened again. If something changed, the next look starts another one.
