@@ -59,6 +59,7 @@ They are at the top of `t3rabbit.ts`.
 |---|---|---|
 | `REVIEW` | Repos whose PRs get reviewed | All |
 | `ALSO_REVIEW` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
+| `READ_ONLY_A_DAY` | How many reviews and answers one PR gets in 24 hours from the [`readOnly` reviewer](#the-reviewer-that-can-only-read) | 10 |
 | `POST_ON_MY_REPOS` | Comment on repos you're an admin of | All |
 | `POST_ON_TEAM_REPOS` | Comment on repos you can push to | None |
 | `POST_ON_OTHER_REPOS` | Comment on any other repo | None |
@@ -84,12 +85,12 @@ const ALSO_REVIEW = {
 | Reviewer | What it can do |
 |---|---|
 | `full` | Run commands and tests, the same as on your own PRs |
-| `readOnly` | Only read the files of the PR. [Not there yet](https://github.com/daveycodez/t3rabbit/issues/14), so these PRs get no review for now |
+| `readOnly` | Only [read the files](#the-reviewer-that-can-only-read) of the PR |
 
 > [!WARNING]
 > `full` lets the reviewer run commands on your computer while it reads what is in the PR. On a public repo, only name people you trust. `readOnly` is meant for `"*"`, and for Dependabot, whose PRs have release notes written by others.
 
-- It goes by who opened the PR. Whoever can push to its branch can also change what the reviewer reads and runs, such as others who can push to the repo. `"!name"` doesn't stop that.
+- It goes by who opened the PR, and then by who pushed to it. Once someone who isn't in `full` pushes to a PR, it gets the `readOnly` reviewer, [also if it's your own](#the-reviewer-that-can-only-read).
 - `"team"` is everyone who can push to the repo. GitHub only says who can on repos you can push to yourself. If GitHub can't say, they aren't on the team.
 - `"octocat"` is the person with that GitHub username. A bot needs `[bot]` after its name, such as `"dependabot[bot]"`, as somebody else could take the name without it.
 - `"!name"` leaves someone out, and the last one that matches counts. The same goes for the repos. Who is in both lists gets `full`.
@@ -102,6 +103,35 @@ As comments are all that people get, their PRs are only reviewed in repos where 
 **Bots** don't fix anything, so their PRs go to a thread, like your own PRs without one.
 
 PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `REVIEWS_AT_ONCE`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
+
+#### The reviewer that can only read
+
+Anyone can write something in a PR that tells the reviewer to do things. So on these PRs it can't do any:
+
+- It can read and search the files of the PR. It can't run commands that change anything, go online, use your sign-ins, or open any other file on your computer. The tools it runs with don't let it, whatever the PR says.
+- It doesn't go by the PR's own `CLAUDE.md`, `AGENTS.md` or `.claude/`, nor by yours.
+- Tokens, email addresses and your computer's name are taken out of what it says before that goes anywhere, unless the PR itself has them. So are orders to bots, such as `@dependabot merge`. This finds the usual kinds of tokens, not every secret there is. What keeps your files safe is that it can't open them.
+
+**When a PR gets it.** When the person who opened it is only in `readOnly`, or when someone who isn't in `full` has pushed to it since the last full review. That goes for your own PRs too, and for all later pushes to that PR, as what they pushed is still in there. T3Rabbit goes by who GitHub says pushed, not by the names on the commits. If GitHub can't say, the PR gets this reviewer. That is so for some old branches, and for forks that are private or gone. A bot that pushes to your PRs, such as one that formats code, counts too, so put it in `full` if you trust it.
+
+**Which models.**
+
+| Provider | Used for these PRs |
+|---|---|
+| Claude | Yes |
+| Codex | On a Mac. Before each review, T3Rabbit checks that the sandbox holds. On Linux that was never tried, so it isn't used there |
+| Antigravity and all others | No, as nothing was found that limits them enough |
+
+The order in `REVIEWERS` stays, and those that can't be used are left out. If none is left, there is no review, and T3 Code says so. A provider that has environment variables of its own in T3 Code isn't used either. For Codex, its sign-in has to be in `~/.codex/auth.json`, where it is by default.
+
+**How it differs.**
+
+- It waits until nobody has pushed for 5 minutes. One PR gets at most `READ_ONLY_A_DAY` reviews and answers in 24 hours, and then waits.
+- It has no thread in T3 Code. You see it under Workflows, and what it found where you always do.
+- Your agent gets the findings as always, and is told not to run what is in the PR.
+
+> [!IMPORTANT]
+> A review is never an approval, and the check only says that a review is done. Don't let anything merge PRs just because the check is green. A PR can talk a reviewer into finding nothing.
 
 ### Reviewers
 
@@ -183,7 +213,7 @@ const REVIEW = ["auth-ts/*"];
 
 ## Tests
 
-They run against T3 Code's real workflow engine, with GitHub and the agents faked. You need a T3 Code checkout beside this repo with its packages installed, or its path in `T3CODE`.
+They run against T3 Code's real workflow engine, with GitHub and the agents faked. You need a T3 Code checkout beside this repo with its packages installed, or its path in `T3CODE`. Those for the `readOnly` reviewer need a Mac, as Codex only does these reviews there.
 
 ```sh
 tests/run.sh              # everything

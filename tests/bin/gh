@@ -22,9 +22,11 @@ const shown = (body) => { const safe = (x) => x.replace(/&/g, "&amp;").replace(/
 const now = () => new Date(Date.now() + (s.ahead ?? 0)).toISOString(), id = (p) => `${p}_${s.n = (s.n ?? 0) + 1}`;
 const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origin"), ...x], { encoding: "utf8" });
 const has = (p, file, line) => { const d = git("diff", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
+/** The branch a PR comes from, on a repo of its own if it has a `fork`. */
+const head = (p) => ({ headRefName: p.branch ?? `pr/${p.number}`, headRepository: p.fork === null ? null : { nameWithOwner: p.fork ?? p.repo } });
 if (v.query?.includes("state headRefOid baseRefName")) {
   const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
-  say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
+  say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, ...head(p), baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("drafts") ? "reviews" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
@@ -35,8 +37,9 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   // A PR is the user's own unless it says who opened it with `by`: null is a deleted account, and one with [bot] is a bot.
   const open = s.prs.filter((p) => p.state === "OPEN"), isMine = (p) => p.by === undefined, repos = [...new Set([...s.prs.map((p) => p.repo), ...(s.repos ?? [])])].filter((r) => !s.lost?.includes(r)), first = (repo) => s.prs.find((p) => p.repo === repo) ?? {};
   const list = (all) => { const from = v.after ? +v.after : 0; return { totalCount: all.length + (s.extra ?? 0), pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) },
-      nodes: all.slice(from, from + 2).map((p) => p.hidden ? null : { url: p.url, number: p.number, title: p.title, headRefOid: p.sha, createdAt: p.createdAt ?? "2026-01-01T00:00:00Z", viewerDidAuthor: isMine(p), author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => (/reviews\(last: 1, states: \[([^\]]*)\]/.exec(q)?.[1] ?? r.state).includes(r.state)).slice(-1).map((r) => ({ id: r.id })) } }) }; };
-  if (q.includes("viewer { pullRequests")) say({ viewer: { pullRequests: list(open.filter(isMine)) } });
+      nodes: all.slice(from, from + 2).map((p) => p.hidden ? null : { url: p.url, number: p.number, title: p.title, headRefOid: p.sha, ...head(p), createdAt: p.createdAt ?? "2026-01-01T00:00:00Z", viewerDidAuthor: isMine(p), author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => (/reviews\(last: 1, states: \[([^\]]*)\]/.exec(q)?.[1] ?? r.state).includes(r.state)).slice(-1).map((r) => ({ id: r.id })) } }) }; };
+  if (q === "{ viewer { login } }") say({ viewer: { login: "me" } });
+  else if (q.includes("viewer { pullRequests")) say({ viewer: { pullRequests: list(open.filter(isMine)) } });
   else if (q.includes("viewer { repositories(")) { const from = v.after ? +v.after : 0; say({ viewer: { repositories: { totalCount: repos.length, pageInfo: { hasNextPage: from + 100 < repos.length, endCursor: String(from + 100) }, nodes: repos.slice(from, from + 100).filter((r) => !s.foreign?.includes(r)).map((r) => ({ id: `ID:${r}`, nameWithOwner: r })) } } });
   } else if (q.includes("{ id nameWithOwner } }")) { const r = repos.find((r) => r.toLowerCase() === `${v.owner}/${v.name}`.toLowerCase()); if (!r) die("Could not resolve to a Repository"); say({ repository: { id: `ID:${r}`, nameWithOwner: r } });
   } else if (q.includes("bodyHTML")) {
@@ -66,6 +69,13 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   } else if (q.includes("resolveReviewThread(")) { const its = byThread(v.thread); if (!isMine(its) && ["READ", "TRIAGE"].includes(its.perm)) die("Resource not accessible"); byThread(v.thread).threads.find((t) => t.id === v.thread).resolved = true; save(); say({ resolveReviewThread: { thread: { id: v.thread } } });
   } else die("unexpected query " + q);
   if (after) die("HTTP 502");
+} else if (a[0] === "api" && a[1] === "-i") {
+  // Who pushed, the last push first and two to a page. Unless a PR says so with `activity`, whoever opened it made its branch as it is.
+  const at = new URL(a[2], "https://api.github.com/"), repo = at.pathname.replace(/^\/repos\/|\/activity$/g, ""), p = s.prs.find((p) => (p.fork ?? p.repo) === repo && `refs/heads/${head(p).headRefName}` === at.searchParams.get("ref"));
+  fs.appendFileSync(path.join(F, "gh.log"), "pushes\n"); if (s.pushesDown) die(s.pushesDown); if (!p) die("gh: Not Found (HTTP 404)");
+  const all = p.activity ?? [{ type: "branch_creation", by: p.by === undefined ? "me" : p.by, after: p.sha }], from = +(at.searchParams.get("after") ?? 0), none = "0".repeat(40), type = (by) => by.endsWith("[bot]") ? "Bot" : "User";
+  if (from + 2 < all.length) at.searchParams.set("after", from + 2); else at.searchParams.delete("after");
+  console.log(`HTTP/2.0 200 OK\r\nContent-Type: application/json${from + 2 < all.length ? `\r\nLink: <${at}>; rel="next"` : ""}\r\n\r\n${JSON.stringify(all.slice(from, from + 2).map((one) => ({ activity_type: one.type ?? "push", before: one.before ?? none, after: one.after ?? none, actor: one.by === null ? null : { login: one.by, type: type(one.by) } })))}`);
 } else if (a[0] === "api" && a[1].endsWith("/permission")) {
   const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); const is = s.can?.[who]; if (is === undefined) die("Must have push access to view collaborator permission. (HTTP 403)"); console.log(JSON.stringify({ permission: is, role_name: is }));
 } else if (a[0] === "api" && a[1].endsWith("/comments")) {
