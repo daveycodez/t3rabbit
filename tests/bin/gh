@@ -63,7 +63,7 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   } else die("unexpected query " + q);
   if (after) die("HTTP 502");
 } else if (a[0] === "api" && a[1].endsWith("/permission")) {
-  const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); const is = s.can?.[who]; if (is === undefined) die("Must have push access to view collaborator permission. (HTTP 403)"); console.log(JSON.stringify({ permission: is, role_name: is }));
+  const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); if (s.whileAsked) { s.prs[0].threads.push({ ...s.prs[0].threads[0], id: "Tu", comments: [{ ...s.prs[0].threads[0].comments[0], body: s.whileAsked }] }); delete s.whileAsked; save(); } const is = s.can?.[who]; if (is === undefined) die("Must have push access to view collaborator permission. (HTTP 403)"); console.log(JSON.stringify({ permission: is, role_name: is }));
 } else if (a[0] === "api") {
   if (s.noStatus) die("HTTP 403"); (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context }); save(); console.log("{}");
 } else if (a[0] === "repo" && a[1] === "clone") { free(); cp.execFileSync("/usr/bin/git", ["clone", "-q", "--no-checkout", path.join(F, "origin"), a[3]], { stdio: "inherit" });

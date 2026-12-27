@@ -176,6 +176,8 @@ const State = Schema.Struct({
   posted: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** When the last reply came that the reviewer has read, by comment. One can come while it answers the one before. */
   read: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  /** When the last of the user's replies came whose rules are saved, by comment. It may still have to be answered. */
+  noted: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
 type State = typeof State.Type;
 
@@ -702,11 +704,24 @@ const Comment = Schema.Struct({
   refused: Schema.Boolean,
   /** When it got a reply that no reviewer has read, if it did. */
   unread: Schema.NullOr(Schema.String),
-  /** The user's own replies that no reviewer has read, if they may say to remember or forget something. */
-  notes: Schema.Array(Schema.Struct({ says: Schema.String, at: Schema.String })),
+  /** The user's own replies that no reviewer has read, if they may say to remember or forget something, and whether that is saved. */
+  notes: Schema.Array(Schema.Struct({ says: Schema.String, at: Schema.String, isSaved: Schema.Boolean })),
   replies: Schema.Array(Reply),
 });
 type Comment = typeof Comment.Type;
+
+/** What the user's replies on a comment may still say to remember or forget. */
+const Note = Schema.Struct({ id: Schema.String, says: Schema.String, at: Schema.String });
+type Note = typeof Note.Type;
+const MAY_NOTE = /\b(remember|forget)\b/i;
+/** The oldest first, whichever comment they are on, as a later one can take back what one before it said. */
+const notesOn = (comments: ReadonlyArray<Comment>): ReadonlyArray<Note> =>
+  comments
+    .flatMap(({ id, notes }) => {
+      const left = notes.filter(({ isSaved }) => !isSaved);
+      return left.some(({ says }) => MAY_NOTE.test(says)) ? left.map(({ says, at }) => ({ id, says, at })) : [];
+    })
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 
 /** What a comment is on: some lines of a file, or all of it. */
 type Place = { readonly path: string; readonly from: number | null; readonly to: number | null };
@@ -757,7 +772,7 @@ const noticeOthers = Effect.fn(function* (repo: string, own: string, written: Re
  * With this computer's id in that repo.
  */
 const readComments = Effect.fn(function* (pr: { readonly url: string; readonly repo: string; readonly number: number; readonly by?: string | undefined }) {
-  const { read = {}, posted = {} } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
+  const { read = {}, posted = {}, noted = {} } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
   const all: Array<Comment> = [];
   const written: Array<any> = [];
   const intact: Record<string, string> = {};
@@ -793,7 +808,7 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
       const upTo = read[thread.id];
       const since = upTo === undefined ? replies.findLastIndex(({ by }: any) => by === "reviewer") + 1 : 0;
       const fresh = replies.slice(since).filter(({ by, at }: any) => by !== "reviewer" && (upTo === undefined || at > upTo));
-      const own = fresh.filter(({ by }: any) => by === "agent").map(({ says, at }: any) => ({ says, at }));
+      const own = fresh.filter(({ by }: any) => by === "agent").map(({ says, at }: any) => ({ says, at, isSaved: at <= (noted[thread.id] ?? "") }));
       all.push({
         id: thread.id,
         url: first.url,
@@ -805,7 +820,7 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
         insisted: insisted !== -1,
         refused: insisted !== -1 && replies.slice(insisted).some(({ by }: any) => by !== "reviewer"),
         unread: fresh.at(-1)?.at ?? null,
-        notes: own.some(({ says }: any) => /\b(remember|forget)\b/i.test(says)) ? own : [],
+        notes: own.some(({ says }: any) => MAY_NOTE.test(says)) ? own : [],
         replies: replies.map(({ kind: _, ...reply }: any) => reply),
       });
     }
@@ -864,7 +879,7 @@ const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], run
   for (const { comment: { id }, is, reason, remember = [], forget = [] } of verdicts) {
     const comment = now.find((one) => one.id === id);
     if (comment === undefined || (comment.resolved && !hasReply(comment))) continue;
-    const noted = !hasReply(comment) ? [] : [...forget.map((one) => `Forgotten for ${pr.repo}: ${one}`), ...remember.map((rule) => `Remembered for ${pr.repo}: ${rule}`)];
+    const noted = [...forget.map((one) => `Forgotten for ${pr.repo}: ${one}`), ...remember.map((rule) => `Remembered for ${pr.repo}: ${rule}`)];
     const isAnswered = comment.replies.some(({ run }) => run === runId);
     if ((is !== "fixed" || hasReply(comment) || !comment.canResolve) && !isAnswered) {
       yield* replyTo(id, `${signed(by)}${SAYS[is]}${cutTo(tidy([reason, ...noted].join("\n\n")), COMMENT_ROOM)}${mark(runId, KIND[is], computer)}`);
@@ -942,7 +957,7 @@ const REVIEWS = `query($owner: String!, $name: String!, $number: Int!) {
   viewer { id }
   repository(owner: $owner, name: $name) { id pullRequest(number: $number) {
     id
-    reviews(last: 100) { nodes { url body state author { ... on User { id } } } }
+    reviews(last: 100) { nodes { url body state lastEditedAt author { ... on User { id } } } }
     drafts: reviews(last: 1, states: PENDING) { nodes { id body lastEditedAt comments(first: 100) { pageInfo { hasNextPage } nodes { body lastEditedAt } } } }
   } }
 }`;
@@ -953,25 +968,24 @@ const reviewsOn = Effect.fn(function* (pr: Pr, runId: string) {
   const { viewer, repository } = yield* graphql(REVIEWS, inRepo(pr));
   const { id, reviews, drafts } = repository.pullRequest;
   const computer = yield* computerIn(repository, viewer);
-  const isIts = ({ body }: any) => {
-    const [, kind, run] = MARK.exec(body) ?? [];
-    return kind === "review" && run === runId;
+  /** The run that a note is from, if it is one of this kind from this computer that nobody has changed. */
+  const runOf = ({ body, lastEditedAt }: any, kind: "review" | "comment") => {
+    const its = MARK.exec(body);
+    return lastEditedAt === null && its?.[1] === kind && COMPUTER.exec(body)?.[1] === computer ? its[2]! : null;
   };
-  const done = reviews.nodes.find((one: any) => one.state !== "PENDING" && one.author?.id === viewer.id && isIts(one));
+  const done = reviews.nodes.find((one: any) => one.state !== "PENDING" && one.author?.id === viewer.id && runOf(one, "review") === runId);
   const [draft] = drafts.nodes;
+  const run = draft === undefined ? null : runOf(draft, "review");
   return {
     id: id as string,
     computer,
     done: done?.url as string | undefined,
     draft: draft === undefined ? undefined : {
       id: draft.id as string,
-      isIts: isIts(draft),
-      /** Whether all of it is T3Rabbit's. The user can add to it or change it on GitHub, and then it is theirs. */
-      isOurs:
-        COMPUTER.exec(draft.body)?.[1] === computer &&
-        !draft.comments.pageInfo.hasNextPage &&
-        draft.comments.nodes.every(({ body }: any) => MARK.exec(body)?.[1] === "comment") &&
-        [draft, ...draft.comments.nodes].every(({ lastEditedAt }: any) => lastEditedAt === null),
+      isIts: run === runId,
+      size: draft.comments.nodes.length as number,
+      /** Whether all of it is from one review of T3Rabbit. The user can add to it or change it on GitHub, and then it is theirs. */
+      isOurs: run !== null && !draft.comments.pageInfo.hasNextPage && draft.comments.nodes.every((one: any) => runOf(one, "comment") === run),
     },
   };
 });
@@ -987,9 +1001,10 @@ const Posted = Schema.Struct({ url: Schema.String, gone: Schema.String });
  * halfway. `gone` is why it may not, if so. The draft is deleted when the review ends then.
  */
 const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
+  const early = yield* mayNotWrite(pr);
+  // Asked last, as the user can add something to a draft meanwhile.
   const { id, computer, done, draft } = yield* reviewsOn(pr, runId);
   if (done !== undefined) return { url: done, gone: "" };
-  const early = yield* mayNotWrite(pr);
   if (early !== "") return { url: "", gone: early };
   const notMine = Effect.fail(new Error("You have a review of your own on this PR that isn't submitted yet, and GitHub allows only one."));
   if (draft !== undefined) {
@@ -1045,9 +1060,8 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   yield* note(pr.url, (state) => ({ ...state, posted: { ...state.posted, ...posted } }));
   const gone = yield* mayNotWrite(pr);
   if (gone !== "") return { url: "", gone };
-  // Last, as the user may have added something to it by now.
   const now = (yield* reviewsOn(pr, runId)).draft;
-  if (now?.id !== review || !now.isOurs) return yield* notMine;
+  if (now?.id !== review || !now.isOurs || now.size !== Object.keys(posted).length) return yield* notMine;
   const { pullRequestReview } = (yield* graphql(
     `mutation($review: ID!, $body: String!) {
       submitPullRequestReview(input: { pullRequestReviewId: $review, event: COMMENT, body: $body }) { pullRequestReview { url } }
@@ -1958,18 +1972,12 @@ const review = workflow(
     const { rules } = before;
     const remembering = (rules: ReadonlyArray<string>) => rules.length === 0 ? [] : [`The user said to remember this about the repo. Follow what is meant by it, and don't raise in other words what it rules out:\n\n${rules.map((rule) => `- ${rule}`).join("\n")}`];
     const remembered = remembering(rules);
-    /**
-     * What the user's replies say to remember or forget, by comment. It holds for all later reviews of the repo, so whoever
-     * reads that gets nothing of the PR or of who opened it, but for what the comment says.
-     */
-    const noting = Effect.fn(function* () {
-      /** The oldest first, whichever comment they are on, as a later one can take back what one before it said. */
-      const notes = open
-        .flatMap(({ name, comment }) => (comment === null ? [] : comment.notes.map((one) => ({ name, comment, ...one }))))
-        .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    /** What such replies change in the rules, by the comment that did so last. `turns` counts how often one was read. */
+    const reading = Effect.fn(function* (notes: ReadonlyArray<Note>, turns: Record<string, number>) {
       // Whole, as what they ask for can be at the end. GitHub takes no reply that doesn't fit in one of these.
       const parts: Array<{ readonly name: string; readonly comment: Comment; readonly says: string }> = [];
-      for (const { name, comment, says } of notes) {
+      for (const { id, says } of notes) {
+        const { name, comment } = open.find((one) => one.comment?.id === id) as Open & { readonly comment: Comment };
         const last = parts.at(-1);
         const joined = `${last?.says}\n\n---\n\n${says}`;
         if (last?.name === name && joined.length <= COMMENT_LIMIT) parts[parts.length - 1] = { name, comment, says: joined };
@@ -1979,7 +1987,6 @@ const review = workflow(
       let now = rules;
       /** The comment that changed each rule last. */
       const changed = new Map<string, string>();
-      const turns: Record<string, number> = {};
       for (const { name, comment, says } of parts) {
         const nth = (turns[name] = (turns[name] ?? 0) + 1);
         const { value, failed }: any = yield* reviewing(
@@ -2010,29 +2017,43 @@ const review = workflow(
       return noted;
     });
     /**
-     * Saves that, in a step of its own, as one that is done never runs again. Otherwise a review that waits to answer could
-     * bring back what the user had forgotten since, on another PR. It comes before the answer, which says that it is saved.
+     * Saves what the user's replies say to remember or forget, and returns it by comment. It holds for all later reviews of
+     * the repo, so whoever reads that gets nothing of the PR or of who opened it, but for what the comment says.
      */
-    const save = Effect.fn(function* (noted: Record<string, Notes>) {
-      if (Object.keys(noted).length === 0) return;
-      const gone = yield* step(
-        "save what to remember",
-        { returns: Schema.String },
-        Effect.gen(function* () {
-          const gone = yield* mayNotWrite(pr);
-          if (gone !== "") return gone;
-          // Not what the user has deleted since.
-          const left = (yield* commentsOn(pr)).filter(hasReply).flatMap(({ id }) => noted[id] ?? []);
-          const remember = left.flatMap(({ remember = [] }) => remember);
-          const forget = left.flatMap(({ forget = [] }) => forget);
-          yield* rulesOf(pr.repo).update((last) => [
-            ...Option.getOrElse(last, (): ReadonlyArray<string> => []).filter((one) => !remember.includes(one) && !forget.includes(one)),
-            ...remember,
-          ]);
-          return "";
-        }),
-      );
-      if (gone !== "") return yield* skip(gone);
+    const noting = Effect.fn(function* () {
+      const turns: Record<string, number> = {};
+      let notes = notesOn(open.flatMap(({ comment }) => (comment === null ? [] : [comment])));
+      for (let round = 1; notes.length > 0; round++) {
+        const read = notes;
+        const noted = yield* reading(read, turns);
+        // A step of its own, before the answer says that it is saved: one that is done never runs again.
+        const saved = yield* step(
+          `save what to remember${round === 1 ? "" : ` ${round}`}`,
+          { returns: Schema.Struct({ gone: Schema.String, changed: Schema.NullOr(Schema.Array(Note)) }) },
+          Effect.gen(function* () {
+            const gone = yield* mayNotWrite(pr);
+            if (gone !== "") return { gone, changed: null };
+            const left = notesOn(yield* commentsOn(pr)).filter(({ id, at }) => read.some((one) => one.id === id && one.at === at));
+            if (JSON.stringify(left) !== JSON.stringify(read)) return { gone: "", changed: left };
+            const remember = Object.values(noted).flatMap(({ remember }) => remember);
+            const forget = Object.values(noted).flatMap(({ forget }) => forget);
+            if (remember.length + forget.length > 0) {
+              yield* rulesOf(pr.repo).update((last) => [
+                ...Option.getOrElse(last, (): ReadonlyArray<string> => []).filter((one) => !remember.includes(one) && !forget.includes(one)),
+                ...remember,
+              ]);
+            }
+            // Not even by another review, or it could bring back what the user had forgotten since, on another PR.
+            yield* note(pr.url, (state) => ({ ...state, noted: { ...state.noted, ...Object.fromEntries(read.map(({ id, at }) => [id, at])) } }));
+            return { gone: "", changed: null };
+          }),
+        );
+        if (saved.gone !== "") return yield* skip(saved.gone);
+        if (saved.changed === null) return noted;
+        // The user changed or deleted some of it meanwhile, so what is left is read again.
+        notes = saved.changed;
+      }
+      return {};
     });
     /** Counts what is still open once this review is posted, and shows on the commit what of that is on GitHub. */
     const finish = Effect.fn(function* (posted: number, link: string, also: string) {
@@ -2096,7 +2117,6 @@ const review = workflow(
       const forThread = (all: typeof rulings) => all.filter(({ comment }) => pr.by === undefined || comment === null);
       const onGitHub = forThread(insisted).flatMap(({ comment }) => (comment === null ? [] : [comment]));
       const inThread = insisted.filter(({ comment }) => comment === null);
-      yield* save(noted);
       const gone = yield* step(
         "answer",
         { returns: Schema.String },
@@ -2243,7 +2263,6 @@ const review = workflow(
     const by = isSecured ? `${nameOf(reviewer)} and ${nameOf(security.by)}` : nameOf(reviewer);
 
     const verdicts = open.map((one) => ({ ...one, ...(earlier[one.name] ?? { is: "still needed", reason: "" }) }));
-    yield* save(noted);
     const gone = yield* step(
       "answer",
       { returns: Schema.String },
