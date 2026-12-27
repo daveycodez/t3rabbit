@@ -13,13 +13,13 @@ const say = (data) => console.log(JSON.stringify({ data }));
 const v = {}; a.forEach((x, i) => { if (a[i - 1] === "-f" || a[i - 1] === "-F") { const at = x.indexOf("="); v[x.slice(0, at)] = a[i - 1] === "-F" ? Number(x.slice(at + 1)) : x.slice(at + 1); } });
 /** As GitHub gives it: only a user has an id here, and submitting a draft is no edit. */
 const by = (login) => login === null ? null : login.endsWith("[bot]") ? {} : { login, id: login === "me" ? s.account ?? "U1" : `U ${login}` };
-const written = ({ by: author = "me", edited = false, ...c }) => ({ ...c, createdAt: c.createdAt ?? now(), lastEditedAt: edited ? now() : null, author: by(author) });
+const written = ({ by: author = "me", edited = false, ...c }) => ({ ...c, createdAt: c.createdAt ?? now(), lastEditedAt: edited ? now() : null, editor: edited ? by(edited === true ? "mallory" : edited) : null, author: by(author) });
 const now = () => new Date(Date.now() + (s.ahead ?? 0)).toISOString(), id = (p) => `${p}_${s.n = (s.n ?? 0) + 1}`;
 const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origin"), ...x], { encoding: "utf8" });
 const has = (p, file, line) => { const d = git("diff", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
 if (v.query?.includes("state headRefOid baseRefName")) {
   const p = s.prs.find((p) => p.repo === `${v.owner}/${v.name}` && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
-  say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { viewerPermission: p.perm ?? "ADMIN" } } } });
+  say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN" } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("reviewThreads") ? "comments" : q.includes("drafts") ? "reviews" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
