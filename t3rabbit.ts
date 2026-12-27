@@ -2291,16 +2291,18 @@ const queueOf = async (call: Tools, on: object, threadId: string) => {
   return queue;
 };
 
-/** Whether a thread got a message that was written at `since`. Fails if the thread can't be asked. */
-const hasMessage = ({ threadId, environment }: Thread, message: string, since: number) =>
+/** The first of some messages that a thread got, which were written at `since`, or null. Fails if the thread can't be asked. */
+const messageIn = ({ threadId, environment }: Thread, messages: ReadonlyArray<string>, since: number) =>
   withTools(async (call) => {
     const on = environment == null ? {} : { environmentId: environment };
-    const isIt = ({ text }: any) => !!text?.startsWith(message.slice(0, 500));
-    if ((await queueOf(call, on, threadId)).some(isIt)) return true;
+    const queue = await queueOf(call, on, threadId);
     const { items } = await call("t3_thread_read", { ...on, threadId, view: "messages", limit: 100, maxCharsPerItem: 1000 });
     // An earlier review may have said the same. The minute is for a device whose clock is behind.
-    return items.some((item: any) => item.type === "user_message" && isIt(item) && Date.parse(item.updatedAt) >= since - MINUTE) as boolean;
+    const got = [...queue, ...items.filter((item: any) => item.type === "user_message" && Date.parse(item.updatedAt) >= since - MINUTE)];
+    // All are looked for in what was read once, as the next message can push one of them out.
+    return messages.find((message) => got.some(({ text }: any) => !!text?.startsWith(message.slice(0, 500)))) ?? null;
   });
+const hasMessage = (thread: Thread, message: string, since: number) => Effect.map(messageIn(thread, [message], since), (it) => it !== null);
 
 /**
  * Whether the message of a run is still in the queue of its thread. Cancelling the run then takes it back, and doesn't
@@ -4253,11 +4255,10 @@ const tellThread = workflow(
         { returns: Schema.Boolean },
         Effect.gen(function* () {
           if (before.arrived) return true;
-          if (told.opened !== undefined && (yield* hasMessage(to, forNewThread(told), told.since))) {
-            yield* noteTold(url, told, { threadId: null });
-            return true;
-          }
-          return yield* hasMessage(to, message, told.since);
+          const asNew = forNewThread(told);
+          const it = yield* messageIn(to, told.opened === undefined ? [message] : [asNew, message], told.since);
+          if (it === asNew) yield* noteTold(url, told, { threadId: null });
+          return it !== null;
         }),
       );
       if (looked.outcome === "failed") return yield* later(looked.reason, before);
@@ -5040,6 +5041,8 @@ const look = Effect.fn(function* () {
     for (const one of yield* noted) {
       const { unsure } = one;
       if (one.threadId !== null || unsure === undefined) continue;
+      // The message to a thread that may have it already asks that itself, for both ways that it can have got there.
+      if (isIts(one) && author !== null && message.sent?.threadId === author.threadId) continue;
       const its = { ...message, to: one.for ?? undefined };
       const looked = yield* Effect.forEach(all.canBeNew(one.title, url, author), (places) =>
         Effect.map(
