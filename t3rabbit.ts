@@ -512,6 +512,8 @@ const turnedOn = store.entry("t3rabbit/turned-on", Schema.Number);
 const heardEntry = store.entry("t3rabbit/comments", Schema.Struct({ upTo: Schema.Number, done: Schema.Record(Schema.String, Schema.Number) }));
 /** Since when requests for the user's own review count in the repos of REVIEW_ON_REQUEST, and which ones were dealt with. */
 const requestsEntry = store.entry("t3rabbit/requests", Schema.Struct({ repos: Schema.String, since: Schema.Number, done: Schema.Record(Schema.String, Schema.Number) }));
+/** When all that it needs was there for the first time. */
+const wasReady = store.entry("t3rabbit/was-ready", Schema.Number);
 const alsoEntry = store.entry("t3rabbit/also-review", Also);
 const linkedEntry = store.entry("t3rabbit/linked-threads", Linked);
 /** A repo this computer reviews: since when, and whether it has said that another computer does too. */
@@ -529,6 +531,8 @@ const computerIn = (repository: { readonly id: string }, viewer: { readonly id: 
   );
 /** Since when something has kept failing. */
 const troubleOf = (kind: string) => store.entry(`t3rabbit/trouble/${kind}`, Schema.Number);
+/** Since when a review lacks a model, or one that can only read, by its list of reviewers. Setup asks for one by the settings alone. */
+const modelWanted = (role: "models" | "readers", repos: string) => store.entry(`t3rabbit/${role === "models" ? "model" : "reader"}-wanted/${encodeURIComponent(repos)}`, Schema.Number);
 /** Changes what is known of a PR, if anything is. */
 const note = (url: string, change: (state: State) => State) =>
   stateOf(url).update((last) => (Option.isSome(last) ? change(last.value) : undefined));
@@ -951,6 +955,9 @@ const MY_REPOS = `query($after: String) {
     pageInfo { hasNextPage endCursor }
     nodes { id nameWithOwner }
   } }
+}`;
+const PRIVATE_REPOS = `query {
+  viewer { repositories(privacy: PRIVATE, first: 1, affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) { totalCount } }
 }`;
 const REPO = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id nameWithOwner } }`;
 
@@ -2993,8 +3000,9 @@ const hasRepo = Effect.fn(function* ({ repositoryIdentity, workspaceRoot, tracke
  * What T3 Code's settings say about the providers for a repo. `offIn` names the project that has one turned off, of all
  * those with the repo. `toolOf` is what a provider that is on has for a reviewer that can only read. `defaultsOf` has the models that T3 Code itself starts in a project: its default one, and the one for
  * when that is at its limit. `home` is "No project", where reviewers run, and `homeAt` its folder. With `isFree`, no project with the repo has a say.
+ * Without a repo, only "No project" has one.
  */
-const providersFor = Effect.fn(function* (repo: string) {
+const providersFor = Effect.fn(function* (repo: string | null) {
   const projects = yield* withTools(listProjects);
   const settings = yield* readSettings();
   const isAt = (folder: string) => projects.find(({ workspaceRoot }) => workspaceRoot === folder);
@@ -3004,10 +3012,10 @@ const providersFor = Effect.fn(function* (repo: string) {
   const sets = (project: any, enabled: boolean) =>
     Object.values<any>(settings.projectSettingsOverrides[project?.id ?? ""]?.providerInstances ?? {}).some((one) => one.enabled === enabled);
   const setsAny = (project: any) => sets(project, true) || sets(project, false);
-  const withRepo = (some: ReadonlyArray<any>) => Effect.filter(some, (project) => hasRepo(project, repo));
+  const withRepo = (some: ReadonlyArray<any>) => Effect.filter(some, (project) => (repo === null ? Effect.succeed(false) : hasRepo(project, repo)));
   const others = projects.filter((project) => project !== home);
   // Only those where it can matter, as looking into folders takes a moment.
-  const its = yield* withRepo(others.filter(setsAny));
+  const its = repo === null ? (home === undefined ? [] : [home]) : yield* withRepo(others.filter(setsAny));
   // One that is only on for some is off for the rest.
   if ([home, ...its].some((project) => sets(project, true))) its.push(...(yield* withRepo(others.filter((project) => !setsAny(project)))));
   return {
@@ -3035,9 +3043,10 @@ const providersFor = Effect.fn(function* (repo: string) {
  * "No project". Those in `last` come after the others, in that order. `unsure` says why T3 Code can't tell just now about a
  * provider that matters to the list, and `none` whether no provider at all can be used. `guarded` are the providers that
  * T3 Code has check what they run, or ask, in "auto". Any other may run anything there, as it doesn't say which modes it has.
+ * Without a repo, this only says whether any model could review now, so `defaults` only has those that could.
  * For the reviewer that can only read, it is only the providers that can be kept to that.
  */
-const modelsFor = Effect.fn(function* (repo: string, list: ReadonlyArray<string>, last: ReadonlyArray<string>, reviewer: Reviewer) {
+const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<string>, last: ReadonlyArray<string>, reviewer: Reviewer) {
   const { home, defaultsOf, offIn, toolOf } = yield* providersFor(repo);
   /** Whether a provider can be the reviewer at all, wherever it is on. */
   const canBe = (instanceId: string) => reviewer === "full" || toolOf(instanceId) !== undefined;
@@ -3077,13 +3086,16 @@ const modelsFor = Effect.fn(function* (repo: string, list: ReadonlyArray<string>
         return { entry, its };
       });
       const none = !providers.some(({ canRunChildTask }) => canRunChildTask);
+      /** Whether T3 Code doesn't list the provider of a default model at all. */
+      const isDefaultUnknown = defaults.some((one) => isAllowed(one) && !every.some(({ providerInstanceId }) => providerInstanceId === one.instanceId));
       const unsure = providers.flatMap((provider) => {
         const { displayName, providerInstanceId, driverKind, canRunChildTask, constraints, models } = provider;
         // Once a model is found, only its maker can have it on another account.
         const matters =
           matches.some(({ entry, its }) => canRun(entry, provider) && (its.length === 0 || its.some((one) => one.driverKind === driverKind))) ||
           // The default model may be on any.
-          (none && list.some(isDefault));
+          (none && list.some(isDefault) && (repo !== null || isDefaultUnknown)) ||
+          (repo === null && list.some(isDefault) && defaults.some(({ instanceId }) => instanceId === providerInstanceId));
         const why = !matters ? null : canRunChildTask ? (models.length === 0 ? "It lists no models." : null) : isOut(constraints) ? null : constraints.join(" ");
         return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
       });
@@ -3096,13 +3108,15 @@ const modelsFor = Effect.fn(function* (repo: string, list: ReadonlyArray<string>
       const off = every
         .filter((provider) => !isOn(provider) && !isOut(provider.constraints) && isUsed(provider))
         .map(({ displayName, providerInstanceId }) => ({ provider: String(displayName ?? providerInstanceId), project: offIn(providerInstanceId)! }));
-      return { entries, models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, guarded, off };
+      const idle: ReadonlyArray<string> = providers.filter(({ canRunChildTask }) => !canRunChildTask).map(({ providerInstanceId }) => providerInstanceId);
+      return { entries, idle, models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, guarded, off };
     };
-    let { entries, ...found } = await look(false);
-    if (found.unsure !== null) {
-      ({ entries, ...found } = await look(true).catch((cause) => {
+    let { entries, idle, ...found } = await look(false);
+    // To know whether there is one at all, the one that was found will do.
+    if (found.unsure !== null && (repo !== null || found.models.length === 0)) {
+      ({ entries, idle, ...found } = await look(true).catch((cause) => {
         if (found.models.length === 0) throw cause;
-        return { entries, ...found };
+        return { entries, idle, ...found };
       }));
     }
     /** One without a "/" may be the same model on its maker's own provider. */
@@ -3113,7 +3127,7 @@ const modelsFor = Effect.fn(function* (repo: string, list: ReadonlyArray<string>
       ...found,
       models: found.models.toSorted((a, b) => place(a) - place(b)),
       // Without the first one there is no default model. The other only stands in for it.
-      defaults: list.some(isDefault) && defaults[0] && isAllowed(defaults[0]) ? defaults.filter(isAllowed) : [],
+      defaults: list.some(isDefault) && defaults[0] && isAllowed(defaults[0]) ? defaults.filter((one) => isAllowed(one) && (repo !== null || !idle.includes(one.instanceId))) : [],
     };
   });
 });
@@ -3177,6 +3191,103 @@ const NO_READER = "No model that can be kept to only reading PRs is set up in T3
 /** This can be on GitHub, so it doesn't name the project. */
 const ALL_OFF = "The models that could review this are turned off for its project in T3 Code.";
 const DEFAULT_NAME = "T3 Code's default model";
+/** What to do in T3 Code when it has none of the models on a list. */
+const setUpOneOf = (list: ReadonlyArray<string>) => {
+  const named = list.filter((entry) => !isDefault(entry));
+  return named.length === 0 ? "Choose a default model there." : `Set up one of these there: ${named.join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""}`;
+};
+const OTHERS = "all other repos";
+/**
+ * Every way that a repo can go by some settings: the last entry in each that matches it, if any does. All of `needed` have
+ * to have one without a "!". This goes through the names of repos sign by sign, and only keeps which entries still fit, and
+ * how far each is. So all names after which the same can follow are one, in whatever order they have what an entry asks for.
+ * Null if that takes too long, as T3 Code stands still meanwhile. It only does for many entries with several words each.
+ */
+const waysToMatch = (settings: ReadonlyArray<ReadonlyArray<string>>, needed: ReadonlyArray<number>) => {
+  const entries = settings.flatMap((list, setting) =>
+    list.map((entry) => ({ entry, setting, says: `${entry.replace(/^!/, "").replace(/\*+/g, "*").toLowerCase()}\n` })),
+  );
+  // A place is an entry and how far a name has come in it, as one number.
+  const size = Math.max(0, ...entries.map(({ says }) => says.length));
+  const entryAt = (place: number) => entries[Math.floor(place / size)]!;
+  const signAt = (place: number) => entryAt(place).says[place % size]!;
+  const slashes = entries.map(({ says }, which) => which * size + says.lastIndexOf("/"));
+  const settle = (places: ReadonlyArray<number>, part: number) => {
+    const all = [...new Set(places.flatMap((place) => (signAt(place) === "*" ? [place, place + 1] : [place])))]
+      // A name has one "/", so after that nothing fits that still needs one.
+      .filter((place) => part < 2 || place > slashes[Math.floor(place / size)]!)
+      .sort((a, b) => a - b);
+    // At a "*", what came before it no longer matters. If that is the last sign, neither do the entries before this one.
+    const from = new Map<unknown, number>();
+    for (const place of all) {
+      if (signAt(place) !== "*") continue;
+      from.set(entryAt(place), place);
+      if (signAt(place + 1) === "\n") from.set(entryAt(place).setting, place);
+    }
+    return all.filter((place) => place >= (from.get(entryAt(place)) ?? 0) && place >= (from.get(entryAt(place).setting) ?? 0));
+  };
+  const ways = new Map<string, ReadonlyArray<string | undefined>>();
+  const seen = new Set<string>();
+  // Nothing of the owner yet, some of it, nothing of the repo's name yet, and some of that.
+  const names = [{ places: settle(entries.map((_, which) => which * size), 0), part: 0 }];
+  for (const { places, part } of names) {
+    if (names.length > 50_000) return null;
+    if (part === 3) {
+      const way = settings.map((_, setting) => places.map((place) => (signAt(place) === "\n" && entryAt(place).setting === setting ? entryAt(place).entry : undefined)).findLast((entry) => entry !== undefined));
+      if (needed.every((setting) => way[setting]?.startsWith("!") === false)) ways.set(JSON.stringify(way), way);
+    }
+    // No name on GitHub has a "~", so that is any sign that no entry has there.
+    const signs = new Set(["~", "/", ...places.map(signAt)]);
+    for (const sign of signs) {
+      if (sign === "*" || sign === "\n" || (sign === "/" && part !== 1)) continue;
+      const nextPart = sign === "/" ? 2 : part % 2 === 0 ? part + 1 : part;
+      const next = settle(places.flatMap((place) => (signAt(place) === "*" ? [place] : signAt(place) === sign ? [place + 1] : [])), nextPart);
+      if (!needed.every((setting) => next.some((place) => entryAt(place).setting === setting && !entryAt(place).entry.startsWith("!")))) continue;
+      const key = `${nextPart} ${next.join()}`;
+      if (!seen.has(key)) names.push({ places: next, part: nextPart });
+      seen.add(key);
+    }
+  }
+  return [...ways.values()];
+};
+/** Whether a list of people has any that no later entry leaves out. "!t*" leaves out names, and not the team. */
+const hasAnyone = (list: ReadonlyArray<string>) =>
+  list.some((one, at) => {
+    const isOut = (later: string) => later.startsWith("!") && (isTeam(one) ? isTeam(later) || matches(later, "*") : matches(later, one));
+    return !one.startsWith("!") && !list.slice(at).some(isOut);
+  });
+/**
+ * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
+ * With `readers`, only those of repos where `ALSO_REVIEW` has someone in `readOnly`. If it takes too long to find out which
+ * those are, it is every list that could be: asking for a model too many is better than saying that all is there.
+ */
+const reviewerLists = (role: "models" | "readers" = "models") => {
+  const keys = Object.keys(REVIEWERS);
+  const isRead = (also: string | undefined) => hasAnyone(ALSO_REVIEW[also ?? ""]?.readOnly ?? []);
+  const ways =
+    role === "models" ? waysToMatch([REVIEW, keys], [0])
+    : waysToMatch([REVIEW, keys, Object.keys(ALSO_REVIEW).some(isRead) ? Object.keys(ALSO_REVIEW) : []], [0, 2])?.filter(([, , also]) => isRead(also));
+  const used = ways && new Set(ways.map(([, list]) => (list?.startsWith("!") ? undefined : list)));
+  /** Whether all repos of an entry surely have a list. */
+  const isCovered = (entry: string) => keys.some((key, at) => !key.startsWith("!") && matches(key, entry) && !keys.slice(at).some((later) => later.startsWith("!")));
+  const hasOthers = used ? used.has(undefined) : REVIEW.some((entry) => !entry.startsWith("!") && !isCovered(entry));
+  return [
+    ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => ((used ? used.has(repos) : !repos.startsWith("!")) ? [{ repos, from }] : [])),
+    ...(hasOthers ? [{ repos: OTHERS, from: ["default"] }] : []),
+  ];
+};
+const listOfRepo = (repo: string) => entryFor(Object.keys(REVIEWERS), repo) ?? OTHERS;
+/** Says that a list has no model that can review, or none that can be kept to only reading, or takes that back. Each list has its own message, as T3 Code may not be able to tell about another. */
+const reportNoModel = Effect.fn(function* (role: "models" | "readers", repos: string, details: ReadonlyArray<string>, lists = reviewerLists()) {
+  if (details.length === 0) yield* modelWanted(role, repos).delete;
+  yield* reportTrouble(
+    `${role}/${encodeURIComponent(repos)}`,
+    lists.length === 1 && lists[0]!.repos === repos ? (role === "models" ? NO_MODEL : NO_READER)
+    : `No model that can ${role === "models" ? "review" : "be kept to only reading"} PRs of ${repos} is set up in T3 Code.`,
+    details,
+    0,
+  );
+});
 
 // ---- A reviewer that can only read --------------------------------------------------------------
 
@@ -3918,7 +4029,6 @@ const review = workflow(
           { returns: Schema.Void },
           Effect.gen(function* () {
             yield* stuckOf(run.id).delete;
-            yield* reportTrouble(onlyReads ? "readers" : "models", onlyReads ? NO_READER : NO_MODEL, []);
             yield* reportTrouble(`off/${pr.repo}`, ALL_OFF, []);
           }),
         );
@@ -3985,7 +4095,6 @@ const review = workflow(
       // Those that are off for the repo's project, by the time the list was read or by its turn.
       const blocked = [...able.off, ...off.flatMap((one) => ("project" in one ? [one] : []))];
       const which = [...new Set(blocked.map(({ provider, project }) => `${provider} is off for the project ${project}.`))];
-      const named = list.filter((entry) => !isDefault(entry));
       /** Whether none could even start. Not while T3 Code can't tell about one. */
       const isMissing = failed.length === 0 && ends.every((end) => end === null) && unsure === null;
       if (failed.length === 0 && unsure !== null) failed.push(`T3 Code can't tell which models there are. ${unsure}`);
@@ -4000,7 +4109,7 @@ const review = workflow(
             ? [...which, "Turn one on in T3 Code (Settings → Providers, with the project selected), or add another model to `REVIEWERS`. Then push again to get a review."]
             : onlyReads ? ["Someone you didn't list in `full` opened this PR or pushed to it. Only Claude can review it then, or Codex on a Mac. Set one of them up in T3 Code with a model that is on the list, and push again to get a review."]
             : [
-                `${named.length === 0 ? "Choose a default model there." : `Set up one of these there: ${named.join(", ")}.${list.some(isDefault) ? " Or choose a default model." : ""}`} Then push again to get a review.`,
+                `${setUpOneOf(list)} Then push again to get a review.`,
                 ...off.flatMap((one) => ("why" in one ? [one.why] : [])),
               ],
         tries: Math.max(tries, ...all.map(({ nth }) => nth)),
@@ -4036,7 +4145,11 @@ const review = workflow(
             { returns: Schema.Void },
             why === ALL_OFF
               ? reportTrouble(`off/${pr.repo}`, `T3Rabbit can't review ${pr.repo}, as the models that could are turned off for its project.`, details, 0)
-              : reportTrouble(onlyReads ? "readers" : "models", why, details, 0),
+              : Effect.andThen(
+                  // Setup asks for a model for every list that REVIEW needs anyway.
+                  onlyReads || !reviewerLists().some(({ repos }) => repos === listOfRepo(pr.repo)) ? modelWanted(onlyReads ? "readers" : "models", listOfRepo(pr.repo)).set(Date.now()) : Effect.void,
+                  reportNoModel(onlyReads ? "readers" : "models", listOfRepo(pr.repo), details),
+                ),
           );
           return { did, failed: why };
         }
@@ -4954,9 +5067,48 @@ const warning = workflow(
   }),
 );
 
-/** Warns once a day while something keeps failing, or just once when no model can review, and takes it back once it works. */
+/** Says once that all is set up. */
+const welcome = workflow(
+  "t3rabbit-welcome",
+  { version: 1, payload: Schema.Struct({ left: Schema.Number }) },
+  Effect.fn(function* ({ left }) {
+    yield* title("T3Rabbit is on");
+    const those = left === 1 ? "The PR that is open already gets" : `The ${left} PRs that are open already get`;
+    yield* ask("look", {
+      title: `T3Rabbit is on. New PRs and pushes get a review from now on.${left === 0 ? "" : `\n\n${those} none until the next push.`}`,
+      choices: [{ value: "Got it" }],
+      timeout: "1 day",
+    });
+    return { left };
+  }),
+);
+
+/** What T3Rabbit can't do without, and what it says when that is missing. */
+const NEEDS = {
+  t3: "T3Rabbit needs the `t3` command, which isn't installed.",
+  gh: "T3Rabbit needs the GitHub CLI (`gh`), which isn't installed.",
+  "sign-in": "The GitHub CLI (`gh`) isn't signed in, so T3Rabbit can't see your PRs.",
+  private: "T3Rabbit can't see your private repos, so their PRs get no reviews.",
+  company: "An organization on GitHub doesn't let T3Rabbit in, so no PR gets a review.",
+  models: NO_MODEL,
+  readers: NO_READER,
+  default: "T3 Code has no default model, so T3Rabbit can't open a thread for a PR that has none.",
+};
+const CANT_TELL = "T3 Code can't tell T3Rabbit which models are set up.";
+type Need = keyof typeof NEEDS;
+/** What to do about each, or the lists that lack one. Nothing if it is there, and it is left out if that can't be told. */
+type Needs = Partial<Record<Need, ReadonlyArray<string>>>;
+const ALL_NEEDS = Object.keys(NEEDS) as ReadonlyArray<Need>;
+const CHOOSE_DEFAULT = "Choose one in T3 Code, under Settings → Threads.";
+/** Those that each list of reviewers has its own message for. */
+const BY_LIST = ["models", "readers"] as const;
+const isByList = (kind: string) => BY_LIST.some((role) => role === kind);
+/** Those that someone may do without. */
+const OPTIONAL: ReadonlyArray<string> = ["private", "readers", "default"] satisfies ReadonlyArray<Need>;
+
+/** Warns once a day while something keeps failing, or just once about models and what someone may do without, and takes it back once it works. */
 const reportTrouble = Effect.fn(function* (
-  kind: "asks" | "devices" | "effort" | "models" | "posting" | "readers" | "reviews" | "security" | "setting" | "stuck" | "threads" | `off/${string}`,
+  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}`,
   problem: string,
   details: ReadonlyArray<string>,
   wait = TROUBLE_WAIT,
@@ -4970,7 +5122,7 @@ const reportTrouble = Effect.fn(function* (
     }
     return;
   }
-  const once = kind === "models" || kind === "readers" || kind.startsWith("off/");
+  const once = /^(?:models|readers|off)\//.test(kind) || OPTIONAL.includes(kind);
   const now = Date.now();
   // Several reviews can find out at once.
   const began = Option.getOrElse(yield* entry.update((since) => Option.getOrElse(since, () => now)), () => now);
@@ -5175,6 +5327,184 @@ const reportOwed = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
   yield* reportTrouble("security", "PRs wait for a security review that can't run just now. It is tried until it works.", details, 0);
 });
 
+const TOKENS = "https://github.com/settings/personal-access-tokens";
+/** What a fine-grained token has to allow. */
+const TOKEN_NEEDS = "It needs Contents (read), Pull requests (read and write) and Commit statuses (read and write), only in the repos you want reviewed.";
+/** What GitHub says of a company that has its own sign-in. */
+const LOCKED_OUT = /^(?:gh api graphql|GitHub: )[\s\S]*Resource protected by organization SAML enforcement/;
+
+/** What to do so that `gh` works. While GitHub is down, that can't be told. `why` is why the last look at it failed. */
+const needsOfGitHub = Effect.fn(function* (why: string) {
+  // The user can also have given `gh` a token of their own, and then signing in changes nothing.
+  const own = ["GH_TOKEN", "GITHUB_TOKEN"].find((name) => env[name as keyof typeof env]);
+  const { out, error } = yield* Effect.match(sh("gh", ["api", "-i", "user"]), {
+    onSuccess: (out) => ({ out, error: "" }),
+    onFailure: ({ message }) => ({ out: "", error: message }),
+  });
+  const lessAccess = `To allow less, make a fine-grained token at ${TOKENS} and give it to \`gh auth login --with-token\`. ${TOKEN_NEEDS}`;
+  const forSignIn = `Signing in with the browser lets \`gh\`, and every agent that uses it, read and change all your private repos. ${lessAccess}`;
+  if (error.includes("spawn gh ENOENT")) {
+    return { gh: ["Get it from https://cli.github.com, then run `gh auth login`.", forSignIn] } as Needs;
+  }
+  if (/gh auth login|HTTP 401/.test(error)) {
+    const fix = own === undefined ? "Run `gh auth login`." : `GitHub doesn't take the token in \`${own}\`. Put a new one there, or take it out and run \`gh auth login\`. Then restart T3 Code.`;
+    return { gh: [], "sign-in": [fix, forSignIn] } as Needs;
+  }
+  if (error !== "") return {} as Needs;
+  const scopes = /^x-oauth-scopes:(.*)$/im.exec(out.split(/\r?\n\r?\n/)[0]!)?.[1]?.split(",").map((one) => one.trim());
+  // Some tokens don't say what they are for.
+  const seesPrivate =
+    scopes?.includes("repo") ??
+    (yield* Effect.match(graphql(PRIVATE_REPOS), { onSuccess: ({ viewer }) => viewer.repositories.totalCount > 0, onFailure: () => null }));
+  const forPrivate =
+    own !== undefined ? `Put a fine-grained token in \`${own}\` that has access to them, from ${TOKENS}. ${TOKEN_NEEDS} Then restart T3 Code.`
+    : scopes === undefined ? `Give the token that \`gh\` is signed in with access to them, or make a fine-grained one at ${TOKENS} and give it to \`gh auth login --with-token\`. ${TOKEN_NEEDS}`
+    : `Run \`gh auth refresh -h github.com -s repo\`. Then \`gh\`, and every agent that uses it, can read and change all your private repos. ${lessAccess}`;
+  const isLockedOut = LOCKED_OUT.test(why);
+  const forCompany = [
+    own !== undefined
+      ? `If you want reviews there, authorize the token in \`${own}\` for the organization, at https://github.com/settings/tokens. Or put one there that has nothing to do with it, and restart T3 Code.`
+      : "If you want reviews there, run `gh auth login`, sign in with the browser, and authorize the organization.",
+    "Then `gh`, and every agent that uses it, can read and change its repos, and the models in `REVIEWERS` and `SECURITY_REVIEWERS` get to see the code of PRs there. To keep them from that, first add \"!its-name/*\" to `REVIEW`.",
+  ];
+  return {
+    gh: [],
+    "sign-in": [],
+    ...(seesPrivate === null ? {} : { private: seesPrivate ? [] : [`${forPrivate} If you have none, or don't want reviews there, all is fine.`] }),
+    // Only a look can find this out.
+    ...(why !== "" && !isLockedOut ? {} : { company: isLockedOut ? forCompany : [] }),
+  } as Needs;
+});
+
+/** Asks the user for what is missing, and takes that back once it is there. */
+const askFor = Effect.fn(function* (needs: Needs) {
+  for (const kind of ALL_NEEDS) {
+    // Those are asked for by list.
+    if (kind === "models" || kind === "readers") continue;
+    const details = needs[kind];
+    if (details !== undefined) yield* reportTrouble(kind, NEEDS[kind], details, 0);
+  }
+  return needs;
+});
+
+/** The lists that the user was told of. */
+const listsWithoutModel = Effect.suspend(() =>
+  Effect.map(
+    Effect.forEach(BY_LIST, (role) => {
+      const prefix = `t3rabbit/trouble/${role}/`;
+      return Effect.map(store.entries(prefix, Schema.Number), (all) => all.map(({ key }) => ({ role, repos: decodeURIComponent(key.slice(prefix.length)) })));
+    }),
+    (all) => all.flat(),
+  ),
+);
+const TOO_SLOW = "It took too long to answer.";
+/** Does so for all that T3 Code needs. What is known first is asked for first, as finding out about the models can take minutes. */
+const checkT3 = Effect.fn(function* () {
+  const providers = yield* Effect.match(Effect.timeoutOption(providersFor(null), "30 seconds"), {
+    onSuccess: (found) => Option.getOrElse(found, () => TOO_SLOW),
+    onFailure: ({ message }) => message,
+  });
+  if (typeof providers === "string") {
+    const isGone = providers.includes("spawn t3 ENOENT");
+    return {
+      needs: yield* askFor(isGone ? { t3: ["In T3 Code's desktop app, install it under Settings → About. Elsewhere, run `npx t3@latest install`."] } : {}),
+      unsure: isGone ? [] : [providers],
+    };
+  }
+  const [first] = providers.defaultsOf(providers.home);
+  const needs = yield* askFor({ t3: [], default: first !== undefined ? [] : [CHOOSE_DEFAULT] });
+  const lists = reviewerLists();
+  const told = yield* listsWithoutModel;
+  // A review can also need one that only reads for a PR of the user's own that someone else pushed to.
+  const wanted = yield* Effect.filter(lists, ({ repos }) => Effect.map(modelWanted("readers", repos).get, Option.isSome));
+  const forReaders = new Set([...reviewerLists("readers"), ...wanted].map(({ repos }) => repos));
+  const toCheck = BY_LIST.flatMap((role) => lists.filter(({ repos }) => role === "models" || forReaders.has(repos)).map((list) => ({ ...list, role })));
+  // Someone can also ask for a review in a repo that REVIEW leaves out, and that can go by another list.
+  const others = yield* Effect.filter(
+    told.flatMap(({ role, repos }) => {
+      const from = repos === OTHERS ? ["default"] : repos.startsWith("!") ? undefined : REVIEWERS[repos]?.from;
+      return from === undefined || lists.some((one) => one.repos === repos) ? [] : [{ role, repos, from }];
+    }),
+    ({ role, repos }) => Effect.map(modelWanted(role, repos).get, Option.isSome),
+  );
+  const missing = { models: [] as Array<string>, readers: [] as Array<string> };
+  const unsure = { models: [] as Array<string>, readers: [] as Array<string> };
+  yield* Effect.forEach(
+    [...toCheck, ...others],
+    Effect.fn(function* (list) {
+      const { repos, from, role } = list;
+      // T3Rabbit is on without those.
+      const isOther = others.some((one) => one === list);
+      const able = yield* Effect.match(Effect.timeoutOption(modelsFor(null, from, [], role === "models" ? "full" : "readOnly"), "45 seconds"), {
+        onSuccess: (found) => Option.getOrElse(found, () => TOO_SLOW),
+        onFailure: ({ message }) => message,
+      });
+      if (isOther && (typeof able === "string" || (able.models.length === 0 && able.unsure !== null))) return;
+      if (typeof able === "string") unsure[role].push(able);
+      else if (able.models.length > 0 || (able.defaults.length > 0 && !able.none)) yield* reportNoModel(role, repos, [], lists);
+      else if (able.unsure !== null) unsure[role].push(able.unsure);
+      else {
+        if (!isOther) missing[role].push(repos);
+        yield* reportNoModel(role, repos, [
+          ...(role === "readers" ? ["Only Claude can review PRs for `readOnly`, or Codex on a Mac. Set one of them up in T3 Code with a model that is on the list."]
+          : [
+              setUpOneOf(from),
+              ...(first !== undefined && from.some(isDefault) ? [`The default model now is ${nameOf(first.model)}, whose provider is off, signed out or not installed.`] : []),
+            ]),
+          ...able.off.map(({ provider, project }) => `${provider} is off for the project ${project}.`),
+        ], lists);
+      }
+    }),
+    { concurrency: "unbounded", discard: true },
+  );
+  // A list can be gone from the settings.
+  for (const { role, repos } of told) if (![...toCheck, ...others].some((one) => one.role === role && one.repos === repos)) yield* reportNoModel(role, repos, [], lists);
+  // While one can't be told, neither can what all lists lack.
+  const byList: Needs = Object.fromEntries(BY_LIST.flatMap((role) => (unsure[role].length > 0 ? [] : [[role, missing[role]]])));
+  return { needs: { ...needs, ...byList }, unsure: [...new Set([...unsure.models, ...unsure.readers])] };
+});
+
+/**
+ * Looks at all that T3Rabbit needs, asks the user for what is missing, and takes that back once it is there. What may
+ * pass by itself is left to the warnings that wait. Returns what each still needs.
+ */
+const checkNeeds = Effect.fn(function* (why: string) {
+  const [github, t3] = yield* Effect.all([Effect.flatMap(needsOfGitHub(why), askFor), checkT3()], { concurrency: 2 });
+  yield* reportTrouble("setup", CANT_TELL, t3.unsure);
+  return { ...github, ...t3.needs } as Needs;
+});
+
+/** Whether nothing is missing, or only what the user said they know of. */
+const isAllThere = (needs: Needs) =>
+  Effect.map(
+    Effect.filter(
+      ALL_NEEDS.filter((kind) => needs[kind]?.length !== 0),
+      (kind) =>
+        needs[kind] === undefined || !OPTIONAL.includes(kind)
+          ? Effect.succeed(true)
+          : Effect.map(
+              Effect.forEach(kind === "readers" ? needs[kind]!.map((repos) => `${kind}/${encodeURIComponent(repos)}/`) : [`${kind}/`], (keyPrefix) => runs({ workflow: warning, status: "completed", keyPrefix })),
+              (seen) => seen.some((all) => all.length === 0),
+            ),
+    ),
+    (missing) => missing.length === 0,
+  );
+
+/** How many open PRs get no review until their next push, as they were there before this was ready. */
+const countLeftAlone = Effect.fn(function* (prs: Effect.Success<ReturnType<typeof openPrs>>["prs"], withoutReader: ReadonlyArray<string>) {
+  const left = yield* Effect.filter(
+    prs.filter(({ isOn }) => isOn),
+    Effect.fn(function* ({ pr, bySettings }) {
+      const state = Option.getOrUndefined(yield* stateOf(pr.url).get);
+      if (state?.sha !== pr.sha || state.reviewed !== undefined || (yield* reviewOf(pr.url))) return false;
+      const { gets } = yield* bySettings;
+      return gets === "full" || (gets === "readOnly" && !withoutReader.includes(listOfRepo(pr.repo)));
+    }),
+    { concurrency: 8 },
+  );
+  return left.length;
+});
+
 /** Ends what is going on for a PR. */
 const end = Effect.fn(function* (url: string) {
   const run = yield* reviewOf(url);
@@ -5241,7 +5571,7 @@ const ASKS = /^\s*t3rabbit[^\S\n]+review\s*$/i;
  * Notes that someone wants a review of a PR, which the watcher then starts. Returns why it can't get one, if so. A PR of
  * the user gets all later reviews too, as usual, also in a repo that REVIEW leaves out. Any other gets just this one.
  */
-const askFor = Effect.fn(function* (link: string, ask: Pick<Ask, "id" | "from" | "to">) {
+const addAsk = Effect.fn(function* (link: string, ask: Pick<Ask, "id" | "from" | "to">) {
   const now = yield* Effect.catch(prNow(link), (error) => (error.message.includes("Could not resolve") ? Effect.succeed(null) : Effect.fail(error)));
   if (now === null || now.repo === "") return NOT_FOUND;
   if (!now.open) return CLOSED;
@@ -5351,7 +5681,7 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
     if (last.done[id] !== undefined) continue;
     const trusted = by === undefined ? true : yield* isTrusted(by.who, repoOf(url), by.permission, true);
     // If GitHub can't tell, a later look asks again for a while. Until then they aren't trusted.
-    const why = trusted === null && now - at < HEAR_AGAIN ? null : !trusted ? "" : yield* Effect.catch(askFor(url, { id, from: "comment" }), ({ message }) => {
+    const why = trusted === null && now - at < HEAR_AGAIN ? null : !trusted ? "" : yield* Effect.catch(addAsk(url, { id, from: "comment" }), ({ message }) => {
       trouble.push(message);
       return Effect.succeed(null);
     });
@@ -5394,7 +5724,7 @@ const readRequests = Effect.fn(function* () {
     const event = timelineItems.nodes.findLast(({ requestedReviewer }: any) => requestedReviewer?.login === found.viewer.login);
     const at = Date.parse(event?.createdAt ?? 0);
     if (at < from || next[event.id] !== undefined || !has(REVIEW_ON_REQUEST, repoOf(url))) continue;
-    const why = yield* Effect.catch(askFor(url, { id: event.id, from: "request" }), ({ message }) => {
+    const why = yield* Effect.catch(addAsk(url, { id: event.id, from: "request" }), ({ message }) => {
       trouble.push(message);
       return Effect.succeed(null);
     });
@@ -5416,7 +5746,7 @@ const askForReview = workflow(
     const url = repo === undefined ? pr : `https://github.com/${repo}/pull/${number}`;
     const waits = ["1 minute", "5 minutes", "20 minutes"] as const;
     for (let tries = 0; repo !== undefined; tries++) {
-      const asked = yield* step.try(`ask ${tries + 1}`, { returns: Schema.String }, askFor(url, { id: run.id, from: "command", ...(to === undefined ? {} : { to }) }));
+      const asked = yield* step.try(`ask ${tries + 1}`, { returns: Schema.String }, addAsk(url, { id: run.id, from: "command", ...(to === undefined ? {} : { to }) }));
       why = asked.outcome === "failed" ? `GitHub couldn't show it: ${asked.reason}` : asked.value;
       // Waiting doesn't help if the user's account may not see it.
       if (asked.outcome !== "failed" || waits[tries] === undefined || /SAML|not accessible|HTTP 40[134]/.test(asked.reason)) break;
@@ -5888,7 +6218,9 @@ const look = Effect.fn(function* () {
           onFailure: (error) => {
             const why = `${pr.repo}#${pr.number}: ${error.message}`;
             failed.push(why);
-            return change({ failed: why });
+            // One of these is T3 Code's own words.
+            const lacksDefault = /no default model/i.test(error.message);
+            return Effect.andThen(change({ failed: why }), lacksDefault ? reportTrouble("default", NEEDS.default, [CHOOSE_DEFAULT], 0) : Effect.void);
           },
         });
       }
@@ -5923,11 +6255,11 @@ const look = Effect.fn(function* () {
 
 /**
  * T3 Code starts this once a minute, so each run looks several times. It stops when another look, as long as the last
- * one, wouldn't be over before the next run.
+ * one, wouldn't be over before the next run. The first run looks once, to say soon after whether all is set up.
  */
 const keepLooking = Effect.fn(function* () {
   const every = Number(process.env.T3RABBIT_LOOK_EVERY_MS ?? CHECK_EVERY_SECONDS * 1000);
-  const end = Date.now() + 58_000;
+  const end = Date.now() + (Option.isNone(yield* turnedOn.get) ? 0 : 58_000);
   for (let started = 0; ; ) {
     const began = Date.now();
     started += yield* look();
@@ -5958,14 +6290,25 @@ const watch = workflow(
           ),
           0,
         );
-        yield* reportEfforts();
+        const isNew = Option.isNone(yield* wasReady.get);
+        const asked = [...(yield* Effect.filter([...ALL_NEEDS.filter((kind) => !isByList(kind)), "setup"], (kind) => Effect.map(troubleOf(kind).get, Option.isSome))), ...(yield* listsWithoutModel)];
+        const why = looked.outcome === "failed" ? looked.reason : "";
+        const needs = isNew || asked.length > 0 || why !== "" ? yield* checkNeeds(why) : {};
+        // The user was just asked for what this needs.
+        const isAsked = (["t3", "gh", "sign-in", "company"] as const).some((kind) => needs[kind]?.length);
         yield* reportTrouble(
           "reviews",
           "PR reviews have stopped. Pushes made meanwhile get theirs once this works again.",
-          looked.outcome === "failed" ? [looked.reason] : [],
+          why === "" || isAsked ? [] : [why],
         );
+        // This can take a while, so what is missing comes first.
+        yield* reportEfforts();
         if (looked.outcome === "failed") return;
         const { prs, unposted } = yield* openPrs();
+        if (isNew && (yield* isAllThere(needs))) {
+          yield* start(welcome, { left: yield* countLeftAlone(prs, needs.readers ?? []) }, { key: "welcome" });
+          yield* wasReady.set(Date.now());
+        }
         const open = new Map(prs.map(({ pr }) => [pr.url, pr]));
         yield* reportStuck(open);
         yield* reportOwed(open);
@@ -6186,4 +6529,4 @@ const cleanup = workflow(
   }),
 );
 
-export default [review, askForReview, noReview, tellThread, permission, watch, cleanup, warning];
+export default [review, askForReview, noReview, tellThread, permission, watch, cleanup, warning, welcome];
