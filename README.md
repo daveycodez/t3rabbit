@@ -80,7 +80,7 @@ In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one 
 
 You can have any PR on GitHub reviewed that your account can see, whoever opened it and whatever repo it is in. There are two ways:
 
-**In a T3 Code thread.** Say "have T3Rabbit review" and the link. The result comes back to that thread, or to the one it works for if it is a subagent. For your agents to know how, add this to your own `AGENTS.md` or `CLAUDE.md`:
+**In a T3 Code thread.** Say "have T3Rabbit review" and the link. The result comes back to that thread, or to the one it works for if it is a subagent. That is so even if someone pushes in the meantime. Only the thread that has the PR hears of the newer push instead. For your agents to know how, add this to your own `AGENTS.md` or `CLAUDE.md`:
 
 ```md
 If I ask for a review by T3Rabbit, run this for the PR, and then end your turn. The result comes as a message:
