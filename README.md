@@ -112,7 +112,7 @@ const REVIEWERS = {
 };
 ```
 
-- If several repos match, the last one counts, and only that. A repo that none matches gets T3 Code's default model.
+- If several repos match, the last one counts, and only that. A repo that none matches, or that one with a `"!"` leaves out, gets T3 Code's default model.
 - T3Rabbit takes the first ones that are set up in T3 Code and didn't write the PR. If there are too few, the one that wrote it helps out. `use` is 1 if you leave it out, and `Infinity` is all of them.
 - They all start at the same time, and none sees what the others find. You get one review and one message, with the names of all that took part. If two find the same problem, it is posted once, with both names.
 - If one fails or is at its usage limit, the next one on the list takes its place right away. If none is left, you get what the others found. Only when none of them works does T3Rabbit wait and try again.
@@ -147,14 +147,14 @@ const SECURITY_REVIEWERS = {
 };
 ```
 
-If it can't run just then, you get the rest of the review. The check on the PR stays pending until the security review is done, and T3Rabbit tries it until it works. Replies alone don't get one.
+If it can't run just then, you get the rest of the review. The check on the PR stays pending until the security review is done, and T3Rabbit tries it until it works. If you stop it, the check shows an error until the next push gets one. Replies alone don't get one.
 
 #### Who sees your code
 
 These lists also decide who gets to see your code:
 
 - A plain name only runs on the provider that makes the model: Codex, Claude, or Antigravity for Gemini. So Opus runs on Claude, on any account you have there. For one account, or for any other provider, add its id in T3 Code: `"opus@claude-work"`, `"omlx/qwen4@opencode"`.
-- `"default"` is T3 Code's default model. It reviews when none of the others is set up, or all of them are turned off for the project. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. If it fails, T3 Code's fallback model takes over, if you chose one. Take it out, and nothing that isn't on the list ever reviews.
+- `"default"` is T3 Code's default model. It reviews when none of the others is set up, or all of them are turned off for the project. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. If it fails, T3 Code's fallback model takes over, if you chose one. Take it out, and nothing that isn't on the list ever reviews. That only goes for repos that have a list, so keep `"*"`: a repo without one gets the default model.
 - With just one model on the list, no other takes over.
 - A provider that is turned off for a project (**Settings → Providers** in T3 Code, with the project selected) never reviews PRs of that project's repo, whoever opened them. If several projects have the repo, one that turns it off is enough. The next model on the list takes over. If none is left, there is no review, and T3 Code says so. A provider that is only on for some of the projects with the repo counts as turned off.
 - T3Rabbit goes by the projects on its own computer, and finds a project's repo by its git remotes. If you rename a repo on GitHub, change the remote too. What is turned off on a linked computer doesn't count.

@@ -128,7 +128,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
       }
       if (!asked.has(input.key)) {
         asked.set(input.key, input);
-        (/: needs security\?\/|\/which are the same\//.test(input.key) ? asides : turns).push(input);
+        (/: needs security\?\/|\/which are the same( \d+)?\//.test(input.key) ? asides : turns).push(input);
         if (its.thread === undefined) made.set(`thread-${input.key}`, input);
       }
       return yield* Effect.succeed({
