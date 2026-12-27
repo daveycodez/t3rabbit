@@ -499,8 +499,10 @@ const FOLDER_HERE = `(?:${[
 const T3_NAME = `(?:${[...new Set([".t3", ...MY_T3.map((folder) => basename(folder)).filter(Boolean)])].map(folderName).join("|")})`;
 /** The folder of a review, from the one that its reviewer runs in. It has the checkout and the diff. */
 const reviewHere = (slash: string) => String.raw`(?:(?:\.\.?${slash})+(?:${T3_NAME}${slash})?|${T3_NAME}${slash})t3rabbit${slash}runs${slash}[^\\/\s]+${slash}`;
+/** What a name in an address can have in brackets, as in "filter[name]=x". Any other "]" ends the address. */
+const IN_BRACKETS = String.raw`\[[\w.+%*$-]*\]`;
 /** An address on the web, which can look like it has a path of a computer. It ends where it really has one. */
-const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]|${FOLDER_HERE}))[^\s<>"'\x60),;|\]])*`;
+const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]|${FOLDER_HERE}))(?:${IN_BRACKETS}|[^\s<>"'\x60),;|\]]))*`;
 /** How a path of a Mac or Linux computer starts, up to the first name that can be anybody's. */
 const UNIX = [
   // Before those that only know how such a path starts, as these have the whole name of the folder.
@@ -554,6 +556,7 @@ const restsUpTo = (stop: string) => ({
   // It only does that here where it can't be a slash.
   both: restOf(stop, EITHER, String.raw`|\\(?!${IN_NAME})[ ()&'[\]]`, `(?:${EITHER})?`),
 });
+const BRACKETS = new RegExp(IN_BRACKETS, "g");
 const REST = restsUpTo("");
 const REST_OF_VALUE = restsUpTo(NEXT_VALUE);
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
@@ -598,7 +601,7 @@ const eachPath = (words: string, change: (path: string, isLine: boolean) => stri
       continue;
     }
     // Looks at each part of the text once, however many paths there are.
-    const isValue = start.index > query && /^[^\s<>"'`),;|\]]*=$/.test(words.slice(query, start.index));
+    const isValue = start.index > query && /^[^\s<>"'`),;|\]]*=$/.test(words.slice(query, start.index).replace(BRACKETS, ""));
     const rests = isValue ? REST_OF_VALUE : REST;
     const endOf = (rest: RegExp) => {
       rest.lastIndex = from;
