@@ -15,18 +15,19 @@ cp ../t3rabbit.ts check.ts
 # T3 Code's own files can have type errors under these settings, so only those of the workflow count.
 tsc=("$T3CODE"/node_modules/.pnpm/typescript@*/node_modules/typescript/lib/tsc.js)
 [ -f "${tsc[0]}" ] || { echo "No TypeScript in that checkout. Install its packages."; exit 1; }
-node "${tsc[0]}" -p tsconfig.json > "$types/log" &
+node "${tsc[0]}" -p tsconfig.json > "$types/log" & checking=$!
 
 half=$(($(node -p 'os.availableParallelism()') / 2))
 parts=${PARTS:-$((half < 1 ? 1 : half > 12 ? 12 : half))}
 [ -n "$1" ] && parts=1
 for i in $(seq 0 $((parts - 1))); do
-  ONLY="$1" CLAIMS=$([ -z "$1" ] && echo "$out") node test.ts "$i/run" > "$out/log-$i" 2>&1 &
+  ONLY="$1" CLAIMS=$([ -z "$1" ] && echo "$out") node test.ts "$i/run" > "$out/log-$i" 2>&1 & running[i]=$!
 done
-wait
+for part in "${running[@]}"; do wait "$part" || failed=1; done
+wait "$checking"
 if grep '^check' "$types/log"; then failed=1; else echo "types: ok"; fi
 # A part that ended early has not said how many passed, so what it did say is shown.
-for log in "$out"/log-*; do grep -q ' passed; ' "$log" || cat "$log"; done
+for log in "$out"/log-*; do grep -q ' passed; ' "$log" || { failed=1; cat "$log"; }; done
 cat "$out"/log-* | grep '^FAIL'
 cat "$out"/log-* | awk '/ passed; / { passed += $1; ran += $3; all = $5 } END { print passed " of " ran " passed, of " all " in all"; exit !(ran > 0 && passed == ran && (only || ran == all)) }' only=$([ -n "$1" ] && echo 1) || failed=1
 exit ${failed:-0}

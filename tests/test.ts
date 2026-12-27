@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -19,8 +20,11 @@ fs.writeFileSync(path.join(D, `gitconfig-${process.pid}`), "[user]\nname=T\nemai
 process.env.ENTITY_MESSAGE_POLL_INTERVAL = "100 millis";
 // Git itself. On a Mac, /usr/bin/git first looks for it, each time.
 process.env.FAKE_GIT = path.join(execFileSync("/usr/bin/git", ["--exec-path"], { encoding: "utf8" }).trim(), "git");
+process.env.FAKE_TOKEN = randomBytes(32).toString("hex");
 const quick = spawn(process.execPath, [path.join(D, "quick/server.js")], { stdio: ["pipe", "pipe", "inherit"] });
-process.env.FAKE_PORT = await new Promise<string>((ready, failed) => { quick.stdout.once("data", (port) => ready(String(port).trim())); quick.once("exit", () => failed(new Error("quick/server.js ended"))); });
+// Without it, tests that nothing happens would pass.
+quick.once("exit", (code, signal) => { console.error(`quick/server.js ended: ${signal ?? code}`); process.exit(1); });
+process.env.FAKE_PORT = await new Promise<string>((ready) => quick.stdout.once("data", (port) => ready(String(port).trim())));
 const { grade } = await import("./grade.ts");
 
 // ---- a real repo, and the state GitHub and T3 would report
