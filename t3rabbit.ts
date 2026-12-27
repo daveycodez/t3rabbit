@@ -57,7 +57,10 @@ const ALSO_REVIEW: Record<string, { readonly full?: ReadonlyArray<string>; reado
  */
 const REVIEW_ON_COMMENT = ["*"];
 
-/** Repos where a PR gets one review when someone asks you on GitHub to review it. A busy project can send many. */
+/**
+ * Repos where a PR gets one review when someone asks you on GitHub to review it. A busy project can send many. A commit
+ * that was reviewed already doesn't get another one this way.
+ */
 const REVIEW_ON_REQUEST: Array<string> = [];
 
 /** How often a PR with the `readOnly` reviewer gets a review or an answer in 24 hours, as strangers can push and reply all day. */
@@ -962,7 +965,8 @@ const hasPeople = (list: ReadonlyArray<string>, permission: string) =>
 /** Whether a list of people has this one, or null if that depends on whether they can push and GitHub can't tell. */
 const isIn = Effect.fn(function* (list: ReadonlyArray<string>, who: Opener, canPush: Effect.Effect<boolean | null>) {
   for (const entry of list.toReversed()) {
-    const is = isTeam(entry) ? yield* canPush : isAbout(entry, who);
+    // A bot's rights are those of its app, so it is only in a list by its name.
+    const is = isTeam(entry) ? !who.isBot && (yield* canPush) : isAbout(entry, who);
     if (is === null) return null;
     if (is) return !entry.startsWith("!");
   }
@@ -4645,7 +4649,10 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
       return found;
     }),
   );
-  const theirs = yield* Effect.forEach(
+  /** Those that were looked at and don't count. Anyone can write many, so GitHub is asked about each just once. */
+  const over: Record<string, number> = {};
+  const theirs: Array<Heard> = [];
+  yield* Effect.forEach(
     // GitHub can say that a PR changed before it shows the comment. The user's own must not be taken for someone else's.
     asking.filter(({ repo, changed }) => {
       if (myName === null) return false;
@@ -4655,28 +4662,35 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
     ({ repo, permission, changed }) =>
       orNone(
         Effect.gen(function* () {
-          const found: Array<Heard> = [];
+          const { full } = listsFor(repo);
+          /** Whether it can be from someone in `full`. The names of bots differ here, and "team" takes another request. */
+          const canCount = ({ login, type }: { readonly login: string; readonly type: string }) =>
+            type === "Bot"
+              ? Effect.succeed(full.some((entry) => !entry.startsWith("!") && entry.toLowerCase().endsWith("[bot]")))
+              : Effect.map(isIn(full, { isUser: false, isBot: false, name: login }, Effect.succeed(isPusher(permission) ? null : false)), (is) => is !== false);
           for (let page = 1; page <= 20; page++) {
             const all: ReadonlyArray<any> = yield* gh(`repos/${repo}/issues/comments?since=${new Date(from).toISOString()}&per_page=100&page=${page}`);
             for (const { node_id: id, body, user, html_url: link, created_at: createdAt, updated_at: updatedAt } of all) {
               if (user === null || last.done[id] !== undefined || createdAt !== updatedAt || !isNew(body ?? "", Date.parse(createdAt)) || !PR_LINK.test(link) || !has(REVIEW_ON_COMMENT, repoOf(link))) continue;
+              // The user's own isn't over with this, as the list of those can still be without it.
+              if (user.login.toLowerCase() === myName?.toLowerCase() || !(yield* canCount(user))) continue;
               // Those times only have seconds, so they miss an edit right after. Someone else can have made that.
               const { node }: any = yield* graphql(ONE_COMMENT, { id });
-              if (!node || node.lastEditedAt !== null || !ASKS.test(node.body)) continue;
-              const who = openerOf({ viewerDidAuthor: false, author: node.author });
-              if (who.name === "" || who.name.toLowerCase() === myName?.toLowerCase()) continue;
-              found.push({ id, url: link.split("#")[0]!, at: Date.parse(createdAt), by: { who, permission } });
+              const who = openerOf({ viewerDidAuthor: false, author: node?.author });
+              const at = Date.parse(createdAt);
+              if (!node || node.lastEditedAt !== null || !ASKS.test(node.body) || who.name === "") over[id] = at;
+              else theirs.push({ id, url: link.split("#")[0]!, at, by: { who, permission } });
             }
             if (all.length < 100) break;
           }
           heardIn.set(repo, { at: now, changed });
-          return found;
+          return [];
         }),
       ),
     { concurrency: 4 },
   );
-  const done: Record<string, number> = {};
-  for (const { id, url, at, by } of [...own, ...theirs.flat()].sort((a, b) => a.at - b.at)) {
+  const done = over;
+  for (const { id, url, at, by } of [...own, ...theirs].sort((a, b) => a.at - b.at)) {
     if (last.done[id] !== undefined) continue;
     const trusted = by === undefined ? true : yield* isTrusted(by.who, repoOf(url), by.permission, true);
     // If GitHub can't tell, a later look asks again for a while. Until then they aren't trusted.
@@ -4870,7 +4884,11 @@ const look = Effect.fn(function* () {
     }
     const run = active.get(pr.url);
     // Read again now that it is known what goes on: a review can have been for some of them, and be over since.
-    let asks = state?.asks?.length ? (Option.getOrUndefined(yield* stateOf(pr.url).get)?.asks ?? []) : [];
+    const latestState = state?.asks?.length ? Option.getOrUndefined(yield* stateOf(pr.url).get) : undefined;
+    let asks = latestState?.asks ?? [];
+    // Anyone who can have GitHub ask can do so over and over. The commit doesn't get another review for that.
+    const isNeedless = (ask: Ask) => ask.run === undefined && ask.from === "request" && latestState?.reviewed?.sha === pr.sha;
+    if (asks.some(isNeedless)) asks = Option.getOrUndefined(yield* changeAsks(pr.url, (last) => last.filter((ask) => !isNeedless(ask))))?.asks ?? [];
     /** Whether it waits until nobody has pushed for a while. */
     const isPatient = ({ from, isRetry }: Ask) => from === "request" || isRetry === true;
     const hasMoved = (ask: Ask) => ask.run === undefined && isPatient(ask) && ask.sha !== pr.sha;

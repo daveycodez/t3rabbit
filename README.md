@@ -98,7 +98,7 @@ Only fill in the owner, the repo and the number, and never paste the link itself
 
 T3Rabbit finds your own comments with one small request, in all repos at once. When this was measured, GitHub had new ones there within a few seconds, so a review starts within about half a minute.
 
-`REVIEW_ON_REQUEST` starts a review when someone picks you as a reviewer on GitHub. It is off, as a busy project can send many. Only requests to you count, not those to a team you are in, and only those from after you changed the setting. As anyone in the repo may have sent it, a stranger's PR waits 5 minutes, and `READ_ONLY_A_DAY` counts. If the review is posted on the PR, GitHub takes it as your answer to the request.
+`REVIEW_ON_REQUEST` starts a review when someone picks you as a reviewer on GitHub. It is off, as a busy project can send many. Only requests to you count, not those to a team you are in, and only those from after you changed the setting. As anyone in the repo may have sent it, a stranger's PR waits 5 minutes, and `READ_ONLY_A_DAY` counts. A request doesn't get a commit reviewed again that already has a finished review. A new commit can get one, and so can one whose review failed. The comment `t3rabbit review` and the command still review the same commit again. If the review is posted on the PR, GitHub takes it as your answer to the request.
 
 ### Other people's PRs
 
