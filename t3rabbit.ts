@@ -3177,7 +3177,7 @@ const linkTo = (pr: { readonly number: number; readonly url: string }) => `[PR $
 const checkOut = Effect.fn(function* (pr: Reviewing, runId: string) {
   const folder = runFolder(runId);
   const repo = repoFolder(pr.repo);
-  const files = { code: join(folder, "code"), diff: join(folder, "pr.diff"), base: "", into: "", gone: "", paths: [] as ReadonlyArray<string> };
+  const files = { code: join(folder, "code"), diff: join(folder, "pr.diff"), base: "", into: "", at: Date.now(), gone: "", paths: [] as ReadonlyArray<string> };
   const now = yield* prNow(pr.url);
   const gone = yield* whyNot(pr, now);
   if (gone !== "") return { ...files, gone };
@@ -3208,7 +3208,7 @@ const checkOut = Effect.fn(function* (pr: Reviewing, runId: string) {
   yield* note(pr.url, (state) => ({ ...state, paths }));
   return { ...files, base: base.trim(), into: now.base, paths };
 });
-const CheckedOut = Schema.Struct({ code: Schema.String, diff: Schema.String, base: Schema.String, into: Schema.String, gone: Schema.String, paths: Schema.Array(Schema.String) });
+const CheckedOut = Schema.Struct({ code: Schema.String, diff: Schema.String, base: Schema.String, into: Schema.String, at: Schema.Number, gone: Schema.String, paths: Schema.Array(Schema.String) });
 const CLOSED = "The PR is no longer open.";
 const NOT_FOUND = "GitHub can't find it, or doesn't let your account see it.";
 const REPLACED = "A newer push replaced this one.";
@@ -4132,12 +4132,14 @@ const review = workflow(
     // For someone else's PR, a thread only hears of what isn't on GitHub, until that is dealt with. That a security review
     // failed isn't there either on a public repo.
     const isHidden = lacks !== "" && !pr.isPrivate;
+    /** Whether it did what someone asked for. If the PR got another base branch while it went on, whoever asked since gets another one. */
+    const isDoneFor = (ask: Ask) => (ask.run === run.id || (ask.run === undefined && ask.sha === pr.sha && pr.of === "push")) && (ask.base === files.into || ask.at < files.at);
     const asked = yield* step(
       "who asked",
       { returns: Schema.Struct({ threads: Schema.Array(Schema.String), onGitHub: Schema.Boolean }) },
       // The watcher may not have seen those of the last seconds yet.
-      Effect.map(changeAsks(pr.url, (asks) => asks.map((ask) => (ask.run === run.id || (ask.run === undefined && ask.sha === pr.sha && pr.of === "push") ? { ...ask, run: run.id, isTold: true } : ask))), (state) => {
-        const its = Option.match(state, { onNone: () => [], onSome: ({ asks = [] }) => asks.filter((ask) => ask.run === run.id) });
+      Effect.map(changeAsks(pr.url, (asks) => asks.map((ask) => (isDoneFor(ask) ? { ...ask, run: run.id, isTold: true } : ask))), (state) => {
+        const its = Option.match(state, { onNone: () => [], onSome: ({ asks = [] }) => asks.filter((ask) => ask.run === run.id && ask.isTold) });
         return { threads: [...new Set(its.flatMap(({ to }) => (to === undefined ? [] : [to])))], onGitHub: its.some(({ from }) => from !== "command") };
       }),
     );

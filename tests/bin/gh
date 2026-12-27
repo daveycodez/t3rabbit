@@ -28,6 +28,8 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   fs.appendFileSync(path.join(F, "pr.log"), "pr now\n");
   // Someone pushes right after the last look.
   if (s.movesOn) { s.prs[0].sha = "f".repeat(40); delete s.movesOn; save(); }
+  // The PR gets another base branch after so many of these.
+  if (s.retargets) { if (--s.retargets.left < 0) { s.prs[0].base = s.retargets.to; delete s.retargets; } save(); }
   const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
   say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
