@@ -256,8 +256,10 @@ const Told = Schema.Struct({
   about: Schema.String,
   /** The thread that asked, or null for the one that has the PR. */
   for: Schema.NullOr(Schema.String),
-  /** Null if it was for a new thread. If T3 Code never said that it opened one, that can be any by now. */
+  /** Null if it was for a new thread. */
   threadId: Schema.NullOr(Schema.String),
+  /** What that was called, as long as nobody knows whether T3 Code opened it. */
+  title: Schema.optional(Schema.String),
   environment: Schema.optional(Schema.String),
   /** Without any of these the thread has it. This is the run that is still sending it, by its key. */
   going: Schema.optional(Schema.String),
@@ -280,7 +282,7 @@ const State = Schema.Struct({
   asks: Schema.optional(Schema.Array(Ask)),
   /** When someone last asked for a review, on a PR that is only known for that. Nobody looks at it in between. */
   onlyAsked: Schema.optional(Schema.Number),
-  /** Where the messages of reviews that have several went, while any of those can still be waiting. */
+  /** Which messages were for new threads, and where those of reviews that have several went, while any can still be waiting. */
   told: Schema.optional(Schema.Array(Told)),
   /** Whether it is the user's own in a repo that REVIEW leaves out, and gets reviews since they asked for one. */
   isFollowed: Schema.optional(Schema.Boolean),
@@ -458,9 +460,12 @@ const note = (url: string, change: (state: State) => State) =>
 
 type Spot = { readonly threadId: string | null; readonly environment?: string | undefined };
 const isAt = (a: Spot | null, b: Spot | null) => (a?.threadId ?? null) === (b?.threadId ?? null) && a?.environment === b?.environment;
-/** Notes what became of a message in a thread, if its review has several: that it got there if `how` says nothing else, or nothing for null. */
-const noteTold = (url: string, { about, to, nth }: Pick<Untold, "about" | "to" | "nth">, { threadId, environment }: Spot, how: Pick<typeof Told.Type, "going" | "unsure" | "isRefused"> | null = {}) =>
-  nth === undefined
+/**
+ * Notes what became of a message in a thread, if that is a new one or its review has several: that it got there if `how`
+ * says nothing else, or nothing for null.
+ */
+const noteTold = (url: string, { about, to, nth }: Pick<Untold, "about" | "to" | "nth">, { threadId, environment }: Spot, how: Pick<typeof Told.Type, "going" | "unsure" | "title" | "isRefused"> | null = {}) =>
+  nth === undefined && threadId !== null
     ? Effect.void
     : note(url, (state) => {
         const its = { about, for: to ?? null, threadId, ...(environment === undefined ? {} : { environment }) };
@@ -2167,6 +2172,15 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
     },
     /** Who hears what a thread asked for: itself wherever it moved, or the one that handed it the work. Null if it is archived or gone. */
     nowAt: (threadId: string): Author | null => asked.get(threadId) ?? null,
+    /** The threads of this computer with a title, also those that are archived: where each was, and every place it moved to. */
+    called: (title: string) =>
+      here.filter((thread) => thread.title === title).map((thread) => {
+        const places = [{ threadId: thread.threadId as string, environment: undefined as string | undefined }];
+        for (let to: Where | undefined = thread.movedTo; to && places.length < 20; to = find(to)?.movedTo) {
+          places.push({ threadId: to.threadId, environment: to.environmentId === home ? undefined : to.environmentId });
+        }
+        return places;
+      }),
     /** How the user can tell which thread it is. */
     nameOf: ({ threadId, environment }: Author) => {
       const title = find({ environmentId: environment ?? home, threadId })?.title;
@@ -4996,12 +5010,47 @@ const look = Effect.fn(function* () {
     const asker = message.to === undefined ? null : all.nowAt(message.to);
     const author = asker ?? owner;
     const to = author?.threadId ?? null;
+    const noted = Effect.map(stateOf(url).get, (state) => (Option.getOrUndefined(state)?.told ?? []).filter(({ about }) => about === message.about));
+    const isIts = (one: typeof Told.Type) => one.for === (message.to ?? null);
+    // T3 Code may have opened a new thread and never said so. That can be archived by now, or have moved.
+    let mayBeOpen = false;
+    for (const one of yield* noted) {
+      const { unsure } = one;
+      if (one.threadId !== null || unsure === undefined) continue;
+      const its = { ...message, to: one.for ?? undefined };
+      const looked = yield* Effect.forEach(all.called(one.title ?? ""), (places) =>
+        Effect.map(
+          Effect.forEach(places, (place) =>
+            Effect.match(hasMessage(place, unsure, message.since), {
+              onSuccess: (has): boolean | null => has,
+              // Null if its device doesn't say so now.
+              onFailure: (error) => (isNotFound(error, place.threadId) ? false : null),
+            }),
+          ),
+          (has) => ({ places, has }),
+        ),
+      );
+      const it = looked.find(({ has }) => has.includes(true));
+      if (it !== undefined) {
+        yield* noteTold(url, its, one);
+        for (const place of it.places) yield* noteTold(url, its, place);
+      } else if (author === null) {
+        // It can take T3 Code a while. The message it was for comes back when that is over.
+        if (looked.some(({ has }) => has.includes(null)) || (!isIts(one) && now - one.at < 5 * MINUTE)) mayBeOpen = true;
+        else yield* noteTold(url, its, one, null);
+      }
+    }
+    if (mayBeOpen) continue;
+    if (author === null && (yield* noted).some((one) => isIts(one) && isAt(one, author) && one.unsure === undefined && !one.isRefused)) {
+      // The new thread that got it is archived.
+      yield* forget;
+      continue;
+    }
     /** Whether the user has to allow a message first. A yes is for one thread, or for a new one. */
     const isBarredAt = ({ careful, isClean, allowed }: Untold) => careful === true && !isClean && (allowed === undefined || allowed.to !== to);
     const isBarred = isBarredAt(message);
     if (message.isReport && message.nth !== undefined) {
       // Two that asked can be for the same thread by now, as when one moved or is the helper of the other. That gets just one.
-      const noted = Effect.map(stateOf(url).get, (state) => (Option.getOrUndefined(state)?.told ?? []).filter(({ about }) => about === message.about));
       // What goes on is read before the rest: once a run is over, it has noted what became of its message, or left it for another try.
       const going: Array<string> = [];
       for (const { going: key } of yield* noted) {
@@ -5012,9 +5061,8 @@ const look = Effect.fn(function* () {
       const told = yield* noted;
       const here = told.filter((one) => isAt(one, author));
       let isToo = here.some((one) => (one.isRefused ? isBarred : one.unsure === undefined));
-      // One that may have opened a new thread finds it by its title, or tries again.
-      let waits = here.some((one) => isActive(one) || (author === null && one.unsure !== undefined && left.some(({ to: by }) => (by ?? null) === one.for)));
-      // New ones are only opened on this computer.
+      let waits = here.some(isActive);
+      // A new one can have another title by now. They are only opened on this computer.
       for (const one of author === null ? [] : told.filter((one) => isAt(one, author) || (one.threadId === null && author.environment === undefined))) {
         if (isToo || one.unsure === undefined || isActive(one)) continue;
         const has = yield* Effect.option(hasMessage(author!, one.unsure, message.since));
@@ -5078,7 +5126,7 @@ const look = Effect.fn(function* () {
             : { ...rest, opened: title, tries: message.tries + 1, notBefore: now + (message.tries < 2 ? 5 : 60) * MINUTE },
         );
         const isNew = { threadId: null };
-        yield* noteTold(url, message, isNew, { unsure: message.message.slice(0, 500) });
+        yield* noteTold(url, message, isNew, { unsure: message.message.slice(0, 500), title });
         // If the project is why it failed, the next try does without.
         yield* Effect.matchEffect(openThread(pr, title, forNewThread(message), message.opened === undefined, message.isReport === true), {
           onSuccess: (threadId) =>
@@ -5112,7 +5160,8 @@ const look = Effect.fn(function* () {
     }
     const { failed: _, ...rest } = its;
     const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
-    const key = `${url}@${message.about}/${message.tries}${suffixOf(message)}`;
+    // With the space, it isn't how the keys of later tries start.
+    const key = `${url}@${message.about}/${message.tries}${suffixOf(message) || " "}`;
     yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key, unsure: message.message.slice(0, 500) });
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key, subject: url });
     yield* forget;
