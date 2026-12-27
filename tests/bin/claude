@@ -9,7 +9,7 @@ if (a[0] === "sandbox") process.exit(s.leaks ? require("child_process").spawnSyn
 // What it says about its settings, which `codexHas` can change. It ends once nobody asks any more.
 if (a[0] === "app-server") {
   const has = { layers: [], requirements: null, profile: "t3rabbit", ...s.codexHas }, results = [{}, { layers: [{ name: { type: "sessionFlags" }, config: { a: 1 } }, { name: { type: "system" }, config: {} }, ...has.layers] }, { requirements: has.requirements }, { approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false }, activePermissionProfile: { id: has.profile, extends: null }, instructionSources: [] }];
-  require("readline").createInterface({ input: process.stdin }).on("line", (l) => { const { id } = JSON.parse(l); if (id !== undefined) console.log(JSON.stringify({ id, result: results[id] })); });
+  require("readline").createInterface({ input: process.stdin }).on("line", (l) => { const { id, method } = JSON.parse(l); fs.appendFileSync(path.join(F, "app-server.log"), `${method}\n`); if (id !== undefined) console.log(JSON.stringify({ id, result: results[id] })); });
   return;
 }
 const brief = fs.readFileSync(0, "utf8"), log = path.join(F, "tools.log"), code = path.join(process.cwd(), "code");

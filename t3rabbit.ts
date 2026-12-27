@@ -227,6 +227,8 @@ const State = Schema.Struct({
   full: Schema.optional(Schema.String),
   /** Whether someone who wasn't trusted then has pushed to it, or GitHub couldn't say who did. That is still in there, so this stays. */
   strangers: Schema.optional(Schema.Boolean),
+  /** Since when GitHub can't tell for a commit whether all who pushed are trusted, by the first full review that ended for that. */
+  unsure: Schema.optional(Schema.Struct({ sha: Schema.String, since: Schema.Number })),
   /** When the reviewer that can only read was last started. */
   readOnly: Schema.optional(Schema.Array(Schema.Number)),
   /** Why a security review was asked for that has failed since. The next review makes up for it. */
@@ -1077,7 +1079,8 @@ const whyNot = Effect.fn(function* (pr: Reviewing, now: PrNow) {
   const by = yield* reviewerBySettings(now.opener, pr.repo, now.permission, true);
   const { full, strangers } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
   const taint = note(pr.url, (state) => ({ ...state, strangers: true }));
-  if (!strangers && isByStranger(by, pr.sha, full)) yield* taint;
+  // The watcher may not have seen a newer push yet, and their access can be back by the time it does.
+  if (!strangers && [pr.sha, now.sha].some((sha) => isByStranger(by, sha, full))) yield* taint;
   if (by.gets === null) return yield* Effect.fail(new Error(`GitHub can't tell just now whether ${now.opener.name} can push to ${pr.repo}.`));
   if (by.gets === "none") return OFF_LIST;
   if (pr.reviewer === "full") {
@@ -1085,6 +1088,7 @@ const whyNot = Effect.fn(function* (pr: Reviewing, now: PrNow) {
     const pushed = yield* whoPushed(now.opener, now.head, pr.sha, full, pr.repo, now.permission, true);
     if (pushed === "strangers" || pushed === "unknown") yield* taint;
     // If GitHub can't tell just now, the watcher waits for that a little, and then has the other reviewer do it.
+    if (pushed === "unsure") yield* note(pr.url, (state) => (state.unsure?.sha === pr.sha ? state : { ...state, unsure: { sha: pr.sha, since: Date.now() } }));
     if (pushed !== "trusted") return NOT_TRUSTED;
   }
   return whatChanged(pr, now) || (now.sha === pr.sha ? "" : REPLACED);
@@ -1171,7 +1175,8 @@ const ownWords = (html: string) => {
     .trim();
 };
 const COMMENT_ROOM = 60_000;
-const cutTo = (words: string, room: number) => (words.length <= room ? words : `${words.slice(0, room)}… (cut short)`);
+const CUT = "… (cut short)";
+const cutTo = (words: string, room: number) => (words.length <= room ? words : `${words.slice(0, room)}${CUT}`);
 
 /** `agent` is the user or their agent, and `opener` whoever else opened the PR. */
 const Reply = Schema.Struct({ says: Schema.String, at: Schema.String, by: Schema.Literals(["reviewer", "agent", "opener"]), run: Schema.String });
@@ -1905,8 +1910,6 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
       const last = before && find({ environmentId: before.environment ?? home, threadId: before.threadId });
       return (best?.isStacked === false ? best.author : undefined) ?? (last && ownerOf(last)?.author) ?? best?.author ?? null;
     },
-    /** Whether a thread has this title. */
-    isCalled: ({ threadId, environment }: Author, title: string) => find({ environmentId: environment ?? home, threadId })?.title === title,
     /** Whether a thread is on a device that is off. */
     isOff: ({ environment }: Author) => environment !== undefined && isOff(environment),
     /** Whether any device is off, which may have a thread that nobody knows of here. */
@@ -2430,10 +2433,10 @@ const PASSED_ON = /^(?:PATH|HOME|USER|LOGNAME|LANG|LC_ALL|TMPDIR|(?:https?|all|n
 const bareEnv = Object.fromEntries(Object.entries(env).filter(([name]) => PASSED_ON.test(name)));
 
 /**
- * Runs a tool in a folder and returns what it says. `check` sees each line as it comes, and ends the tool if it throws. With
- * `isTalk`, its input stays open until `check` returns true.
+ * Runs a tool in a folder. `check` sees each line that it says as it comes, and ends the tool if it throws. With `isTalk`,
+ * `check` can say more to it, and its input stays open until that says null.
  */
-const runTool = (command: string, args: ReadonlyArray<string>, folder: string, more: Record<string, string>, input: string, minutes: number, check: (line: string) => boolean | void = () => {}, isTalk = false) =>
+const runTool = (command: string, args: ReadonlyArray<string>, folder: string, more: Record<string, string>, input: string, minutes: number, check: (line: string, say: (more: string | null) => void) => void = () => {}, isTalk = false) =>
   Effect.tryPromise({
     try: (signal) =>
       new Promise<void>((resolve, reject) => {
@@ -2455,13 +2458,14 @@ const runTool = (command: string, args: ReadonlyArray<string>, folder: string, m
         };
         const timer = setTimeout(() => end(new Error(`it was not done after ${count(minutes, "minute")}`)), minutes * MINUTE);
         signal.addEventListener("abort", () => end(new Error("it was stopped")));
+        const say = (more: string | null) => void (more === null ? tool.stdin.end() : tool.stdin.write(more));
         let line = "";
         let said = "";
         tool.stdout.setEncoding("utf8").on("data", (some: string) => {
           const lines = (line + some).split("\n");
           line = lines.pop()!;
           try {
-            for (const one of lines) if (why === null && check(one) && isTalk) tool.stdin.end();
+            for (const one of lines) if (why === null) check(one, say);
           } catch (error) {
             end(error as Error);
           }
@@ -2608,27 +2612,25 @@ const askCodex = Effect.fn(function* ({ command, home = join(HOME, ".codex") }: 
 
   // That had to be told which limits to try. So Codex also has to say that a thread with the settings of the review gets
   // them, and that nothing else on this computer, or from a company, sets anything for it. This asks no model.
-  const asks = [
-    { id: 0, method: "initialize", params: { clientInfo: { name: "t3rabbit", version: "1" }, capabilities: { experimentalApi: true } } },
-    { method: "initialized" },
-    { id: 1, method: "config/read", params: { includeLayers: true, cwd: folder } },
-    { id: 2, method: "configRequirements/read" },
-    { id: 3, method: "thread/start", params: { cwd: folder, ephemeral: true } },
-  ];
+  const asking = (...all: ReadonlyArray<object>) => all.map((one) => `${JSON.stringify(one)}\n`).join("");
   const answered = new Set<number>();
-  yield* runTool(command, ["app-server", ...settings], folder, its, asks.map((one) => `${JSON.stringify(one)}\n`).join(""), 1, (line) => {
-    if (line.trim() === "") return false;
+  yield* runTool(command, ["app-server", ...settings], folder, its, asking({ id: 0, method: "initialize", params: { clientInfo: { name: "t3rabbit", version: "1" }, capabilities: { experimentalApi: true } } }), 1, (line, say) => {
+    if (line.trim() === "") return;
     const { id, result, error } = JSON.parse(line);
-    if (id === undefined) return false;
+    if (id === undefined) return;
     if (result === undefined) throw new Error(`it can't say how it is set up: ${error?.message}`);
-    const others = id === 1 && result.layers.filter(({ name, config }: any) => name.type !== "sessionFlags" && Object.keys(config).length > 0);
+    const others = id === 1 ? result.layers.filter(({ name, config }: any) => name.type !== "sessionFlags" && Object.keys(config).length > 0) : [];
     if (others.length > 0 || (id === 2 && result.requirements !== null)) throw new Error("this computer or a company has settings of its own for it, which can change what it may do");
     if (id === 3) {
       const { approvalPolicy, sandbox, activePermissionProfile: its, instructionSources } = result;
       const isLimited = approvalPolicy === "never" && sandbox.type === "readOnly" && sandbox.networkAccess === false && its?.id === "t3rabbit" && its.extends === null;
       if (!isLimited || instructionSources.length > 0) throw new Error("it doesn't take the limits it is given");
     }
-    return answered.add(id).size === 4;
+    answered.add(id);
+    if (id === 0) say(asking({ method: "initialized" }, { id: 1, method: "config/read", params: { includeLayers: true, cwd: folder } }, { id: 2, method: "configRequirements/read" }));
+    // A thread starts what the settings have, such as MCP servers. So it only gets one once those are fine.
+    else if (id === 3) say(null);
+    else if (answered.has(1) && answered.has(2)) say(asking({ id: 3, method: "thread/start", params: { cwd: folder, ephemeral: true } }));
   }, true);
   if (answered.size < 4) return yield* Effect.fail(new Error("codex: it didn't say how it is set up"));
 
@@ -2774,12 +2776,13 @@ const itemOf = ({ where, problem }: Point) => `- ${where.split(LINE).join(" ")}:
 /** Joins these if there is room. Otherwise each is cut, so that there is something of all. */
 const fit = (parts: ReadonlyArray<string>, room: number) => {
   const all = parts.join("");
-  return all.length <= room ? all : parts.map((part) => cutTo(part, Math.floor(room / parts.length))).join("");
+  return all.length <= room ? all : parts.map((part) => cutTo(part, Math.max(0, Math.floor(room / parts.length) - CUT.length))).join("");
 };
 /** An open comment in a list for its agent, with all it takes to fix it, reply to it and resolve it. */
 const commentItem = (comment: Comment, room: number) => {
   const replies = comment.replies.map(({ by, says }) => `\n\n  ${by === "reviewer" ? NAME : "You or the user"} replied: ${says.split(LINE).join("\n").replace(/\n(?=.)/g, "\n  ")}`);
-  return `${fit([itemOf(comment), ...replies], room)}\n\n  [Its comment](${comment.url}), thread \`${comment.id}\``;
+  const link = `\n\n  [Its comment](${comment.url}), thread \`${comment.id}\`\n\n`;
+  return `${fit([itemOf(comment), ...replies], room - link.length)}${link.trimEnd()}`;
 };
 /** Counts comments by how bad they are, with a link on the count if there is one. */
 const rated = (points: ReadonlyArray<Pick<Found, "severity">>, link?: string) => {
@@ -3374,13 +3377,17 @@ const review = workflow(
         }),
       );
     });
-    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "comments">) =>
-      step(
+    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
+      // After the line that says who it is from.
+      const message = cutTo(onlyReads ? says.replace("\n\n", () => `\n\n${CAREFUL}\n\n`) : says, MESSAGE_ROOM);
+      // The user only said yes to what they saw, so the reminder has nothing that was cut off here.
+      const comments = more.comments.filter(({ item }) => message.includes(item));
+      return step(
         "leave a message",
         { returns: Schema.Void },
-        // After the line that says who it is from.
-        untoldOf(pr.url).set({ ...more, sha: pr.sha, number: pr.number, message: onlyReads ? says.replace("\n\n", () => `\n\n${CAREFUL}\n\n`) : says, careful: onlyReads, about: run.id, since: Date.now(), tries: 0, notBefore: 0 }),
+        untoldOf(pr.url).set({ ...more, comments, sha: pr.sha, number: pr.number, message, careful: onlyReads, about: run.id, since: Date.now(), tries: 0, notBefore: 0 }),
       );
+    };
 
     if (pr.of === "replies") {
       if (open.length === 0) {
@@ -3444,7 +3451,7 @@ const review = workflow(
           says += `[${count(onGitHub.length, "change")}](${onGitHub[0]!.url}) ${onGitHub.length === 1 ? "is" : "are"} still needed. Make ${them(onGitHub.length)} and push, then resolve ${onGitHub.length === 1 ? "the" : "each"} comment. ${ONLY_THIS}\n\n${comments.map(({ item }) => item).join("\n\n")}\n\n${HOW_TO_REPLY}`;
           if (inThread.length > 0) says += `\n\n${inThread.length === 1 ? "This one is still needed too. It isn't" : "These are still needed too. They aren't"} on GitHub because the repo is public:\n\n${list}`;
         } else says += `${inThread.length === 1 ? "this change is" : "these changes are"} still needed. Make ${them(inThread.length)} and push. ${ONLY_THIS}\n\n${list}`;
-        yield* tell(cutTo(says, MESSAGE_ROOM), { asks: onGitHub.length > 0, finds: needed, comments });
+        yield* tell(says, { asks: onGitHub.length > 0, finds: needed, comments });
       }
       return { result: `${names} insists on ${insisted.length} of ${rulings.length}.` };
     }
@@ -3778,7 +3785,7 @@ const review = workflow(
     const isHidden = lacks !== "" && !pr.isPrivate;
     if (pr.by === undefined || isHidden || kept.length + (before.state.kept ?? []).length > 0) {
       const finds = (asks ? Math.max(posted.length, forAgent.length) : 0) + kept.length + stillKept.length;
-      yield* tell(cutTo(says, MESSAGE_ROOM), { asks, finds, lacks: isHidden, isClean: found + finds === 0, comments });
+      yield* tell(says, { asks, finds, lacks: isHidden, isClean: found + finds === 0, comments });
     }
     const went = left === 0 ? "nothing found" : left === found ? count(found, "finding") : `${count(found, "finding")}, ${left} open`;
     yield* title(`${label}: ${went}`);
@@ -4230,8 +4237,10 @@ const look = Effect.fn(function* () {
     // One PR that this can't be told of doesn't hold up the others. It isn't reviewed until it can.
     const who = gets === "readOnly" || state?.strangers ? null : yield* Effect.orElseSucceed(whoPushed(opener, head, pr.sha, state?.full, pr.repo, permission), () => "down" as const);
     if (who === "strangers" || who === "unknown") yield* change(pr.url, { strangers: true });
+    // GitHub can say yes here and fail each time a review asks again. So that only goes on for as long, however often it starts.
+    const isUnsure = state?.unsure?.sha === pr.sha && state.full !== pr.sha && now - state.unsure.since >= PUSHER_WAIT;
     const reviewer: Reviewer | null =
-      who === "trusted" ? "full" : who === "down" || (who === "unsure" && isPushed && now - since < PUSHER_WAIT) ? null : "readOnly";
+      who === "trusted" ? isUnsure ? "readOnly" : "full" : who === "down" || (who === "unsure" && isPushed && now - since < PUSHER_WAIT) ? null : "readOnly";
     const isSpent = reviewer === "readOnly" && startsOf(state).length >= READ_ONLY_A_DAY;
     if (isPushed) {
       const run = yield* reviewOf(pr.url);
@@ -4340,11 +4349,8 @@ const look = Effect.fn(function* () {
           : Option.getOrUndefined(last),
       );
     });
-    /** A yes is for one thread. The one that was opened after it counts too, also if T3 Code never said so. */
-    const isAllowed =
-      message.allowed !== undefined &&
-      (message.allowed.to === to || (message.allowed.to === null && author !== null && message.opened !== undefined && all.isCalled(author, message.opened)));
-    const isBarred = message.careful === true && !message.isClean && !isAllowed;
+    /** A yes is for one thread, or for a new one. */
+    const isBarred = message.careful === true && !message.isClean && (message.allowed === undefined || message.allowed.to !== to);
     if (author === null) {
       if (message.sent?.arrived) {
         // The thread that got it is archived or gone.
@@ -4361,9 +4367,9 @@ const look = Effect.fn(function* () {
         const change = (to: Partial<Untold>) =>
           untoldOf(url).update((last) => (Option.isSome(last) && last.value.about === message.about ? { ...last.value, ...to } : Option.getOrUndefined(last)));
         const { failed: _, ...rest } = message;
-        const what = `${pr.repo.split("/")[1]}#${pr.number}`;
         // Its agent can read the title of its thread, and that of the PR can be anybody's words.
-        const title = `${message.finds === 0 ? "Reviewed" : `Fix ${count(message.finds, "finding")}`}: ${message.careful ? what : `${pr.title} (${what})`}`;
+        const what = message.careful ? `${pr.repo}#${pr.number}` : `${pr.title} (${pr.repo.split("/")[1]}#${pr.number})`;
+        const title = `${message.finds === 0 ? "Reviewed" : `Fix ${count(message.finds, "finding")}`}: ${what}`;
         yield* untoldOf(url).update((last) =>
           Option.isSome(last) && last.value.about !== message.about
             ? last.value
@@ -4389,12 +4395,19 @@ const look = Effect.fn(function* () {
       continue;
     }
     if (all.isOff(author)) continue;
+    let its = message;
     if (isBarred) {
-      yield* askFirst();
-      continue;
+      // It can be the new one that the user said yes to, if T3 Code never said that it was opened. Another one can have the same title.
+      const isIt = message.opened !== undefined && message.allowed?.to === null ? yield* Effect.option(hasMessage(author, message.message, message.since)) : Option.some(false);
+      if (Option.isNone(isIt)) continue;
+      if (!isIt.value) {
+        yield* askFirst();
+        continue;
+      }
+      its = { ...message, sent: { threadId: author.threadId, arrived: true }, allowed: { to } };
     }
-    const { failed: _, ...rest } = message;
-    const sent = message.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
+    const { failed: _, ...rest } = its;
+    const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key: `${url}@${message.about}/${message.tries}`, subject: url });
     yield* forget;
     yield* note(url, (last) => ({ ...last, author }));
