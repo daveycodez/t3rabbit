@@ -283,7 +283,8 @@ const State = Schema.Struct({
   author: Schema.optional(Author),
   /**
    * Whether the check or the comment has to be shown again once a look finds the PR open here, also if none has seen it closed:
-   * GitHub was told that a security review won't come any more, or the check was taken over under another name of the repo.
+   * GitHub was told that a security review won't come any more, or the check was taken over under another name of the repo, or
+   * a review ended as something changed. It waits until something may be posted there.
    */
   stale: Schema.optional(Schema.Boolean),
   /** When the PR closed. Kept for a while, so that reopening it is not taken for a push. */
@@ -1786,7 +1787,7 @@ const showPending = Effect.fn(function* (pr: Pr, says: string) {
 /**
  * Shows how it went on a commit that has no status, if its check is pending. The watcher tries until that is there. If a
  * security review is still to come, it stays pending, and that one ends it. Where no check is pending, it only says why if
- * the PR is open and something may be posted there.
+ * something may be posted there, and not that the PR closed.
  */
 const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "success" | "error" = "error") {
   const state = Option.getOrUndefined(yield* stateOf(pr.url).get);
@@ -1796,7 +1797,7 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
   if (says === CANT_RUN) return yield* showCheck(pr, is, says);
   const isThere = is !== "error" || its.check.startsWith("pending");
   const now = isThere ? undefined : Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
-  const isOff = now !== undefined && (!now.open || whyOff(pr, now) !== "");
+  const isOff = now !== undefined && (says === CLOSED || whyOff(pr, now) !== "");
   const isUp = isOff || ((isThere || now !== undefined) && (yield* isChecked(pr, is, says)));
   // Until the next try, comments can be resolved and the repo can become public. So that one doesn't have the counts.
   const next = { is, says: is === "error" ? says : `Reviewed${is === "pending" ? `. ${STILL_OWED}` : ""}` };
@@ -3550,6 +3551,7 @@ const review = workflow(
             ...state,
             sha: pr.of === "push" && state.sha === pr.sha ? "" : state.sha,
             again: end.id,
+            stale: true,
           }));
         } else if (pr.of === "security") {
           // The user ended it. One that breaks off is only paused, and still owed.
@@ -4741,7 +4743,7 @@ const refreshPending = Effect.fn(function* () {
     for (const { sha, check, next } of left) {
       // Where nothing is posted any more, only one that is pending still has to end.
       if (!pr.posts && !check.startsWith("pending")) {
-        yield* note(url, ({ pending = [], ...state }) => ({ ...state, pending: pending.filter((one) => one.sha !== sha) }));
+        yield* note(url, ({ pending = [], ...state }) => ({ ...state, stale: state.stale || state.owed?.sha === sha, pending: pending.filter((one) => one.sha !== sha) }));
         continue;
       }
       if (next !== undefined && next.is !== "pending") {
@@ -4902,7 +4904,7 @@ const look = Effect.fn(function* () {
   const open = new Map(prs.map(({ pr }) => [pr.url, pr]));
   for (const [url, state] of states) {
     if (open.has(url)) {
-      if (state.closed !== undefined || state.stale) yield* note(url, ({ closed: _, ...rest }) => showsOwed(rest));
+      if (state.closed !== undefined || (state.stale && open.get(url)!.posts)) yield* note(url, ({ closed: _, ...rest }) => showsOwed(rest));
     } else if (state.closed === undefined) {
       // GitHub said that there is no such repo, or that the user can't see it any more. Or it has another name now: then a
       // check that is pending still has to end.
