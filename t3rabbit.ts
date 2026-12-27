@@ -4188,7 +4188,7 @@ const review = workflow(
     yield* title(`${label}: ${went}`);
     // Last, as a review that breaks off before this has to be there for the next request.
     if (pr.of === "push") {
-      yield* step("note that it is done", { returns: Schema.Void }, Effect.asVoid(note(pr.url, (state) => ({ ...state, finished: [...(state.finished ?? []).filter((sha) => sha !== pr.sha), pr.sha].slice(-100) }))));
+      yield* step("note that it is done", { returns: Schema.Void }, Effect.asVoid(note(pr.url, (state) => ({ ...state, finished: [...new Set([...(state.finished ?? []), pr.sha])] }))));
     }
     return { result: `${by}: ${went}.`, points: [...posted, ...kept], ...(noSecurity === null ? {} : { security: noSecurity }) };
   }),
