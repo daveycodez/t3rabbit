@@ -1785,14 +1785,16 @@ const showPending = Effect.fn(function* (pr: Pr, says: string) {
 });
 /**
  * Shows how it went on a commit that has no status, if its check is pending. The watcher tries until that is there. If a
- * security review is still to come, it stays pending, and that one ends it.
+ * security review is still to come, it stays pending, and that one ends it. One that waits to be shown again isn't there, so
+ * there is nothing to end.
  */
 const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "success" | "error" = "error") {
   const state = Option.getOrUndefined(yield* stateOf(pr.url).get);
-  if (!state?.pending?.some(({ sha }) => sha === pr.sha)) return;
+  const its = state?.pending?.find(({ sha }) => sha === pr.sha);
+  if (its === undefined) return;
   // That review still goes on, and ends it later.
   if (says === CANT_RUN) return yield* showCheck(pr, is, says);
-  const isUp = yield* isChecked(pr, is, says);
+  const isUp = (its.check === "" && is === "error") || (yield* isChecked(pr, is, says));
   // Until the next try, comments can be resolved and the repo can become public. So that one doesn't have the counts.
   const next = { is, says: is === "error" ? says : `Reviewed${is === "pending" ? `. ${STILL_OWED}` : ""}` };
   yield* note(pr.url, ({ pending = [], ...state }) => ({
@@ -2041,6 +2043,18 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       return { ...state, status: { ...status, failed: { tries, notBefore: retryAt(tries) } } };
     }),
   );
+});
+/**
+ * Shows that a security review is still to come, if that still has to get to GitHub. Nothing else shows it while that review
+ * goes on.
+ */
+const showOwed = Effect.fn(function* (pr: Pr) {
+  const state = Option.getOrUndefined(yield* stateOf(pr.url).get);
+  if (state?.status?.failed !== undefined) yield* showStatus(pr);
+  const next = state?.pending?.find(({ sha }) => sha === pr.sha)?.next;
+  if (next?.is !== "pending") return;
+  const now = Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
+  if (now?.open && now.sha === pr.sha && whyOff(pr, now) === "") yield* endCheck(pr, next.says, "pending");
 });
 /**
  * Says why a commit gets no review, or no more of it: on the commit, and in the PR's comment if that goes by this commit or
@@ -3549,6 +3563,7 @@ const review = workflow(
         "show that it started",
         { returns: Schema.Void },
         Effect.gen(function* () {
+          if (pr.of === "security") yield* showOwed(pr);
           // The comment only changes once this is done, but it goes by this one now. The one of a push says who reviews first.
           if (pr.of !== "push") yield* setStatus(pr.url, (last) => last && { ...last, run: run.id });
           // The check of one that comes after the rest says already that it is to come.
@@ -5007,11 +5022,7 @@ const look = Effect.fn(function* () {
         started++;
         going++;
       } else if (owed !== undefined) {
-        // What still has to get to GitHub is shown first, as nothing else shows it while this one goes on.
-        const left = Option.getOrUndefined(yield* stateOf(pr.url).get);
-        const waits = left?.pending?.find(({ sha, next }) => sha === pr.sha && next?.is === "pending")?.next;
-        if (pr.posts && left?.status?.failed !== undefined) yield* showStatus(pr);
-        if (pr.posts && waits !== undefined) yield* endCheck(pr, waits.says, waits.is);
+        if (pr.posts) yield* showOwed(pr);
         const key = `${pr.url}@${pr.sha}${ONLY_SECURITY}${owed.since}/${owed.tries} ${state.again ?? ""}`;
         yield* start(review, { ...pr, reviewer, shows: pr.posts, author: state.author ?? null, of: "security" }, { key, subject: pr.url });
         yield* noteStart({ ...pr, reviewer });
