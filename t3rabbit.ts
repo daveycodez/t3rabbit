@@ -489,7 +489,7 @@ const writtenAs = (folder: string) => {
 /** Both of them. One that is in another comes first, as the first that fits is taken. */
 const FOLDERS = [...new Set([...MY_T3, MY_HOME])].toSorted((a, b) => b.length - a.length);
 /** Where T3 Code's folder is in the home folder. The usual one is left out, as `~/.t3` says nothing about anyone. */
-const T3_IN_HOME = MY_T3.filter((folder) => folder.startsWith(`${MY_HOME}/`) && folder !== join(MY_HOME, ".t3")).map((folder) => namesOf(folder.slice(MY_HOME.length)));
+const T3_IN_HOME = FOLDERS.filter((folder) => folder.startsWith(`${MY_HOME}/`) && folder !== join(MY_HOME, ".t3")).map((folder) => namesOf(folder.slice(MY_HOME.length)));
 /** The start of a path in one of them, also with "~" for the home folder. */
 const FOLDER_HERE = `(?:${[
   ...FOLDERS.map(writtenAs),
@@ -584,10 +584,15 @@ const isFile = (name: string, folder: string) =>
 const eachPath = (words: string, change: (path: string, isLine: boolean) => string) => {
   let out = "";
   let done = 0;
+  /** Where the last address stopped, as a path follows. */
+  let query = words.length;
   START.lastIndex = 0;
   for (let start = START.exec(words); start !== null; start = START.exec(words)) {
     const from = START.lastIndex;
-    if (start.groups!.address !== undefined) continue;
+    if (start.groups!.address !== undefined) {
+      query = from;
+      continue;
+    }
     const endOf = (rest: RegExp) => {
       rest.lastIndex = from;
       rest.exec(words);
@@ -600,6 +605,11 @@ const eachPath = (words: string, change: (path: string, isLine: boolean) => stri
     const quote = QUOTES[words[start.index - 1] ?? ""];
     const quoted = quote === undefined ? "" : words.slice(from, from + 500).split(quote, 2);
     if (quoted.length === 2 && !/ -| &&|[|;\n]|^\S*\.\w{1,8}[\s:]/.test(quoted[0]!)) end = Math.max(end, from + quoted[0]!.replace(/:\d[\d:-]*$/, "").length);
+    // In an address it ends where the next value starts, or a "#" that no other folder follows.
+    if (start.index > query && /^[^\s<>"'`]*=$/.test(words.slice(query, start.index))) {
+      const next = words.slice(from, end).search(/&(?=[\w.-]+=)|#(?![^\s&]*[\\/])/);
+      if (next >= 0) end = from + next;
+    }
     // What ends a sentence or bold text isn't part of it.
     const path = words.slice(start.index, end).replace(/(?:(?<![.!*'’&=~])[.!*'’&=~]+|(?<=\.[a-z0-9]{1,8})_+)$/i, "");
     out += words.slice(done, start.index) + change(path, /^:\d/.test(words.slice(start.index + path.length, start.index + path.length + 2)));
