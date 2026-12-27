@@ -2095,7 +2095,8 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
     return { here, home, devices, answered, trouble };
   });
   const before = Option.match(yield* linkedEntry.get, { onNone: () => [], onSome: ({ threads }) => threads });
-  const isOff = (id: string) => (devices === null || devices.some((device) => device.environmentId === id)) && !answered.has(id);
+  /** Whether a device is off. This computer has no id here. */
+  const isOff = (id: string | undefined) => id !== undefined && (devices === null || devices.some((device) => device.environmentId === id)) && !answered.has(id);
   const everywhere: ReadonlyArray<any> = [
     ...here,
     ...[...answered.values()].flat(),
@@ -2204,7 +2205,7 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
       return `${title ? `"${tidy(String(title)).replace(/\s+/g, " ").slice(0, 80)}" ` : ""}(${threadId}${device === undefined ? "" : `, on ${device}`})`;
     },
     /** Whether a thread is on a device that is off. */
-    isOff: ({ environment }: Author) => environment !== undefined && isOff(environment),
+    isOff: ({ environment }: Author) => isOff(environment),
     /** Whether any device is off, which may have a thread that nobody knows of here. */
     someOff: devices === null || devices.some((device) => !answered.has(device.environmentId)),
     trouble,
@@ -4224,7 +4225,7 @@ const tellThread = workflow(
         "again later",
         { returns: Schema.Void },
         Effect.andThen(
-          sent?.arrived ? Effect.void : noteTold(url, told, to, sent === undefined ? null : { unsure: message.slice(0, 500) }),
+          sent?.arrived ? Effect.void : noteTold(url, told, to, sent === undefined ? null : { unsure: message.slice(0, 500), ...(sent.isNew ? { title: told.opened } : {}) }),
           untoldOf(url, told).update((newer) => {
             if (Option.isSome(newer)) return newer.value;
             const { url: _, repo: __, author: ___, isNews: ____, sent: _____, ...untold } = told;
@@ -5035,14 +5036,12 @@ const look = Effect.fn(function* () {
     // T3 Code may have opened a new thread and never said so. That can be archived by now, or have moved, or have another
     // title. Then it can still be the one that has the PR.
     let mayBeOpen = false;
-    /** Whether it is the new one that would get the message now, which has it. */
-    let isThere = false;
     for (const one of yield* noted) {
       const { unsure } = one;
       if (one.threadId !== null || unsure === undefined) continue;
       const its = { ...message, to: one.for ?? undefined };
-      // Those that got the message otherwise say nothing of a new one.
-      const got = (yield* noted).filter((other) => other.for === one.for && other.threadId !== null && other.title === undefined);
+      // Those that got a message of this review otherwise say nothing of a new one, as each can say the same.
+      const got = (yield* noted).filter((other) => other.threadId !== null && other.title === undefined && !other.isRefused);
       const looked = yield* Effect.forEach(all.canBeNew(one.title, url, author), (places) =>
         Effect.map(
           Effect.forEach(places, (place) =>
@@ -5061,7 +5060,6 @@ const look = Effect.fn(function* () {
       if (it !== undefined) {
         yield* noteTold(url, its, one);
         for (const place of it.places) yield* noteTold(url, its, place);
-        isThere ||= isIts(one) && it.places.some((place) => isAt(place, author));
       } else if (author === null) {
         // It can take T3 Code a while. The message it was for comes back when that is over.
         if (looked.some(({ has }) => has.includes(null)) || (!isIts(one) && now - one.at < 5 * MINUTE)) mayBeOpen = true;
@@ -5069,7 +5067,9 @@ const look = Effect.fn(function* () {
       } else if (looked.some(({ places, has }) => places.some((place, at) => isAt(place, author) && has[at] === null))) mayBeOpen = true;
     }
     if (mayBeOpen) continue;
-    if (author === null && (yield* noted).some((one) => isIts(one) && isAt(one, author) && one.unsure === undefined && !one.isRefused)) {
+    /** Whether the message already is where it would go now, as this or an earlier look saw. */
+    const isThere = (yield* noted).some((one) => isIts(one) && isAt(one, author) && one.unsure === undefined && !one.isRefused);
+    if (author === null && isThere) {
       // The new thread that got it is archived.
       yield* forget;
       continue;
