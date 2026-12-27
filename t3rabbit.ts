@@ -1787,6 +1787,8 @@ const showPending = Effect.fn(function* (pr: Pr, says: string) {
   if (!(yield* isChecked(pr, "pending", says))) return;
   yield* note(pr.url, ({ next, ...state }) => ({ ...state, next: next?.sha === pr.sha ? { sha: next.sha, since: next.since } : next, pending: [...(state.pending ?? []).filter(({ sha }) => sha !== pr.sha), { sha: pr.sha, check: checkOf("pending", says, pr.url), tries: 0, notBefore: 0 }].slice(-20) }));
 });
+/** Whether a security review that ended for this still comes, once the PR is back as it was. */
+const comesBack = (says: string, isOwed: boolean) => [CLOSED, MOVED, CHANGED, NOT_TRUSTED].includes(says) || (isOwed && [NOT_POSTED, REPLACED].includes(says));
 /**
  * Shows how it went on a commit that has no status, if its check is pending. The watcher tries until that is there. If a
  * security review is still to come, it stays pending, and that one ends it. Where no check is pending, it only says why once
@@ -1799,15 +1801,15 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
   // That review still goes on, and ends it later.
   if (says === CANT_RUN) return yield* showCheck(pr, is, says);
   const isOwed = state?.owed?.sha === pr.sha;
-  const comesBack = [CLOSED, MOVED, CHANGED, NOT_TRUSTED].includes(says) || (isOwed && [NOT_POSTED, REPLACED].includes(says));
+  const isLater = comesBack(says, isOwed);
   const isThere = is !== "error" || its.check.startsWith("pending");
-  if (!isThere && comesBack && says !== REPLACED) return;
+  if (!isThere && isLater && says !== REPLACED) return;
   const now = isThere ? undefined : Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
   // A newer push that replaced it may have been told already.
   const isUp = (is === "error" && its.check === checkOf(is, says, pr.url)) || ((isThere || (now !== undefined && whyOff(pr, now) === "")) && (yield* isChecked(pr, is, says)));
   // Until the next try, comments can be resolved and the repo can become public. So that one doesn't have the counts.
   const { next: owed } = saysOwed(pr.sha, "");
-  const next = is === "pending" || (isOwed && comesBack) ? owed : { is, says: is === "error" ? says : "Reviewed" };
+  const next = is === "pending" || (isOwed && isLater) ? owed : { is, says: is === "error" ? says : "Reviewed" };
   yield* note(pr.url, ({ pending = [], ...state }) => ({
     ...state,
     next: showsAgain(state.next, pr.sha),
@@ -1815,7 +1817,7 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
       one.sha !== pr.sha ? [one]
       : !isUp ? [{ ...one, next, tries: one.tries + 1, notBefore: retryAt(one.tries + 1) }]
       : is === "pending" ? [{ sha: one.sha, check: checkOf(is, says, pr.url), tries: 0, notBefore: 0 }]
-      : isOwed && comesBack ? [saysOwed(one.sha, checkOf(is, says, pr.url))]
+      : isOwed && isLater ? [saysOwed(one.sha, checkOf(is, says, pr.url))]
       : [],
     ),
   }));
@@ -1959,7 +1961,7 @@ const contentOf = ({ id: _, posting: __, check: ___, seen: ____, failed: _____, 
  */
 const setStatus = (url: string, change: (last: Status | undefined, state: State) => Status | undefined) =>
   note(url, ({ pending = [], ...state }) => {
-    const next = change(state.status, state);
+    const next = change(state.status, { ...state, pending });
     if (next === undefined || next === state.status) return { ...state, pending };
     const { seen: _, failed: __, check, ...status } = next;
     const before = pending.find(({ sha }) => sha === next.sha);
@@ -2020,8 +2022,8 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
         const end = check === "pending" && status.is === "reviewed" ? (["error", off || OFF_LIST, pr.url] as const) : ([check, says, link] as const);
         const isLeft = isWaiting && end[0] !== "pending";
         if (isLeft && !(yield* put(...end))) return yield* lacksCheck;
-        // What is there isn't from here, so this is shown once something may be posted again.
-        if ((!pr.posts || off !== "") && !status.check) yield* note(pr.url, (state) => ({ ...state, stale: true }));
+        // What is there says something else, so this is shown once something may be posted again.
+        if (!pr.posts || off !== "") yield* note(pr.url, (state) => ({ ...state, stale: true }));
         return yield* stopShowing(pr.url, { ...(seen === undefined ? {} : { seen }), ...(isLeft ? { check: checkOf(...end) } : {}) });
       }
       // It doesn't wait for the comment, which some repos don't take. GitHub keeps every check, so none is written twice.
@@ -2073,13 +2075,18 @@ const showOwed = Effect.fn(function* (pr: Pr) {
 });
 /**
  * Says why a commit gets no review, or no more of it: on the commit, and in the PR's comment if that goes by this commit or
- * `run`. A security review that comes after the rest may not have got as far as to put itself there. It is still owed then, or
- * the check waits for it.
+ * `run`. A security review that comes after the rest may not have got as far as to put itself there. It is still owed then,
+ * the check waits for it, or only its result is noted. If the comment goes by nothing yet, it goes by this from then on,
+ * unless the opener gets no reviews any more.
  */
 const showEnd = Effect.fn(function* (pr: Pr & { readonly of?: "push" | "replies" | "security" }, why: string, run?: string) {
   let isIts = false;
-  yield* setStatus(pr.url, (last, { owed, reviewed }) => {
-    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && (owed?.sha === pr.sha || isPending(last) || why === NOT_POSTED)))));
+  yield* setStatus(pr.url, (last, { owed, reviewed, secured, pending = [] }) => {
+    if (run !== undefined && pr.of === "security" && last?.sha !== pr.sha && ![CANT_RUN, OFF_LIST].includes(why) && !comesBack(why, owed?.sha === pr.sha) && pending.some(({ sha }) => sha === pr.sha)) {
+      isIts = true;
+      return { run, sha: pr.sha, is: "ended", why, endedBy: run, by: [], securedBy: [], link: pr.url, loose: [], isPrivate: pr.isPrivate, id: last?.id, posting: last?.posting };
+    }
+    isIts = last !== undefined && (last.run === run || (last.sha === pr.sha && (run === undefined || (pr.of === "security" && ([owed?.sha, secured?.sha].includes(pr.sha) || isPending(last) || why === NOT_POSTED)))));
     // What it said first is why. That it can't run just now is no end yet.
     const isSaid = last?.is === "ended" && run !== undefined && last.endedBy === run && last.why !== CANT_RUN;
     if (!isIts || isSaid) return last;
@@ -4861,7 +4868,8 @@ const close = Effect.fn(function* (url: string) {
 });
 /**
  * Has a PR's status and check shown again if they go by a security review that is still to come: that depends on whether the
- * PR is open. Once it is opened again, also if the check was taken over while the repo had another name.
+ * PR is open. Once it is opened again, also if the check was taken over while the repo had another name, or something else
+ * couldn't be shown.
  */
 const showsOwed = ({ status, stale, ...state }: State): State => {
   const { owed, closed } = state;
@@ -4869,7 +4877,7 @@ const showsOwed = ({ status, stale, ...state }: State): State => {
   return {
     ...state,
     stale: isOpen ? undefined : stale,
-    status: status && (owed?.sha === status.sha || (isOpen && !status.check)) ? { ...status, failed: { tries: 0, notBefore: 0 } } : status,
+    status: status && (owed?.sha === status.sha || (isOpen && (stale || !status.check))) ? { ...status, failed: { tries: 0, notBefore: 0 } } : status,
   };
 };
 

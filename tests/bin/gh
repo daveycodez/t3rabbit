@@ -27,7 +27,9 @@ const head = (p) => ({ headRefName: p.branch ?? `pr/${p.number}`, headRepository
 if (v.query?.includes("state headRefOid baseRefName")) {
   // Someone pushes right after the last look.
   if (s.movesOn) { s.prs[0].sha = "f".repeat(40); delete s.movesOn; save(); }
-  const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
+  const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository");
+  // GitHub can't be reached. With a number, only after it told so many times more what a PR is.
+  if (typeof s.viewDown === "number" && s.viewDown > 0) { s.viewDown--; if (s.viewDown === 0) s.viewDown = true; save(); } else if (s.viewDown) die("could not connect");
   // So many times, GitHub can't tell what a PR is under the old name of its repo.
   if (s.oldDown > 0 && p.movedFrom === `${v.owner}/${v.name}`) { s.oldDown--; save(); die("HTTP 502"); }
   // GitHub takes long to tell what a PR is under the old name of its repo.
