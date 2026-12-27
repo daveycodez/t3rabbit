@@ -929,7 +929,9 @@ const scenarios: any[] = [
     return [...eq("said", seen, [says, says, says, says]), ...eq("naps", naps().length, 4), ...eq("tries", models(w).length, 1)];
   }), listed('"astra"')),
   test("out of usage, past midnight: the check and the comment no longer say the day, and nobody hears of the same wait again", () => ({ usage: allOut(240, 300, 360) }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
-    hourIs(23); const at = read().usage.codex[0].resetsAt, says = RUNS(at); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* napsAre(1); yield* tick2(w, wf); yield* until(() => news(w).length === 1 && warnings()[0]?.startsWith("waiting") === true); const before = [checks(sha).at(-1), warnings()]; yield* gotIt(wf);
+    // It starts at 23:15, as midnight could come while it still starts otherwise.
+    const start = later((75 * 60_000 - (Date.now() % 3_600_000)) % 3_600_000); yield* Effect.addFinalizer(() => Effect.sync(start)); hourIs(23);
+    const at = read().usage.codex[0].resetsAt, says = RUNS(at); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* napsAre(1); yield* tick2(w, wf); yield* until(() => news(w).length === 1 && warnings()[0]?.startsWith("waiting") === true); const before = [checks(sha).at(-1), warnings()]; yield* gotIt(wf);
     let back = later(31 * 60_000); yield* napsAre(2); back(); back = later(62 * 60_000); yield* napsAre(3); const today = RUNS(at); opensPr(8); yield* tick2(w, wf); yield* until(() => naps().length === 4); yield* tick2(w, wf); back();
     return [...eq("before", before, [`pending: ${says}`, [`waiting: ${says}`]]), ...eq("day", [says, today].map((one) => / on [A-Z][a-z]{2} \d+ at /.test(one)), [true, false]), ...eq("after", [checks(sha).at(-1), talk()[0]?.split("\n")[2]], [`pending: ${today}`, `${short(sha)}: ${today}`]), ...eq("warned", warnings(), [`completed: ${says}`]), ...eq("news", news(w), [WAITS(says)])];
   })),
