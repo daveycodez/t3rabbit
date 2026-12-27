@@ -1,4 +1,4 @@
 #!/bin/sh
 # Fails once when a test asks for it.
 [ -n "$FAKE" ] && [ -f "$FAKE/git-down" ] && { rm "$FAKE/git-down"; echo "git timed out" >&2; exit 1; }
-exec /usr/bin/git "$@"
+exec "${FAKE_GIT:-/usr/bin/git}" "$@"

@@ -1,17 +1,30 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import * as http from "node:http";
+import { DatabaseSync } from "node:sqlite";
 const { WebSocketServer } = createRequire(import.meta.url)(fs.globSync(path.join(import.meta.dirname, ".t3code/node_modules/.pnpm/ws@*/node_modules/ws/index.js"))[0]!);
 
 const D = import.meta.dirname, SHARD = process.argv[2] ?? "0/1", F = path.join(D, `fake-${SHARD.replace("/", "-")}`);
 const FILE = process.env.WF ?? path.join(import.meta.dirname, "../t3rabbit.ts");
-process.env.FAKE = F; process.env.HOME = path.join(F, "home"); process.env.PATH = `${D}/bin:${process.env.PATH}`;
+process.env.FAKE = F; process.env.HOME = path.join(F, "home"); process.env.PATH = `${D}/quick:${D}/bin:${process.env.PATH}`;
 process.env.T3RABBIT_LOOK_EVERY_MS = "60000"; process.env.GIT_CONFIG_GLOBAL = path.join(D, "gitconfig");
-fs.writeFileSync(path.join(D, "gitconfig"), "[user]\nname=T\nemail=t@example.com\n[init]\ndefaultBranch=main\n[protocol \"file\"]\nallow=always\n");
+// Put there whole, as all parts write it, and use it at once.
+fs.writeFileSync(path.join(D, `gitconfig-${process.pid}`), "[user]\nname=T\nemail=t@example.com\n[init]\ndefaultBranch=main\n[protocol \"file\"]\nallow=always\n"); fs.renameSync(path.join(D, `gitconfig-${process.pid}`), path.join(D, "gitconfig"));
+// What the engine sleeps on is due as soon as a test moves the clock, where it would look every 10 seconds.
+process.env.ENTITY_MESSAGE_POLL_INTERVAL = "100 millis";
+// Git itself. On a Mac, /usr/bin/git first looks for it, each time.
+process.env.FAKE_GIT = path.join(execFileSync("/usr/bin/git", ["--exec-path"], { encoding: "utf8" }).trim(), "git");
+process.env.FAKE_TOKEN = randomBytes(32).toString("hex");
+const quick = spawn(process.execPath, [path.join(D, "quick/server.js")], { stdio: ["pipe", "pipe", "inherit"] });
+// Without it, tests that nothing happens would pass.
+quick.once("exit", (code, signal) => { console.error(`quick/server.js ended: ${signal ?? code}`); process.exit(1); });
+process.env.FAKE_PORT = await new Promise<string>((ready) => quick.stdout.once("data", (port) => ready(String(port).trim())));
 const { grade } = await import("./grade.ts");
 
 // ---- a real repo, and the state GitHub and T3 would report
@@ -128,16 +141,32 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   return { calls, port, close: () => { server.closeAllConnections(); server.close(); answersAt(usual); } };
 });
 const wake = (id: string) => edit((s) => { s.devices.find((d: any) => d.environmentId === id).status = "reachable"; });
-const until = Effect.fn(function* (done: () => boolean, ms = 40_000) { for (let t = 0; t < ms && !done(); t += 100) yield* Effect.sleep(100); });
+/**
+ * Whether nothing can happen for at least so long, by the engine's own records: all that isn't over sleeps or asks the
+ * user something until after that, and the engine has nothing to work on before then.
+ */
+const isQuiet = (ms: number) => { const end = Date.now() + ms, by = new Date(end).toISOString(); return sql(`SELECT
+  (SELECT count(*) FROM workflow_runs r WHERE ended_at IS NULL AND NOT (status = 'waiting' AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.run_id AND s.ended_at IS NULL)))
+  + (SELECT count(*) FROM workflow_steps s WHERE ended_at IS NULL AND NOT (kind = 'sleep' AND detail > '${by}')
+    AND NOT (kind = 'ask' AND EXISTS (SELECT 1 FROM workflow_waits w WHERE w.run_id = s.run_id AND w.name = s.name AND w.signalled_at IS NULL AND w.deadline > '${by}')))
+  + (SELECT count(*) FROM cluster_messages WHERE NOT processed AND coalesce(deliver_at, 0) <= ${end}) AS n`)[0].n === 0; };
+/** Waits for this, for as long as it can still come. */
+const until = Effect.fn(function* (done: () => boolean, ms = 40_000) { for (let t = 0; t < ms && !done() && !isQuiet(ms - t); t += 20) yield* Effect.sleep(20); });
 
 // ---- GitHub, and what the tests ask of it
 const pr = (i = 0) => read().prs[i];
 const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
 /** A PR that changes line 1 of a.txt and line 50 of src/long.ts, and adds src/new.ts. README.md is not in it. */
-const reset = (o: any = {}) => {
-  fs.rmSync(F, { recursive: true, force: true }); fs.mkdirSync(path.join(O, "src"), { recursive: true }); fs.mkdirSync(process.env.HOME!, { recursive: true });
+/** The repo that each test starts with. Made once, and copied for each. */
+const fresh = (() => {
+  fs.rmSync(F, { recursive: true, force: true }); fs.mkdirSync(path.join(O, "src"), { recursive: true });
   g("init", "-q"); g("config", "uploadpack.allowAnySHA1InWant", "true"); fs.writeFileSync(path.join(O, "src/long.ts"), lines(100)); fs.writeFileSync(path.join(O, "README.md"), "hi\n"); commit(); g("checkout", "-qb", "pr");
   fs.writeFileSync(path.join(O, "src/long.ts"), lines(100).replace("line 50\n", "line fifty\n")); fs.writeFileSync(path.join(O, "src/new.ts"), lines(5)); const sha = commit();
+  const repo = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "t3rabbit-repo-")), "origin"); fs.cpSync(O, repo, { recursive: true }); process.on("exit", () => fs.rmSync(path.dirname(repo), { recursive: true, force: true }));
+  return { repo, sha };
+})();
+const reset = (o: any = {}) => {
+  fs.rmSync(F, { recursive: true, force: true }); fs.mkdirSync(process.env.HOME!, { recursive: true }); fs.cpSync(fresh.repo, O, { recursive: true }); const { sha } = fresh;
   const { pr: its, ...rest } = o;
   fs.writeFileSync(S, JSON.stringify({ threads: [thread()], prs: [{ url, number: 7, title: "Add it", repo: "me/app", sha, state: "OPEN", ...its }], ...rest }));
   answersAt(usual); fs.writeFileSync(path.join(process.env.HOME!, ".t3/userdata/environment-id"), "home\n"); lastPush = "";
@@ -147,7 +176,7 @@ const url8 = "https://github.com/me/app/pull/8";
 const A = { where: "a.txt:1", title: "T.", problem: "Wrong value", severity: "minor", isSecurity: false }, B = { where: "src/long.ts:50", title: "T.", problem: "Bad word", severity: "major", isSecurity: false }, C = { where: "README.md:1", title: "T.", problem: "Say so", severity: "minor", isSecurity: false };
 const rev2 = (points: any[], o: any = {}) => ({ output: { points: points.map((p) => ({ isSecurity: false, severity: "minor", title: "T", ...p })), needsSecurityReview: false, securityReason: "no", ...o } });
 const E1 = (is: string, reason = "because") => ({ earlier: { E1: { is, reason } } });
-const sql = (q: string) => { const out = execFileSync("/usr/bin/sqlite3", ["-json", "-cmd", ".timeout 3000", process.env.STEPS_DB!, q], { encoding: "utf8" }).trim(); return out === "" ? [] : JSON.parse(out.slice(out.indexOf("["))); };
+const sql = (q: string) => { if (/^\s*SELECT\b/i.test(q)) { const db = new DatabaseSync(process.env.STEPS_DB!, { readOnly: true, timeout: 3000 }); try { return db.prepare(q).all() as any[]; } finally { db.close(); } } const out = execFileSync("/usr/bin/sqlite3", ["-json", "-cmd", ".timeout 3000", process.env.STEPS_DB!, q], { encoding: "utf8" }).trim(); return out === "" ? [] : JSON.parse(out.slice(out.indexOf("["))); };
 const runsOf = (name = "t3rabbit") => sql(`SELECT run_id AS id, status, detail, title, idempotency_key AS key FROM workflow_runs WHERE workflow = '${name}' ORDER BY started_at, rowid`);
 const stored = (key: string) => sql(`SELECT value_json AS v FROM workflow_store WHERE key LIKE '${key}%'`).map((r: any) => JSON.parse(r.v));
 /** Whether nothing goes on any more. A warning is there until the user has seen it. */
