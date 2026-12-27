@@ -426,6 +426,8 @@ const Untold = Schema.Struct({
   isReport: Schema.optional(Schema.Boolean),
   /** Which one of the messages about its review it is, if there are several. */
   nth: Schema.optional(Schema.Number),
+  /** Whether it is for the thread that is to make the changes, in case the message that says so doesn't get there. */
+  isBackup: Schema.optional(Schema.Boolean),
   /** Whether nobody looks at the PR any more after this, so that no answer to it is read. */
   isOnce: Schema.optional(Schema.Boolean),
   /** The review it is about. */
@@ -4239,7 +4241,7 @@ const review = workflow(
       const all = [...forMe.map(linked), ...kept.map((point) => cutTo(itemOf(point).slice(2), Math.floor((MESSAGE_ROOM * 0.1) / kept.length)))];
       return all.length === 0 ? "" : `\n\nThe user decides on ${all.length === 1 ? "this one, so leave it" : "these, so leave them"} as ${all.length === 1 ? "it is" : "they are"}:\n\n${all.map((one) => `- ${NEEDS_ME} ${one}`).join("\n\n")}`;
     };
-    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "nth"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
+    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "nth" | "isBackup"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
       // Its id comes first, as only that tells it from what an earlier review said. See `hasMessage`.
       const itsId = `> **${NAME}** · Review \`${run.id}\``;
       const careful = says.replace(`> **${NAME}**`, () => itsId).replace("\n\n", () => `\n\n${CAREFUL}\n\n`);
@@ -4709,7 +4711,7 @@ const review = workflow(
     // Also for the taker, as its own message doesn't count any more once someone pushes. It only gets this if that one didn't get there.
     for (const [at, to] of asked.entries()) {
       const { says, more } = report();
-      yield* tell(says, { ...more, to, ...(hasOthers ? { nth: at + (isTold ? 1 : 0) } : {}) });
+      yield* tell(says, { ...more, to, ...(hasOthers ? { nth: at + (isTold ? 1 : 0) } : {}), ...(to === taker && !isReport ? { isBackup: true } : {}) });
     }
     yield* title(`${label}: ${counts}`);
     // Last, as a review that breaks off before this has to be there for the next request.
@@ -5781,12 +5783,17 @@ const look = Effect.fn(function* () {
       const left = (yield* store.entries(UNTOLD, Untold)).flatMap(({ key, value }) => (key.slice(UNTOLD.length).split(" ")[0] === url && value.about === message.about && value.nth !== message.nth ? [value] : []));
       const isActive = (one: typeof Told.Type) => one.going !== undefined && going.includes(one.going);
       const told = yield* noted;
-      const here = told.filter((one) => isAt(one, author));
-      let isToo = here.some((one) => (one.isRefused ? isBarred : one.unsure === undefined));
+      // What became of the message that a backup is for counts wherever that went, as its thread can be archived since.
+      const here = told.filter((one) => isAt(one, author) || (message.isBackup && one.nth === 0));
+      // A no is for all that the review found, also if this one alone wouldn't need a yes.
+      let isToo = here.some((one) => (one.isRefused ? message.allowed?.to !== to : one.unsure === undefined));
       let waits = here.some(isActive);
-      for (const one of author === null ? [] : here) {
-        if (isToo || one.unsure === undefined || isActive(one)) continue;
-        const has = yield* Effect.option(hasMessage(author!, one.unsure, message.since));
+      for (const one of here) {
+        const { threadId } = one;
+        if (isToo || threadId === null || one.unsure === undefined || isActive(one)) continue;
+        const has = yield* Effect.option(
+          Effect.catch(hasMessage({ threadId, environment: one.environment }, one.unsure, message.since), (error) => (isNotFound(error, threadId) ? Effect.succeed(false) : Effect.fail(error))),
+        );
         const its = { about: message.about, nth: one.nth };
         // If its device doesn't say so now, a later look asks again.
         if (Option.isNone(has)) waits = true;
