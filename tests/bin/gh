@@ -30,6 +30,8 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository"); if (s.viewDown) die("could not connect");
   // So many times, GitHub can't tell what a PR is under the old name of its repo.
   if (s.oldDown > 0 && p.movedFrom === `${v.owner}/${v.name}`) { s.oldDown--; save(); die("HTTP 502"); }
+  // GitHub takes long to tell what a PR is under the old name of its repo.
+  if (s.oldHangs && p.movedFrom === `${v.owner}/${v.name}`) { s.hung = (s.hung ?? 0) + 1; save(); free(); nap(700); process.exit(1); }
   say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, ...head(p), baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect");

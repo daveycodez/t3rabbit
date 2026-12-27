@@ -259,7 +259,7 @@ const State = Schema.Struct({
   latest: Schema.optional(Schema.NullOr(Schema.String)),
   /** Whether somebody else opened it. */
   isOthers: Schema.optional(Schema.Boolean),
-  /** A newer commit that waits for its review. If its check didn't get to GitHub, how often, and when to try again. */
+  /** A newer commit that waits for its review. Until its check is on GitHub, how often that was tried, and when to try again. */
   next: Schema.optional(
     Schema.Struct({ sha: Schema.String, since: Schema.Number, failed: Schema.optional(Schema.Struct({ tries: Schema.Number, notBefore: Schema.Number })) }),
   ),
@@ -1775,11 +1775,10 @@ const isChecked = (pr: Pr, state: Parameters<typeof putCheck>[1], description: s
   pr.checks ? Effect.map(Effect.option(Effect.retry(putCheck(pr, state, description), { times: 2 })), Option.isSome) : Effect.succeed(false);
 /** When to try something again that GitHub didn't take. */
 const retryAt = (tries: number) => Date.now() + (tries < 3 ? 1 : 60) * MINUTE;
-/** Shows that a commit waits for its review, and notes that this has to end. Returns whether it is there, if the user can put one. */
+/** Shows that a commit waits for its review, and notes that this has to end. */
 const showPending = Effect.fn(function* (pr: Pr, says: string) {
-  if (!(yield* isChecked(pr, "pending", says))) return !pr.checks;
-  yield* note(pr.url, (state) => ({ ...state, pending: [...(state.pending ?? []).filter(({ sha }) => sha !== pr.sha), { sha: pr.sha, check: checkOf("pending", says, pr.url), tries: 0, notBefore: 0 }].slice(-20) }));
-  return true;
+  if (!(yield* isChecked(pr, "pending", says))) return;
+  yield* note(pr.url, ({ next, ...state }) => ({ ...state, next: next?.sha === pr.sha ? { sha: next.sha, since: next.since } : next, pending: [...(state.pending ?? []).filter(({ sha }) => sha !== pr.sha), { sha: pr.sha, check: checkOf("pending", says, pr.url), tries: 0, notBefore: 0 }].slice(-20) }));
 });
 /**
  * Shows how it went on a commit that has no status, if its check is pending. The watcher tries until that is there. If a
@@ -4965,14 +4964,13 @@ const look = Effect.fn(function* () {
       const run = yield* reviewOf(pr.url);
       const last = state?.next?.sha === pr.sha ? state.next : undefined;
       if (last === undefined || (last.failed !== undefined && last.failed.notBefore <= now)) {
-        const next = { sha: pr.sha, since };
-        yield* change(pr.url, { next, isOthers });
-        const isShown = yield* showPending(
+        const tries = (last?.failed?.tries ?? 0) + 1;
+        // Noted before it is tried, as T3 Code can stop meanwhile. It goes once the check is there.
+        yield* change(pr.url, { next: { sha: pr.sha, since, ...(pr.checks ? { failed: { tries, notBefore: retryAt(tries) } } : {}) }, isOthers });
+        yield* showPending(
           pr,
           run ? "Waits for the review before it" : isSpent ? `Waits, as this PR got ${count(READ_ONLY_A_DAY, "review")} in 24 hours` : reviewer === "readOnly" ? "Waits until nobody has pushed for 5 minutes" : "About to start",
         );
-        const tries = (last?.failed?.tries ?? 0) + 1;
-        if (!isShown) yield* change(pr.url, { next: { ...next, failed: { tries, notBefore: retryAt(tries) } } });
       }
       if (run || reviewer === null || isSpent || !hasRoom(isOthers)) continue;
       // Someone who pushes all the time doesn't get a review of each push.
