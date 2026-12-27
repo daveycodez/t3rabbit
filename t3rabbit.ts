@@ -277,7 +277,7 @@ const State = Schema.Struct({
       }),
     ),
   ),
-  /** The last commits that got a check for the PR at this address. */
+  /** All commits that got a check for the PR at this address. A retry from its old one can come after any number of pushes. */
   checked: Schema.optional(Schema.Array(Schema.String)),
   /** The thread that had the PR last. */
   author: Schema.optional(Author),
@@ -1746,7 +1746,7 @@ const isTaken = Effect.fn(function* ({ url, number, sha }: Pr) {
 const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", description: string, link = pr.url) {
   if (!pr.checks || (yield* isTaken(pr))) return;
   yield* gh(`repos/${pr.repo}/statuses/${pr.sha}`, { state, context: NAME, description: description.slice(0, 140), target_url: link });
-  yield* note(pr.url, ({ checked = [], ...last }) => ({ ...last, checked: [...checked.filter((sha) => sha !== pr.sha), pr.sha].slice(-20) }));
+  yield* note(pr.url, ({ checked = [], ...last }) => ({ ...last, checked: [...new Set([...checked, pr.sha])] }));
 });
 /** Shows on a commit how its review is going. Nothing depends on it, so a failure is let go. */
 const showCheck = (...check: Parameters<typeof putCheck>) => Effect.ignore(Effect.retry(putCheck(...check), { times: 2 }));
