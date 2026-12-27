@@ -381,12 +381,12 @@ const SLASH = String.raw`(?:\\?/)+`;
 /** That folder however it is written. On Windows the kind of slash and the case of letters make no difference. */
 const HOME_HERE = (() => {
   const names = MY_HOME.split(/[\\/]+/).filter(Boolean).map(literally);
-  if (isWindows) return String.raw`[\\/?.]*${names.join(String.raw`[\\/]+`).replace(/\p{L}/gu, (one) => `[${one.toUpperCase()}${one.toLowerCase()}]`)}(?![\w.-])`;
+  if (isWindows) return String.raw`(?:[\\/]{2,4}[?.][\\/]{1,2})?/?${names.join(String.raw`[\\/]+`).replace(/\p{L}/gu, (one) => `[${one.toUpperCase()}${one.toLowerCase()}]`)}(?![\w.-])`;
   // With none, it matches nothing.
   return MY_HOME.startsWith("/") && names.length > 0 ? String.raw`${SLASH}${names.join(SLASH)}(?![\w.-])` : "(?!)";
 })();
 /** The checkout that a reviewer reads, from the folder that it runs in. */
-const CHECKOUT_HERE = String.raw`(?:(?:\.\.?[\\/]+)+(?:\.t3[\\/]+)?|\.t3[\\/]+)t3rabbit[\\/]+runs[\\/]+[^\\/\s]+[\\/]+code[\\/]+`;
+const checkoutHere = (slash: string) => String.raw`(?:(?:\.\.?${slash})+(?:\.t3${slash})?|\.t3${slash})t3rabbit${slash}runs${slash}[^\\/\s]+${slash}code${slash}`;
 /** An address on the web, which can look like it has a path of a computer. It ends where it really has one. */
 const ADDRESS = String.raw`(?<![\w+.-])(?!file:)[A-Za-z][\w+.-]{0,30}://(?!file/)[^\s/<>"'\x60](?:(?!/@fs/|=(?:file:|~[\w.-]*/|/(?:Users|home|private|var|tmp|Volumes)/|[A-Za-z]:[\\/]))[^\s<>"'\x60),;|\]])*`;
 /** How a path of a Mac or Linux computer starts, up to the first name that can be anybody's. */
@@ -395,7 +395,7 @@ const UNIX = [
   String.raw`${SLASH}(?:(?:private|usr|var|export|nfs|data|mnt)${SLASH})?(?:Users|home)${SLASH}(?![<$%{*[.\s])(?=\S)`,
   String.raw`${SLASH}[a-z]${SLASH}[Uu]sers${SLASH}(?=\S)`,
   ...(isWindows ? [] : [String.raw`${HOME_HERE}(?:${SLASH})?`]),
-  String.raw`(?![^\s\\]*\\)${CHECKOUT_HERE}`,
+  checkoutHere(SLASH),
   // A folder that another computer shares.
   String.raw`file://[\w.-]+/(?=\S)`,
   String.raw`(?:~|\$HOME\b|\$\{HOME\}|\$TMPDIR\b|\$\{TMPDIR\})${SLASH}(?=[^\s"'\x60)])`,
@@ -406,7 +406,7 @@ const UNIX = [
 /** The same for Windows: a drive, a computer in the network, or a variable. */
 const WINDOWS = [
   ...(isWindows ? [String.raw`${HOME_HERE}[\\/]*`] : []),
-  CHECKOUT_HERE,
+  checkoutHere(String.raw`[\\/]+`),
   String.raw`(?:\\{2,4}[?.]\\{1,2})?/?(?:[A-Z]:(?:\\{1,2}(?=\w[\w .\\-])|/(?=[\w.]))|[a-z]:\\{1,2}(?=\w[\w .\\-])|[a-z]:/(?=[Uu]sers/))`,
   String.raw`\\\\[\w.$-]{2,}\\(?!\\)(?=\w\w)|\\{4}[\w.$-]{2,}\\\\(?=\w\w)`,
   String.raw`(?:%(?:USERPROFILE|HOMEPATH|APPDATA|LOCALAPPDATA|TEMP|TMP)%|\$env:(?:USERPROFILE|APPDATA|LOCALAPPDATA|TEMP))[\\/]{1,2}`,
@@ -440,7 +440,7 @@ const SOMEONES = new RegExp(
   "s",
 );
 /** One in a checkout that a reviewer reads, on any computer. */
-const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]\.t3[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+code(?:[\\/]+|$)|^${CHECKOUT_HERE})(.*)$`, "s");
+const IN_CHECKOUT = new RegExp(String.raw`(?:[\\/]\.t3[\\/]+t3rabbit[\\/]+runs[\\/]+[^\\/]+[\\/]+code(?:[\\/]+|$)|^${checkoutHere(String.raw`[\\/]+`)})(.*)$`, "s");
 /** A file's name, as opposed to a folder's. "acme.com" is more likely the folder of a client. */
 const isFile = (name: string, folder: string) =>
   /^s?bin$/.test(folder) ||
@@ -856,24 +856,26 @@ const signed = (by: string | null) => `> **${NAME}**${by === null ? "" : ` · ${
 const SIGNATURE = new RegExp(`^> \\*\\*${NAME}\\*\\*.*\\n+`);
 /** What a comment says, without what is only there to tell whose it is. */
 const wordsOf = (body: string) => body.replace(MARK, "").replace(SIGNATURE, "").trim();
-/** Whether something in a comment may not show on GitHub, or be a quote. */
-const mayHide = (body: string) => /[<>\]]/.test(body);
+/** Whether something in a comment may not show on GitHub, or be a quote. An email can quote in any way. */
+const mayHide = ({ body, createdViaEmail }: { readonly body: string; readonly createdViaEmail: boolean }) => createdViaEmail || /[<>\]]/.test(body);
 const TAG = /<(\/?)([a-z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>/gi;
 /** What is left of a tag, as without it the words can mean something else. */
 const tagIn = (name: string, isEnd: boolean, about: string) =>
-  /^(?:br|p|div|ul|ol|pre|tr|table|hr|h\d|details|summary|blockquote)$/.test(name) ? "\n"
+  /^(?:br|p|div|ul|ol|pre|tr|table|hr|h\d|details|summary|blockquote|dt|dd|caption|figcaption)$/.test(name) ? "\n"
   : /^(?:del|s|strike)$/.test(name) ? "~~"
   : name === "code" ? "`"
   : isEnd ? ""
   : name === "li" ? "- "
   : name === "input" ? (/ checked\b/.test(about) ? "[x]" : "[ ]")
-  // The lines of a suggested change.
+  : name === "sup" ? "^"
+  // The lines of a suggested change, and the cells of any other table.
   : name === "td" && about.includes("blob-code-deletion") ? "\n- "
   : name === "td" && about.includes("blob-code-addition") ? "\n+ "
+  : /^t[dh]$/.test(name) && !about.includes("blob-") ? " | "
   : "";
 /**
  * What a reply says in its author's own words, from the HTML that GitHub shows. So what nobody sees there isn't in it.
- * "Quote reply" copies what others wrote, so quotes are left out, also those in an email.
+ * "Quote reply" copies what others wrote, so quotes are left out, also those in an email. A browser never shows an <rp>.
  */
 const ownWords = (html: string) => {
   let out = "";
@@ -889,7 +891,7 @@ const ownWords = (html: string) => {
     const isEnd = slash !== "";
     if (quote.open > 0) {
       if (name === quote.name) quote.open += isEnd ? -1 : 1;
-    } else if (!isEnd && (name === "blockquote" || /\bclass="[^"]*(?:markdown-alert|email-(?!fragment))/.test(about))) {
+    } else if (!isEnd && (/^(?:blockquote|rp)$/.test(name) || /\bclass="[^"]*(?:markdown-alert|email-(?!fragment))/.test(about))) {
       quote = { name, open: 1 };
     } else out += tagIn(name, isEnd, about);
   }
@@ -897,9 +899,6 @@ const ownWords = (html: string) => {
   const signs: Record<string, string> = { lt: "<", gt: ">", quot: '"', "#39": "'", nbsp: " ", amp: "&" };
   return out
     .replace(/&(lt|gt|quot|#39|nbsp|amp);/g, (_, sign: string) => signs[sign]!)
-    .split("\n")
-    .filter((line) => !/^\s*>/.test(line))
-    .join("\n")
     // An item's text can be below its dash, and one with only a quote has none.
     .replace(/(?<=(?:^|\n)[ \t]*- )\n+(?=[^\s-])/g, "")
     .replace(/(?<=^|\n)[ \t]*- (?=\n|$)/g, "")
@@ -943,7 +942,7 @@ const COMMENTS = `query($owner: String!, $name: String!, $number: Int!, $after: 
       pageInfo { hasNextPage endCursor }
       nodes {
         id isResolved viewerCanResolve path line startLine originalLine originalStartLine
-        comments(first: 100) { nodes { id body url createdAt lastEditedAt editor { ... on User { id } } state author { ... on User { id login } } } }
+        comments(first: 100) { nodes { id body createdViaEmail url createdAt lastEditedAt editor { ... on User { id } } state author { ... on User { id login } } } }
       }
     }
   } }
@@ -953,10 +952,10 @@ const shownOf = Effect.fn(function* (comments: ReadonlyArray<{ readonly id: stri
   const shown = new Map<string, string>();
   for (let from = 0; from < comments.length; from += 50) {
     const some = comments.slice(from, from + 50);
-    const { nodes }: any = yield* graphql("query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequestReviewComment { id bodyHTML lastEditedAt } } }", { ids: some.map(({ id }) => id) });
-    for (const [nth, { id, lastEditedAt }] of some.entries()) {
-      // Who edited it since then isn't known.
-      if (nodes[nth]?.id !== id || nodes[nth].lastEditedAt !== lastEditedAt) return yield* Effect.fail(new Error("A comment changed while it was read."));
+    const { nodes }: any = yield* graphql("query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequestReviewComment { id body bodyHTML lastEditedAt } } }", { ids: some.map(({ id }) => id) });
+    for (const [nth, { id, body, lastEditedAt }] of some.entries()) {
+      // Who edited it since then isn't known. The time alone doesn't tell, as it has no more than seconds.
+      if (nodes[nth]?.id !== id || nodes[nth].body !== body || nodes[nth].lastEditedAt !== lastEditedAt) return yield* Effect.fail(new Error("A comment changed while it was read."));
       shown.set(id, ownWords(nodes[nth].bodyHTML));
     }
   }
@@ -1015,7 +1014,7 @@ const readComments = Effect.fn(function* (pr: { readonly url: string; readonly r
     const isAsPosted = (one: any) => isFromMe(one) && one.lastEditedAt === null;
     written.push(...[...reviews.nodes, ...page.nodes.flatMap((thread: any) => thread.comments.nodes)].filter(isAsPosted));
     const isReply = (one: any) => (isMine(one) && !MARK.test(one.body)) || (!isMine(one) && isOpeners(one));
-    const shown = yield* shownOf(page.nodes.flatMap((thread: any) => thread.comments.nodes.slice(1)).filter((one: any) => isReply(one) && mayHide(one.body)));
+    const shown = yield* shownOf(page.nodes.flatMap((thread: any) => thread.comments.nodes.slice(1)).filter((one: any) => isReply(one) && mayHide(one)));
     for (const thread of page.nodes) {
       const [first, ...rest] = thread.comments.nodes.filter((one: any, index: number) => index === 0 || isMine(one) || isOpeners(one));
       // One that isn't submitted yet may never be.
