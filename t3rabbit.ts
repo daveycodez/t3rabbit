@@ -1749,6 +1749,8 @@ const othersWithCheck = Effect.fn(function* ({ url, number, sha }: Pr) {
   }
   return others;
 });
+/** What is noted of the commit that waits for its review, once its check says something else: it has to say again that it waits. */
+const showsAgain = (next: State["next"], sha: string) => (next?.sha === sha ? { ...next, failed: { tries: 0, notBefore: 0 } } : next);
 /**
  * Puts a check on a commit. All of them go through here. If the commit has one that is noted under another name of the repo,
  * that is taken off there, so nothing that is still to come from there writes over this one.
@@ -1761,7 +1763,7 @@ const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "er
     yield* note(other, ({ status, pending, next, ...last }) => ({
       ...last,
       stale: true,
-      next: next?.sha === pr.sha ? { ...next, failed: { tries: 0, notBefore: 0 } } : next,
+      next: showsAgain(next, pr.sha),
       status: status?.sha === pr.sha ? { ...status, check: undefined } : status,
       pending: pending?.filter(({ sha }) => sha !== pr.sha),
     }));
@@ -1795,7 +1797,8 @@ const endCheck = Effect.fn(function* (pr: Pr, says: string, is: "pending" | "suc
   const next = { is, says: is === "error" ? says : `Reviewed${is === "pending" ? `. ${STILL_OWED}` : ""}` };
   yield* note(pr.url, ({ pending = [], ...state }) => ({
     ...state,
-    ...(says === CLOSED && state.owed?.sha === pr.sha ? { stale: true } : {}),
+    next: showsAgain(state.next, pr.sha),
+    ...([CLOSED, MOVED].includes(says) && state.owed?.sha === pr.sha ? { stale: true } : {}),
     pending: pending.flatMap((one) =>
       one.sha !== pr.sha ? [one]
       : !isUp ? [{ ...one, next, tries: one.tries + 1, notBefore: retryAt(one.tries + 1) }]
