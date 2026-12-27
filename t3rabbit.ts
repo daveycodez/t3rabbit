@@ -1579,8 +1579,15 @@ const MOST_LINES = 100;
 
 /** The findings of the last review that got no comment, unless the repo was private then and isn't now. */
 const looseOf = (pr: Pick<Pr, "isPrivate">, last: Status | undefined) => (last === undefined || (last.isPrivate && !pr.isPrivate) ? [] : last.loose);
+/** Why a commit has no result, if it won't get one any more. */
+const whyNone = ({ owed, secured, reviewed }: State, { sha, is, why }: Omit<Status, "run">, repo: string) =>
+  is === "ended" ? why
+  : is === "reviewing" ? undefined
+  : owed?.sha !== sha && reviewersFor(SECURITY_REVIEWERS, repo).always && secured?.sha !== sha ? NOT_SECURED
+  : reviewed?.sha !== sha ? NOT_REVIEWED
+  : undefined;
 /** What the check and the comment say. If the repo `changed` since the review, what was found may be more than they should tell. */
-const statusSays = (pr: Pr, { owed, secured, reviewed, unsecured }: State, status: Omit<Status, "run">, { comments, reviews }: OnPr, changed: boolean) => {
+const statusSays = (pr: Pr, state: State, status: Omit<Status, "run">, { comments, reviews }: OnPr, changed: boolean) => {
   const { sha, is, by, securedBy, loose } = status;
   // What somebody took out of a comment or a review doesn't come back here. Nor does a public repo hear of security problems.
   const { forMe, open, fixed } = standingOf(
@@ -1598,15 +1605,11 @@ const statusSays = (pr: Pr, { owed, secured, reviewed, unsecured }: State, statu
   const names = [...by, ...(pr.isPrivate ? securedBy : [])];
   const comment = (first: string) => `${signed(names.length === 0 ? null : listOf(names))}${[first, ...(lines.length === 0 ? [] : [lines.join("\n")])].join("\n\n")}`;
   if (is === "reviewing") return { check: "pending" as const, says: "Reviewing", comment: comment(`Reviewing ${commit}…`) };
-  const isOwed = owed?.sha === sha;
-  const why =
-    is === "ended" ? status.why
-    : !isOwed && reviewersFor(SECURITY_REVIEWERS, pr.repo).always && secured?.sha !== sha ? NOT_SECURED
-    : reviewed?.sha !== sha ? NOT_REVIEWED
-    : undefined;
+  const isOwed = state.owed?.sha === sha;
+  const why = whyNone(state, status, pr.repo);
   if (why !== undefined) return { check: "error" as const, says: why, comment: comment(`${commit}: ${why}`) };
   // On a public repo, only the thread and T3 Code say that a security review failed.
-  const counts = changed ? "" : `${countsOf(pr, forMe.length, open.length)}${pr.isPrivate && unsecured !== undefined ? ". The security review failed" : ""}`;
+  const counts = changed ? "" : `${countsOf(pr, forMe.length, open.length)}${pr.isPrivate && state.unsecured !== undefined ? ". The security review failed" : ""}`;
   const rest = isOwed ? `. ${STILL_OWED}` : "";
   return {
     check: isOwed ? ("pending" as const) : ("success" as const),
@@ -1679,8 +1682,7 @@ const setStatus = (url: string, change: (last: Status | undefined) => Status | u
     const { seen: _, failed: __, check, ...status } = next;
     const before = pending.find(({ sha }) => sha === next.sha);
     const last = state.status?.sha === next.sha ? undefined : state.status;
-    const why = last?.is === "ended" ? last.why : last?.is === "reviewed" && state.reviewed?.sha !== last.sha ? NOT_REVIEWED : REPLACED;
-    const left = last?.check?.startsWith("pending") ? [{ sha: last.sha, check: last.check, why, tries: 0, notBefore: 0 }] : [];
+    const left = last?.check?.startsWith("pending") ? [{ sha: last.sha, check: last.check, why: whyNone(state, last, repoOf(url)) ?? REPLACED, tries: 0, notBefore: 0 }] : [];
     return { ...state, pending: [...pending.filter((one) => one !== before), ...left], status: { ...status, check: before?.check ?? (last === undefined ? check : undefined) } };
   });
 /** Leaves it at what GitHub shows, until there is another review. */
