@@ -1159,7 +1159,8 @@ const isOut = (constraints: ReadonlyArray<string>) =>
  * The models on a list that are set up, best first. Each comes with every provider that has it, as one can be off for a
  * project. Those in `last` come after the others, in that order. `unsure` says why T3 Code can't tell just now about a
  * provider that matters to the list, and `none` whether no provider at all can be used. `unguarded` are the providers that
- * may run anything in "auto". T3 Code has the others check what they run, or ask, but these don't say which modes they have.
+ * may run anything in "auto", also if they aren't ready yet. T3 Code has the others check what they run, or ask, but these
+ * don't say which modes they have.
  */
 const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
   withTools(async (call) => {
@@ -1207,8 +1208,9 @@ const modelsFor = (list: ReadonlyArray<string>, last: ReadonlyArray<string>) =>
         return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
       });
       const models = matches.flatMap(({ its }): ReadonlyArray<ReadonlyArray<Model>> => (its.length === 0 ? [] : [its.map(({ model }) => model)]));
-      const unguarded = providers
-        .filter(({ canRunChildTask, driverKind, runtimeModes }) => canRunChildTask && !(driverKind in MAKERS) && runtimeModes === undefined)
+      const unguarded = [...providers, ...found]
+        .filter(({ canRunChildTask, constraints }) => canRunChildTask || !isOut(constraints))
+        .filter(({ driverKind, runtimeModes }) => !(driverKind in MAKERS) && runtimeModes === undefined)
         .map(({ providerInstanceId }) => providerInstanceId as string);
       return { models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, unguarded };
     };

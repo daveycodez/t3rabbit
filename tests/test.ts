@@ -105,7 +105,7 @@ const REGISTRY = { providerInstanceId: "my-agent", driverKind: "acpRegistry", di
 const OFF = ["Provider instance is disabled."], SIGNED_OUT = ["Sign in first.", "Provider is not authenticated."], MISSING = ["Provider executable is not installed.", "The CLI is not on PATH."], UNCHECKED = ["Provider executable is not installed."];
 const capabilities = ({ search, refresh }: any) => {
   if (refresh) edit((s) => { s.providers = s.refreshed ?? s.providers; });
-  return { providers: (read().providers ?? [CODEX, CLAUDE, ANTIGRAVITY]).map(({ models, constraints = [], ...one }: any) => ({ ...one, models: models.filter((m: any) => search === undefined ? !m.old : m.id.includes(search)).slice(0, 8).map(({ old: _, ...m }: any) => m), canRunChildTask: constraints.length === 0, canRunCrossProviderChildTask: constraints.length === 0, constraints })) };
+  return { providers: ((search !== undefined && read().searched) || (read().providers ?? [CODEX, CLAUDE, ANTIGRAVITY])).map(({ models, constraints = [], ...one }: any) => ({ ...one, models: models.filter((m: any) => search === undefined ? !m.old : m.id.includes(search)).slice(0, 8).map(({ old: _, ...m }: any) => m), canRunChildTask: constraints.length === 0, canRunCrossProviderChildTask: constraints.length === 0, constraints })) };
 };
 const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise(async () => {
   const calls: any[] = [];
@@ -736,8 +736,11 @@ const scenarios: any[] = [
   ...([
     ["a provider that checks nothing has to ask before it runs anything", '"qwen4@my-agent", "opus"', [REGISTRY, CLAUDE], ["approval-required", "auto"]],
     ["the default model may be on a provider that checks nothing, so it has to ask", '"default"', [REGISTRY, OPENCODE], ["approval-required"]],
+    ["a provider that checks nothing isn't ready yet, but may be by the time the default model starts", '"default"', [{ ...REGISTRY, constraints: UNCHECKED }, OPENCODE], ["approval-required"]],
+    ["the same, when it can't be reached", '"default"', [{ ...REGISTRY, constraints: ["Timed out."] }, OPENCODE], ["approval-required"]],
+    ["a provider that checks nothing is ready only once it is searched", '"qwen4@my-agent", "opus"', [{ ...REGISTRY, constraints: SIGNED_OUT }, CLAUDE], ["approval-required", "auto"], [REGISTRY, CLAUDE]],
     ["the default model is on a provider that checks what it runs", '"default"', [{ ...REGISTRY, constraints: OFF }, OPENCODE], ["auto"]],
-  ] as const).map(([name, names, providers, modes]) => test(name, { providers, defaultModel: "qwen4-35b" }, () => ({ review: (t: any) => t.model?.instanceId === "my-agent" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+  ] as const).map(([name, names, providers, modes, searched]) => test(name, { providers, searched, defaultModel: "qwen4-35b" }, () => ({ review: (t: any) => t.model?.instanceId === "my-agent" ? LIMIT : rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return eq("modes", w.turns.filter((t: any) => t.thread === undefined).map((t: any) => t.launch?.runtimeMode), modes);
   }), listed(names))),
   test("the default model's thread is gone: its review is posted all the same", { providers: [OPENCODE], defaultModel: "qwen4-35b", reviewsLost: true }, () => ({ review: rev2([A], { needsSecurityReview: true }), security: { output: { points: [] } }, tell: () => { resolveAll(); return { reply: "" }; } }), Effect.fn(function* (w: any, wf: any) {
