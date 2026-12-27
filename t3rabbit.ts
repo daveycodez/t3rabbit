@@ -2075,6 +2075,7 @@ const providersFor = Effect.fn(function* (repo: string | null) {
  * "No project". Those in `last` come after the others, in that order. `unsure` says why T3 Code can't tell just now about a
  * provider that matters to the list, and `none` whether no provider at all can be used. `guarded` are the providers that
  * T3 Code has check what they run, or ask, in "auto". Any other may run anything there, as it doesn't say which modes it has.
+ * Without a repo, this only says whether any model could review now, so `defaults` only has those that could.
  */
 const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<string>, last: ReadonlyArray<string>) {
   const { home, defaultsOf, offIn } = yield* providersFor(repo);
@@ -2120,7 +2121,8 @@ const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<
         const matters =
           matches.some(({ entry, its }) => canRun(entry, provider) && (its.length === 0 || its.some((one) => one.driverKind === driverKind))) ||
           // The default model may be on any.
-          (none && list.some(isDefault));
+          (none && list.some(isDefault)) ||
+          (repo === null && list.some(isDefault) && defaults.some(({ instanceId }) => instanceId === providerInstanceId));
         const why = !matters ? null : canRunChildTask ? (models.length === 0 ? "It lists no models." : null) : isOut(constraints) ? null : constraints.join(" ");
         return why === null ? [] : [`${displayName ?? providerInstanceId}: ${why}`];
       });
@@ -2133,14 +2135,15 @@ const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<
       const off = every
         .filter((provider) => !isOn(provider) && !isOut(provider.constraints) && isUsed(provider))
         .map(({ displayName, providerInstanceId }) => ({ provider: String(displayName ?? providerInstanceId), project: offIn(providerInstanceId)! }));
-      return { entries, models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, guarded, off };
+      const idle: ReadonlyArray<string> = providers.filter(({ canRunChildTask }) => !canRunChildTask).map(({ providerInstanceId }) => providerInstanceId);
+      return { entries, idle, models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, guarded, off };
     };
-    let { entries, ...found } = await look(false);
+    let { entries, idle, ...found } = await look(false);
     // To know whether there is one at all, the one that was found will do.
     if (found.unsure !== null && (repo !== null || found.models.length === 0)) {
-      ({ entries, ...found } = await look(true).catch((cause) => {
+      ({ entries, idle, ...found } = await look(true).catch((cause) => {
         if (found.models.length === 0) throw cause;
-        return { entries, ...found };
+        return { entries, idle, ...found };
       }));
     }
     /** One without a "/" may be the same model on its maker's own provider. */
@@ -2151,7 +2154,7 @@ const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<
       ...found,
       models: found.models.toSorted((a, b) => place(a) - place(b)),
       // Without the first one there is no default model. The other only stands in for it.
-      defaults: list.some(isDefault) && defaults[0] && isAllowed(defaults[0]) ? defaults.filter(isAllowed) : [],
+      defaults: list.some(isDefault) && defaults[0] && isAllowed(defaults[0]) ? defaults.filter((one) => isAllowed(one) && (repo !== null || !idle.includes(one.instanceId))) : [],
     };
   });
 });
@@ -3439,6 +3442,7 @@ const NEEDS = {
   models: NO_MODEL,
   default: "T3 Code has no default model, so T3Rabbit can't open a thread for a PR that has none.",
 };
+const CANT_TELL = "T3 Code can't tell T3Rabbit which models are set up.";
 type Need = keyof typeof NEEDS;
 /** What to do about each. Nothing if it is there, and it is left out if that can't be told. */
 type Needs = Partial<Record<Need, ReadonlyArray<string>>>;
@@ -3560,6 +3564,12 @@ const reportOwed = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
   yield* reportTrouble("security", "PRs wait for a security review that can't run just now. It is tried until it works.", details, 0);
 });
 
+const TOKENS = "https://github.com/settings/personal-access-tokens";
+/** What a fine-grained token has to allow. */
+const TOKEN_NEEDS = "It needs Contents (read), Pull requests (read and write) and Commit statuses (read and write), only in the repos you want reviewed.";
+/** What GitHub says of a company that has its own sign-in. */
+const LOCKED_OUT = /^(?:gh api graphql|GitHub: )[\s\S]*Resource protected by organization SAML enforcement/;
+
 /** What to do so that `gh` works. While GitHub is down, that can't be told. `why` is why the last look at it failed. */
 const needsOfGitHub = Effect.fn(function* (why: string) {
   // The user can also have given `gh` a token of their own, and then signing in changes nothing.
@@ -3582,33 +3592,83 @@ const needsOfGitHub = Effect.fn(function* (why: string) {
     scopes?.includes("repo") ??
     (yield* Effect.match(graphql(PRIVATE_REPOS), { onSuccess: ({ viewer }) => viewer.repositories.totalCount > 0, onFailure: () => null }));
   const forPrivate =
-    own !== undefined ? `Give the token in \`${own}\` access to them, at https://github.com/settings/tokens.`
-    : scopes === undefined ? "Run `gh auth login`, and sign in with the browser."
-    : "Run `gh auth refresh -h github.com -s repo`.";
-  const isLockedOut = /SAML enforcement/i.test(why);
+    own !== undefined ? `Put a fine-grained token in \`${own}\` that has access to them, from ${TOKENS}. ${TOKEN_NEEDS} Then restart T3 Code.`
+    : scopes === undefined ? `Give the token that \`gh\` is signed in with access to them, or make a fine-grained one at ${TOKENS} and give it to \`gh auth login --with-token\`. ${TOKEN_NEEDS}`
+    : `Run \`gh auth refresh -h github.com -s repo\`. Then \`gh\`, and every agent that uses it, can read and change all your private repos. To allow less, make a fine-grained token at ${TOKENS} and give it to \`gh auth login --with-token\`. ${TOKEN_NEEDS}`;
+  const isLockedOut = LOCKED_OUT.test(why);
+  const forCompany = [
+    own !== undefined
+      ? `If you want reviews there, authorize the token in \`${own}\` for the organization, at https://github.com/settings/tokens. Or put one there that has nothing to do with it, and restart T3 Code.`
+      : "If you want reviews there, run `gh auth login`, sign in with the browser, and authorize the organization.",
+    "Then `gh` can read and change its repos, and the models in `REVIEWERS` get to see the code of PRs there. To keep them from that, first add \"!its-name/*\" to `REVIEW`.",
+  ];
   return {
     gh: [],
     "sign-in": [],
     ...(seesPrivate === null ? {} : { private: seesPrivate ? [] : [`${forPrivate} If you have none, or don't want reviews there, all is fine.`] }),
     // Only a look can find this out.
-    ...(why !== "" && !isLockedOut ? {} : { company: isLockedOut ? ["Run `gh auth login`, sign in with the browser, and authorize the organization there.", why] : [] }),
+    ...(why !== "" && !isLockedOut ? {} : { company: isLockedOut ? forCompany : [] }),
   } as Needs;
 });
 
-/** The same for T3 Code. `unsure` says why it can't tell just now whether there is a model. */
-const needsOfT3 = Effect.fn(function* () {
-  const { home, defaultsOf } = yield* providersFor(null);
-  const lists = Object.entries(REVIEWERS).filter(([repos]) => !repos.startsWith("!"));
+/** The lists of reviewers, by the repos that go by each. Repos that none matches have only the default model. */
+const reviewerLists = () => {
+  const keys = Object.keys(REVIEWERS);
+  const lists = Object.entries(REVIEWERS).flatMap(([repos, { from }]) => (repos.startsWith("!") ? [] : [{ repos, from }]));
+  const reviewed = [...REVIEW.filter((one) => !one.startsWith("!")), ...keys.filter((key) => key.startsWith("!")).map((key) => key.slice(1)).filter((one) => has(REVIEW, one))];
+  return reviewed.every((repos) => has(keys, repos)) ? lists : [...lists, { repos: "all other repos", from: ["default"] }];
+};
+
+/** Asks the user for what is missing, and takes that back once it is there. */
+const askFor = Effect.fn(function* (needs: Needs) {
+  for (const kind of ALL_NEEDS) {
+    const details = needs[kind];
+    if (details !== undefined) yield* reportTrouble(kind, NEEDS[kind], details, 0);
+  }
+  return needs;
+});
+
+const TOO_SLOW = "It took too long to answer.";
+/** Does so for all that T3 Code needs. What is known first is asked for first, as finding out about the models can take minutes. */
+const checkT3 = Effect.fn(function* () {
+  const providers = yield* Effect.match(Effect.timeoutOption(providersFor(null), "30 seconds"), {
+    onSuccess: (found) => Option.getOrElse(found, () => TOO_SLOW),
+    onFailure: ({ message }) => message,
+  });
+  if (typeof providers === "string") {
+    const isGone = providers.includes("spawn t3 ENOENT");
+    return {
+      needs: yield* askFor(isGone ? { t3: ["In T3 Code's desktop app, install it under Settings → About. Elsewhere, run `npx t3@latest install`."] } : {}),
+      unsure: isGone ? [] : [providers],
+    };
+  }
+  const [first] = providers.defaultsOf(providers.home);
+  const needs = yield* askFor({ t3: [], default: first !== undefined ? [] : [CHOOSE_DEFAULT] });
+  const lists = reviewerLists();
   const missing: Array<string> = [];
   const unsure: Array<string> = [];
-  for (const [repos, { from }] of lists) {
-    const able = yield* modelsFor(null, from, []);
-    if (able.models.length > 0 || (able.defaults.length > 0 && !able.none)) continue;
-    if (able.unsure !== null) unsure.push(able.unsure);
-    else missing.push(`${lists.length === 1 ? "" : `For ${repos}: `}${setUpOneOf(from)}`, ...able.off.map(({ provider, project }) => `${provider} is off for the project ${project}.`));
-  }
-  const needs: Needs = { t3: [], default: defaultsOf(home).length > 0 ? [] : [CHOOSE_DEFAULT] };
-  return { needs: missing.length === 0 && unsure.length > 0 ? needs : { ...needs, models: missing }, unsure };
+  yield* Effect.forEach(
+    lists,
+    Effect.fn(function* ({ repos, from }) {
+      const able = yield* Effect.match(Effect.timeoutOption(modelsFor(null, from, []), "45 seconds"), {
+        onSuccess: (found) => Option.getOrElse(found, () => TOO_SLOW),
+        onFailure: ({ message }) => message,
+      });
+      if (typeof able === "string") unsure.push(able);
+      else if (able.models.length > 0 || (able.defaults.length > 0 && !able.none)) return;
+      else if (able.unsure !== null) unsure.push(able.unsure);
+      else {
+        missing.push(
+          `${lists.length === 1 ? "" : `For ${repos}: `}${setUpOneOf(from)}`,
+          ...(first !== undefined && from.some(isDefault) ? [`The default model now is ${nameOf(first.model)}, whose provider is off, signed out or not installed.`] : []),
+          ...able.off.map(({ provider, project }) => `${provider} is off for the project ${project}.`),
+        );
+      }
+    }),
+    { concurrency: "unbounded", discard: true },
+  );
+  const models = missing.length === 0 && unsure.length > 0 ? {} : yield* askFor({ models: [...new Set(missing)] });
+  return { needs: { ...needs, ...models }, unsure: [...new Set(unsure)] };
 });
 
 /**
@@ -3616,21 +3676,9 @@ const needsOfT3 = Effect.fn(function* () {
  * pass by itself is left to the warnings that wait. Returns what each still needs.
  */
 const checkNeeds = Effect.fn(function* (why: string) {
-  const github = yield* needsOfGitHub(why);
-  const t3 = yield* Effect.catch(needsOfT3(), ({ message }) =>
-    Effect.succeed<{ readonly needs: Needs; readonly unsure: ReadonlyArray<string> }>(
-      message.includes("spawn t3 ENOENT")
-        ? { needs: { t3: ["In T3 Code's desktop app, install it under Settings → About. Elsewhere, run `npx t3@latest install`."] }, unsure: [] }
-        : { needs: {}, unsure: [message] },
-    ),
-  );
-  const needs: Needs = { ...github, ...t3.needs };
-  for (const kind of ALL_NEEDS) {
-    const details = needs[kind];
-    if (details !== undefined) yield* reportTrouble(kind, NEEDS[kind], details, 0);
-  }
-  yield* reportTrouble("setup", "T3 Code can't tell T3Rabbit which models are set up.", t3.unsure);
-  return needs;
+  const [github, t3] = yield* Effect.all([Effect.flatMap(needsOfGitHub(why), askFor), checkT3()], { concurrency: 2 });
+  yield* reportTrouble("setup", CANT_TELL, t3.unsure);
+  return { ...github, ...t3.needs } as Needs;
 });
 
 /** Whether nothing is missing, or only what the user said they know of. */
@@ -3943,9 +3991,8 @@ const watch = workflow(
           ),
           0,
         );
-        yield* reportEfforts();
         const isNew = Option.isNone(yield* wasReady.get);
-        const asked = yield* Effect.filter(ALL_NEEDS, (kind) => Effect.map(troubleOf(kind).get, Option.isSome));
+        const asked = yield* Effect.filter([...ALL_NEEDS, "setup"] as const, (kind) => Effect.map(troubleOf(kind).get, Option.isSome));
         const why = looked.outcome === "failed" ? looked.reason : "";
         const needs = isNew || asked.length > 0 || why !== "" ? yield* checkNeeds(why) : {};
         // The user was just asked for what this needs.
@@ -3955,6 +4002,8 @@ const watch = workflow(
           "PR reviews have stopped. Pushes made meanwhile get theirs once this works again.",
           why === "" || isAsked ? [] : [why],
         );
+        // This can take a while, so what is missing comes first.
+        yield* reportEfforts();
         if (looked.outcome === "failed") return;
         const { prs, unposted } = yield* openPrs();
         if (isNew && (yield* isAllThere(needs))) {

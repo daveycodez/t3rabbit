@@ -13,7 +13,7 @@ const { WebSocketServer } = createRequire(import.meta.url)(fs.globSync(path.join
 const D = import.meta.dirname, SHARD = process.argv[2] ?? "0/1", F = path.join(D, `fake-${SHARD.replace("/", "-")}`);
 const FILE = process.env.WF ?? path.join(import.meta.dirname, "../t3rabbit.ts");
 process.env.FAKE = F; process.env.HOME = path.join(F, "home"); process.env.PATH = `${D}/quick:${D}/bin:${process.env.PATH}`;
-process.env.T3RABBIT_LOOK_EVERY_MS = "60000"; process.env.GIT_CONFIG_GLOBAL = path.join(D, "gitconfig");
+process.env.T3RABBIT_LOOK_EVERY_MS = "60000"; delete process.env.GH_TOKEN; delete process.env.GITHUB_TOKEN; process.env.GIT_CONFIG_GLOBAL = path.join(D, "gitconfig");
 // Put there whole, as all parts write it, and use it at once.
 fs.writeFileSync(path.join(D, `gitconfig-${process.pid}`), "[user]\nname=T\nemail=t@example.com\n[init]\ndefaultBranch=main\n[protocol \"file\"]\nallow=always\n"); fs.renameSync(path.join(D, `gitconfig-${process.pid}`), path.join(D, "gitconfig"));
 // What the engine sleeps on is due as soon as a test moves the clock, where it would look every 10 seconds.
@@ -133,6 +133,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     if (m.id === undefined) { r.writeHead(202).end(); return; }
     const { name, arguments: a } = m.params; if (name === "t3_thread_list" && read().slowList) { edit((s) => { s.listing = true; }); while (read().slowList) await new Promise((r) => setTimeout(r, 50)); } calls.push([name, a.environmentId]); const all = a.environmentId === undefined ? read().threads : threads[a.environmentId]; let out: any;
     if (name === "t3_environment_links") { const s = read(); out = s.linksDown ? { isError: true, content: [{ type: "text", text: "can't list devices" }] } : { structuredContent: { environmentId: "home", links: s.devices ?? [] } }; }
+    else if (name === "orchestrator_capabilities" && read().slowModels) { while (fs.existsSync(S) && read().slowModels) await new Promise((r) => setTimeout(r, 50)); out = { structuredContent: capabilities(a) }; }
     else if (name === "orchestrator_capabilities") out = read().modelsDown || (a.refresh && read().refreshDown) ? { isError: true, content: [{ type: "text", text: "unable to read settings" }] } : { structuredContent: capabilities(a) };
     else if (a.environmentId !== undefined && ((read().readsDown && name === "t3_thread_read") || read().devices?.some((d: any) => d.environmentId === a.environmentId && d.status === "unreachable"))) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
     else if (name === "t3_thread_read" && all !== undefined) { const at = all.find((t: any) => t.threadId === a.threadId); out = read().lost?.includes(a.threadId) ? { isError: true, content: [{ type: "text", text: '{"code":"thread_not_found"}' }] } : { structuredContent: { thread: (({ waitingForInput, ...one }: any) => ({ status: "completed", pendingRequestCount: waitingForInput ? 1 : 0, ...one }))(at ?? { model: read().defaultModel }), items: read().items ?? [], recentRuns: [...(read().queue?.[a.threadId] ?? []).map(([runId]: string[]) => ({ runId, status: "queued" })).reverse(), ...(read().runs?.[a.threadId] ?? [])].slice(0, a.runLimit ?? 10) } }; }
@@ -168,7 +169,7 @@ const wake = (id: string) => edit((s) => { s.devices.find((d: any) => d.environm
 const isQuiet = (ms: number) => { const end = Date.now() + ms, by = new Date(end).toISOString(); return sql(`SELECT
   (SELECT count(*) FROM workflow_runs r WHERE ended_at IS NULL AND NOT (status = 'waiting' AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.run_id AND s.ended_at IS NULL)))
   + (SELECT count(*) FROM workflow_steps s WHERE ended_at IS NULL AND NOT (kind = 'sleep' AND detail > '${by}')
-    AND NOT (kind = 'ask' AND EXISTS (SELECT 1 FROM workflow_waits w WHERE w.run_id = s.run_id AND w.name = s.name AND w.signalled_at IS NULL AND w.deadline > '${by}')))
+    AND NOT (kind = 'ask' AND EXISTS (SELECT 1 FROM workflow_waits w WHERE w.run_id = s.run_id AND w.name = s.name AND w.signalled_at IS NULL AND (w.deadline IS NULL OR w.deadline > '${by}'))))
   + (SELECT count(*) FROM cluster_messages WHERE NOT processed AND coalesce(deliver_at, 0) <= ${end}) AS n`)[0].n === 0; };
 /** Waits for this, for as long as it can still come. */
 const until = Effect.fn(function* (done: () => boolean, ms = 40_000) { for (let t = 0; t < ms && !done() && !isQuiet(ms - t); t += 20) yield* Effect.sleep(20); });
@@ -283,7 +284,7 @@ const ANYWHERE = (s: string) => s.replace("const POST_ON_OTHER_REPOS: Array<stri
 const reviewedNow = (w: any) => said(w, "review").map((p: string) => Number(/pull\/(\d+)/.exec(p)![1]));
 
 // ---- what T3Rabbit needs, and says when it is missing
-const NEED_T3 = "T3Rabbit needs the `t3` command, which isn't installed.", NEED_GH = "T3Rabbit needs the GitHub CLI (`gh`), which isn't installed.", NEED_SIGN_IN = "The GitHub CLI (`gh`) isn't signed in, so T3Rabbit can't see your PRs.", NEED_PRIVATE = "T3Rabbit can't see your private repos, so their PRs get no reviews.", NEED_COMPANY = "An organization on GitHub doesn't let T3Rabbit in, so no PR gets a review.", NEED_DEFAULT = "T3 Code has no default model, so T3Rabbit can't open a thread for a PR that has none.", NO_MODEL = "No model that can review PRs is set up in T3 Code.", STOPPED = "PR reviews have stopped. Pushes made meanwhile get theirs once this works again.";
+const NEED_T3 = "T3Rabbit needs the `t3` command, which isn't installed.", NEED_GH = "T3Rabbit needs the GitHub CLI (`gh`), which isn't installed.", NEED_SIGN_IN = "The GitHub CLI (`gh`) isn't signed in, so T3Rabbit can't see your PRs.", NEED_PRIVATE = "T3Rabbit can't see your private repos, so their PRs get no reviews.", NEED_COMPANY = "An organization on GitHub doesn't let T3Rabbit in, so no PR gets a review.", NEED_DEFAULT = "T3 Code has no default model, so T3Rabbit can't open a thread for a PR that has none.", NO_MODEL = "No model that can review PRs is set up in T3 Code.", CANT_TELL = "T3 Code can't tell T3Rabbit which models are set up.", STOPPED = "PR reviews have stopped. Pushes made meanwhile get theirs once this works again.";
 /** The commands in `gone` really aren't there. The one that is on this computer must not run instead. */
 const GONE = (s: string) => s.replace("{ env, timeout:", '{ env: JSON.parse(process.getBuiltinModule("node:fs").readFileSync(`${process.env.FAKE}/state.json`, "utf8")).gone?.includes(command) ? { ...env, PATH: "/nowhere" } : env, timeout:');
 const OWN_TOKEN = (s: string) => s.replace('  GIT_TERMINAL_PROMPT: "0",', '  GH_TOKEN: "ghp_mine",\n  GIT_TERMINAL_PROMPT: "0",');
@@ -1087,7 +1088,7 @@ const scenarios: any[] = [
   }), TEAM),
   test("no model is set up, and PRs of others wait: one message says so, until there is one, and another that there is no default model", { ...THEIRS, defaultModel: null, providers: [OPENCODE] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); opensPr(8); yield* theirPush(w, wf); const warned = runsOf("t3rabbit-warning"), none = models(w), ended = runsOf().map((r: any) => r.status); edit((s) => { delete s.providers; }); yield* theirPush(w, wf, 2);
-    return [...eq("message", warned.map((r: any) => r.title), [NO_MODEL, NEED_DEFAULT]), ...eq("runs", ended, ["stopped", "stopped"]), ...eq("none", none, []), ...eq("then", models(w), ["review: gpt-6.3-astra"]), ...eq("taken back", runsOf("t3rabbit-warning").map((r: any) => r.status), ["cancelled", "waiting"])];
+    return [...eq("message", warned.map((r: any) => r.title).sort(), [NO_MODEL, NEED_DEFAULT]), ...eq("runs", ended, ["stopped", "stopped"]), ...eq("none", none, []), ...eq("then", models(w), ["review: gpt-6.3-astra"]), ...eq("taken back", runsOf("t3rabbit-warning").map((r: any) => r.status).sort(), ["cancelled", "waiting"])];
   }), TEAM),
   ...([["can't push any more", { octocat: "read" }, "skipped"], ["may not be able to push any more, as GitHub can't tell", {}, "paused"]] as const).map(([name, can, status]) =>
     test(`a reviewer that failed isn't tried again for someone who ${name}, also when nothing looks at GitHub`, THEIRS, () => ({ review: (t: any) => read().works ? rev2([]) : { ending: "failed", detail: "usage limit" } }), Effect.fn(function* (w: any, wf: any) {
@@ -1105,11 +1106,15 @@ const scenarios: any[] = [
     ["GitHub doesn't take the token that the user has for gh", { gh: "refused" }, NEED_SIGN_IN, "GitHub doesn't take the token in `GH_TOKEN`.", OWN_TOKEN],
     ["gh may only see public repos", { scopes: "gist, public_repo, read:org" }, NEED_PRIVATE, "Run `gh auth refresh -h github.com -s repo`."],
     ["gh may see nothing in particular", { scopes: "" }, NEED_PRIVATE, "Run `gh auth refresh -h github.com -s repo`."],
-    ["the user's token for gh may only see public repos", { scopes: "public_repo" }, NEED_PRIVATE, "Give the token in `GH_TOKEN` access to them, at https://github.com/settings/tokens.", OWN_TOKEN],
-    ["gh has a token that doesn't say what it is for, and sees no private repos", { scopes: null }, NEED_PRIVATE, "Run `gh auth login`, and sign in with the browser."],
-    ["an organization doesn't let gh in", { locked: true }, NEED_COMPANY, "authorize the organization there."],
+    ["the user's token for gh may only see public repos", { scopes: "public_repo" }, NEED_PRIVATE, "Put a fine-grained token in `GH_TOKEN` that has access to them, from https://github.com/settings/personal-access-tokens.", OWN_TOKEN],
+    ["gh has a token that doesn't say what it is for, and sees no private repos", { scopes: null }, NEED_PRIVATE, "Give the token that `gh` is signed in with access to them, or make a fine-grained one"],
+    ["an organization doesn't let gh in", { locked: true }, NEED_COMPANY, "run `gh auth login`, sign in with the browser, and authorize the organization."],
+    ["an organization doesn't let the user's token for gh in", { locked: true }, NEED_COMPANY, "authorize the token in `GH_TOKEN` for the organization", OWN_TOKEN],
     ["no model can review", { providers: [{ ...CODEX, constraints: MISSING }, { ...CLAUDE, constraints: SIGNED_OUT }, { ...ANTIGRAVITY, constraints: OFF }] }, NO_MODEL, "Set up one of these there: astra, opus, neon. Or choose a default model."],
     ["the only model that can review is off for No project", { providers: [CLAUDE], offIn: { p0: ["claudeAgent"] } }, NO_MODEL, "Claude is off for the project No project."],
+    ["the default model's provider is signed out, and only one that isn't on the list works", { providers: [{ ...CLAUDE, constraints: SIGNED_OUT }, OPENCODE] }, NO_MODEL, "The default model now is Claude Sonnet 5.6, whose provider is off, signed out or not installed."],
+    ["a repo that no list matches has only the default model, whose provider is signed out", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, NO_MODEL, "For all other repos: Choose a default model there.", setting("REVIEWERS", '{ "me/*": { from: ["astra"] } }')],
+    ["the same for one that a list leaves out", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, NO_MODEL, "For all other repos: Choose a default model there.", setting("REVIEWERS", '{ "*": { from: ["astra"] }, "!me/app": { from: [] } }')],
     ["one of two lists has no model", { providers: [CLAUDE] }, NO_MODEL, "For me/*: Set up one of these there: neon.", setting("REVIEWERS", '{ "*": { from: ["opus"] }, "me/*": { from: ["neon"] } }')],
     ["T3 Code has no default model", { defaultModel: null }, NEED_DEFAULT, "Choose one in T3 Code, under Settings → Threads."],
     ["the t3 command isn't installed", { gone: ["t3"] }, NEED_T3, "install it under Settings → About."],
@@ -1119,6 +1124,29 @@ const scenarios: any[] = [
     return [...eq("at first", first1, [`waiting: ${says}`]), ...has("what to do", which, fix), ...eq("not on yet", before, []), ...eq("said once", second, first1), ...eq("once fixed", warnings(), [`cancelled: ${says}`]), ...eq("then on", welcomes(), [["waiting", 1]])];
   }), change === undefined ? GONE : both(GONE, change))),
   test("setup: a token that doesn't say what it is for, and sees private repos: all is well", { scopes: null, privateRepos: 2 }, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* sees(w, wf); return [...eq("warned", warnings(), []), ...eq("on", welcomes().length, 1)]; })),
+  test("setup: there are no lists of reviewers, and no default model: it isn't on, also if the user has seen that", { defaultModel: null }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const first1 = warnings().sort(); yield* gotIt(wf); yield* sees(w, wf); return [...eq("warned", first1, [`waiting: ${NO_MODEL}`, `waiting: ${NEED_DEFAULT}`]), ...eq("on", welcomes(), [])];
+  }), setting("REVIEWERS", "{}")),
+  test("setup: every repo that is reviewed has a list: the default model isn't asked for as a reviewer", { providers: [CODEX, { ...CLAUDE, constraints: SIGNED_OUT }] }, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* sees(w, wf); return [...eq("warned", warnings(), []), ...eq("on", welcomes().length, 1)]; }), both(setting("REVIEWERS", '{ "me/*": { from: ["astra"] } }'), (s) => s.replace('const REVIEW = ["*"];', 'const REVIEW = ["me/app"];'))),
+  test("setup: the default model's provider can't be reached for a moment: nobody is asked for a model", { providers: [{ ...CLAUDE, constraints: ["Timed out while checking Claude."] }, OPENCODE] }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const first1 = [warnings(), welcomes()]; edit((s) => { s.providers = [CLAUDE]; }); yield* sees(w, wf); return [...eq("at first", first1, [[], []]), ...eq("then", [warnings(), welcomes().length], [[], 1])];
+  })),
+  test("setup: T3 Code takes long to say which models there are: what else is missing is asked for meanwhile", { gh: "signed out", defaultModel: null, slowModels: true }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    const { runId } = yield* wf.start("t3rabbit-watch", { scheduledAt: new Date().toISOString() }, { idempotencyKey: `t${++k}` }); const want = [`waiting: ${NEED_DEFAULT}`, `waiting: ${NEED_SIGN_IN}`]; yield* until(() => warnings().sort().join() === want.join(), 10_000);
+    const meanwhile = [warnings().sort(), runsOf("t3rabbit-watch")[0].status]; edit((s) => { delete s.slowModels; }); yield* w.reaches(wf, runId, ...ENDS); return eq("meanwhile", meanwhile, [want, "running"]);
+  })),
+  test("setup: T3 Code doesn't say which models there are: a run doesn't wait for that, and says so after 30 minutes", { slowModels: true }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const first1 = [runsOf("t3rabbit-watch")[0].status, warnings()]; const back = later(31 * 60_000); yield* sees(w, wf); back(); return [...eq("at first", first1, ["skipped", []]), ...eq("later", warnings(), [`waiting: ${CANT_TELL}`])];
+  }), (s) => s.replace('"45 seconds"', '"1 second"')),
+  test("setup: GitHub and T3 Code are both down for a moment, days later: nothing of that is left", {}, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const down = (is: boolean) => edit((s) => { s.down = is; s.modelsDown = is; }), left = () => stored("t3rabbit/trouble/").length; down(true); yield* sees(w, wf); const during = left(); down(false); yield* sees(w, wf); const then = left();
+    down(true); yield* sees(w, wf); let back = later(31 * 60_000); yield* sees(w, wf); const warned = warnings().sort(); down(false); yield* sees(w, wf); back();
+    return [...eq("noted", [during, then], [2, 0]), ...eq("after 30 minutes", warned, [`waiting: ${STOPPED}`, `waiting: ${CANT_TELL}`].sort()), ...eq("then", warnings().map((one) => one.split(":")[0]), ["cancelled", "cancelled"])];
+  })),
+  test("setup: single sign-on: the message has none of what GitHub said, and a look that fails for another reason isn't taken for it", { locked: true }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const all = details(); const text = fs.readFileSync(FILE, "utf8"), LOCKED = new RegExp(/const LOCKED_OUT = \/(.*)\/;/.exec(text)![1]!), words = "Resource protected by organization SAML enforcement";
+    return [...eq("GitHub's words", all.includes(words), false), ...has("who gets to see the code", all, "the models in `REVIEWERS` get to see the code of PRs there"), ...eq("taken for it", [`gh api graphql --input: gh: Other\n${words}. You must`, `t3_thread_list: ${words}`, `git -C x: ${words}`].map((one) => LOCKED.test(one)), [true, false, false])];
+  })),
   test("setup: several things are missing: the first run asks for each", { gone: ["gh"], defaultModel: null }, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* sees(w, wf); return eq("warned", warnings().sort(), [`waiting: ${NEED_DEFAULT}`, `waiting: ${NEED_GH}`]); }), GONE),
   test("setup: all is well: it says once that it is on, and how many open PRs it leaves alone", { ...THEIRS, can: { octocat: "write", stranger: "read" } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     edit((s) => { const one = s.prs[0]; s.prs.push(...[[8, {}], [9, { by: "stranger" }], [10, { repo: "left/out" }]].map(([number, o]: any) => ({ ...one, by: undefined, number, url: `https://github.com/${o.repo ?? one.repo}/pull/${number}`, ...o }))); });
@@ -1140,7 +1168,7 @@ const scenarios: any[] = [
   }))),
   test("setup: T3 Code can't tell which models there are: nobody hears of it for 30 minutes", { providers: [{ ...CODEX, constraints: ["Timed out while checking Codex."] }], defaultModel: null }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     const heard: string[][] = []; for (const minutes of [0, 29, 31]) { const back = later(minutes * 60_000); yield* sees(w, wf); back(); heard.push(warnings().filter((one) => !one.includes(NEED_DEFAULT))); }
-    edit((s) => { delete s.providers; }); yield* sees(w, wf); const says = "T3 Code can't tell T3Rabbit which models are set up."; return [...eq("heard", heard, [[], [], [`waiting: ${says}`]]), ...eq("then", warnings().filter((one) => one.includes(says)), [`cancelled: ${says}`])];
+    edit((s) => { delete s.providers; }); yield* sees(w, wf); const says = CANT_TELL; return [...eq("heard", heard, [[], [], [`waiting: ${says}`]]), ...eq("then", warnings().filter((one) => one.includes(says)), [`cancelled: ${says}`])];
   })),
   test("setup: gh is signed out days later: it says so right away and once a day, and not a second time as an outage", {}, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); edit((s) => { s.gh = "signed out"; }); yield* sees(w, wf); const at1 = warnings(); let back = later(50 * 60_000); yield* sees(w, wf); back(); const at2 = warnings(); yield* gotIt(wf); back = later(DAY + 60_000); yield* sees(w, wf); back(); const at3 = warnings(); edit((s) => { delete s.gh; }); yield* sees(w, wf);
@@ -1171,7 +1199,7 @@ const scenarios: any[] = [
     yield* pushes(w, wf); return [...eq("models", models(w), ["review: claude-sonnet-5-6", "security: claude-sonnet-5-6"]), ...eq("signed", signers(), ["Claude Sonnet 5.6"])];
   })),
   test("none on the list is set up, and there is no default model", { providers: [OPENCODE], defaultModel: null }, () => ({}), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); return [...eq("status", runsOf().map((r: any) => `${r.status}: ${r.detail}`), ["stopped: No model that can review PRs is set up in T3 Code."]), ...eq("warned", warnings(), [`waiting: ${NO_MODEL}`, `waiting: ${NEED_DEFAULT}`])];
+    yield* pushes(w, wf); return [...eq("status", runsOf().map((r: any) => `${r.status}: ${r.detail}`), ["stopped: No model that can review PRs is set up in T3 Code."]), ...eq("warned", warnings().sort(), [`waiting: ${NO_MODEL}`, `waiting: ${NEED_DEFAULT}`])];
   })),
   test("the first model is at its limit: the next one reviews right away, and is named, though it wrote the PR", { providers: [CODEX, CLAUDE] }, () => ({ review: limited(/astra/, rev2([A])), tell: () => { reply(0, "No"); return { reply: "" }; }, replies: limited(/astra/, { output: { rulings: { E1: { is: "still needed", reason: "It crashes" } } } }) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w), ["review: gpt-6.3-astra", "review 2: claude-opus-5-6", "replies: gpt-6.3-astra", "replies 2: claude-opus-5-6"]), ...eq("signed", signers().slice(0, 3), ["Claude Opus 5.6", "-", "Claude Opus 5.6"]), ...eq("review", posted()[0]?.startsWith(`${OPUS}\n\nReviewed `), true), ...eq("messages", said(w).slice(0, 2).map((m: string) => m.startsWith(`${OPUS}\n\nRe`)), [true, true]), ...eq("checks", checks().filter((c: string) => c.startsWith("error")), []), ...eq("stuck", stored("t3rabbit/stuck"), [])];

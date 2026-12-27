@@ -28,7 +28,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 - T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
 - T3 Code's `t3` command. The desktop app has it under **Settings → About**.
-- The [GitHub CLI](https://cli.github.com), signed in with access to your private repos if you want reviews there. `gh auth login` gives it that.
+- The [GitHub CLI](https://cli.github.com), signed in. `gh auth login` in the browser is the easy way, but then `gh`, and every agent that uses it, can read and change all your private repos. To allow less, make a [fine-grained token](https://github.com/settings/personal-access-tokens) for only the repos you want reviewed, with Contents (read), Pull requests (read and write) and Commit statuses (read and write). Give it to `gh auth login --with-token`. If your agents push with `gh` too, they need more than that.
 - At least one AI model set up in T3 Code. T3Rabbit looks for Astra, Opus and Neon, which come with Codex, Claude and Antigravity. Without any of them it uses your default model. With two or more, the model that wrote the code isn't the one that reviews it.
 - A default model in T3 Code (**Settings → Threads**), to open a thread for a PR that has none
 
