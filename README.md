@@ -10,7 +10,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 ## What it does
 
 1. You or your agent open a PR, or push to one.
-2. A second model reviews it. It isn't the model that wrote the code, if T3Rabbit can tell which one did.
+2. A second model reviews it. It isn't the model that wrote the code, if T3Rabbit can tell which one did. You can have [several](#reviewers) review it at the same time.
 3. Each finding becomes a review comment on the PR, posted from your GitHub account with a T3Rabbit label.
 4. The T3 Code thread that wrote the PR gets a message with the findings. Its agent fixes them, or replies with why not.
 5. The next push gets reviewed too, and T3Rabbit resolves what is fixed.
@@ -20,7 +20,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 - **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
 - **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
-- **Security:** On a public repo, security problems only go to your thread. So does word of a security review that failed.
+- **Security:** A PR gets a security review too if a reviewer says it needs one, or [always](#security-reviews) if you want. On a public repo, security problems only go to your thread. So does word of a security review that failed.
 - **What others write:** Only comments by you and whoever opened the PR count, without what they quote from others. The message to your agent has all it needs, and tells it not to go by the comments on the PR.
 - **Paths:** No path of anyone's computer goes on GitHub or to your threads. A file in the PR has its path in the repo, and of any other file only the name stays. What the PR's own code has can stay, if it isn't in someone's home folder.
 
@@ -41,11 +41,13 @@ To stop it, remove the file.
 
 ## Usage limits
 
-Reviews count toward the usage of your AI subscriptions. So do security reviews, answers to replies, and the fixes your agents make. By default there is no limit on how many reviews run at once, and all of them run at high effort. On a small plan, a few busy agents that push often could use up your limit, and then your own work stops too.
+Reviews count toward the usage of your AI subscriptions. So do security reviews, answers to replies, and the fixes your agents make. By default there is no limit on how many reviewers run at once, and all of them run at high effort. On a small plan, a few busy agents that push often could use up your limit, and then your own work stops too.
 
 These [settings](#settings) and habits help:
 
-- **Fewer at once:** With `REVIEWS_AT_ONCE = 2`, the others wait their turn. No PR is skipped. This spreads the usage out, but hardly lowers the total.
+- **One reviewer:** Two reviewers for each PR use about twice as much as one. So does a security review on every push.
+- **Less effort:** `DEFAULT_EFFORT = "medium"` uses less, but may miss more.
+- **Fewer at once:** With `REVIEWS_AT_ONCE = 2`, the others wait their turn. Each reviewer counts, also when several are on the same PR. No PR is skipped. This spreads the usage out, but hardly lowers the total.
 - **Fewer repos:** List only some repos in `REVIEW`, such as `["owner/repo"]`. The others get no reviews.
 - **Fewer pushes:** Have your agents push once they are done, not after each commit. Commits that are pushed together get one review.
 
@@ -61,9 +63,10 @@ They are at the top of `t3rabbit.ts`.
 | `POST_ON_TEAM_REPOS` | Comment on repos you can push to | None |
 | `POST_ON_OTHER_REPOS` | Comment on any other repo | None |
 | `CHECK_EVERY_SECONDS` | How often it checks GitHub | 15 |
-| `REVIEWS_AT_ONCE` | How many reviews run at once | No limit |
-| `REVIEWERS` | The models that review, best first | Astra, Opus, Neon, your default model |
-| `SECURITY_REVIEWERS` | The models that do security reviews, best first | Neon, Astra, Opus, your default model |
+| `REVIEWS_AT_ONCE` | How many reviewers run at once | No limit |
+| `REVIEWERS` | [The models that review](#reviewers), best first, and how many of them | One of Astra, Opus, Neon, your default model |
+| `SECURITY_REVIEWERS` | The same for [security reviews](#security-reviews) | One of Neon, Astra, Opus, your default model |
+| `DEFAULT_EFFORT` | [How hard](#effort) they think | High |
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
 
@@ -100,12 +103,60 @@ As comments are all that people get, their PRs are only reviewed in repos where 
 
 PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `REVIEWS_AT_ONCE`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
 
-Models are named without a version: `"opus"` is the newest Opus you have. T3Rabbit takes the first one that is set up in T3 Code and didn't write the PR. If it fails or is at its usage limit, the next one takes over right away, even if that one wrote the PR. Only when none of them works does it wait and try again. A security review goes to another model than the normal one, if there is one.
+### Reviewers
+
+`REVIEWERS` says which models review, best first, and how many of them to `use`, for each repo:
+
+```ts
+const REVIEWERS = {
+  "*": { use: 1, from: ["astra", "opus", "neon", "default"] },
+  "my-company/*": { use: 2, from: ["astra", "opus:medium", "neon"] },
+};
+```
+
+- If several repos match, the last one counts, and only that. A repo that none matches, or that one with a `"!"` leaves out, gets T3 Code's default model.
+- T3Rabbit takes the first ones that are set up in T3 Code and didn't write the PR. If there are too few, the one that wrote it helps out. `use` is 1 if you leave it out, and `Infinity` is all of them.
+- They all start at the same time, and none sees what the others find. You get one review and one message, with the names of all that took part. If two find the same problem, it is posted once, with both names.
+- If one fails or is at its usage limit, the next one on the list takes its place right away. If none is left, you get what the others found. Only when none of them works does T3Rabbit wait and try again.
+- Models are named without a version: `"opus"` is the newest Opus you have.
+
+`"opus"` only runs on Claude. If you have Opus on Antigravity too, that can be the backup:
+
+```ts
+"*": { use: 2, from: ["opus", "opus@antigravity", "neon"] },
+```
+
+Here Opus and Neon review. If Claude is off or out of usage, Opus on Antigravity takes its place. The two count as the same model, so they never review the same PR side by side, even if one has an older version. With only `"opus@antigravity"`, Opus never runs on Claude. That is for when you only have it there.
+
+#### Effort
+
+A level can follow a colon: `"neon:xhigh"`, or `"opus@antigravity:high"` with a provider. Without one, `DEFAULT_EFFORT` counts. The levels are `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. If a model doesn't have the one you name, it gets the closest. `"opus:default"` leaves it to the model. Reviews never run in Fast mode.
+
+If you mistype a level, T3 Code shows a warning, and the model runs at `DEFAULT_EFFORT`. T3 Code's default model runs as you set it there.
+
+#### Security reviews
+
+`SECURITY_REVIEWERS` works the same way. They go to other models than the normal review, if there are any.
+
+Each reviewer is first asked whether the PR needs a security review. If one says yes, it starts right then, while the others go on. A reviewer can also ask for one at the end.
+
+With `always: true`, every push gets one, and nobody is asked:
+
+```ts
+const SECURITY_REVIEWERS = {
+  "*": { use: 1, from: ["neon", "astra", "opus", "default"] },
+  "auth-ts/*": { use: 1, from: ["neon", "opus"], always: true },
+};
+```
+
+If it can't run just then, you get the rest of the review. The check on the PR stays pending until the security review is done, and T3Rabbit tries it until it works. If you stop it, the check shows an error until the next push gets one. Replies alone don't get one.
+
+#### Who sees your code
 
 These lists also decide who gets to see your code:
 
 - A plain name only runs on the provider that makes the model: Codex, Claude, or Antigravity for Gemini. So Opus runs on Claude, on any account you have there. For one account, or for any other provider, add its id in T3 Code: `"opus@claude-work"`, `"omlx/qwen4@opencode"`.
-- `"default"` is T3 Code's default model. It reviews when none of the others is set up, or all of them are turned off for the project. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. If it fails, T3 Code's fallback model takes over, if you chose one. Take it out, and nothing that isn't on the list ever reviews.
+- `"default"` is T3 Code's default model. It reviews when none of the others is set up, or all of them are turned off for the project. It also does when T3 Code can't check their provider for 10 minutes, even if one of them is set up. If it fails, T3 Code's fallback model takes over, if you chose one. Take it out, and nothing that isn't on the list ever reviews. That only goes for repos that have a list, so keep `"*"`: a repo without one gets the default model.
 - With just one model on the list, no other takes over.
 - A provider that is turned off for a project (**Settings → Providers** in T3 Code, with the project selected) never reviews PRs of that project's repo, whoever opened them. If several projects have the repo, one that turns it off is enough. The next model on the list takes over. If none is left, there is no review, and T3 Code says so. A provider that is only on for some of the projects with the repo counts as turned off.
 - T3Rabbit goes by the projects on its own computer, and finds a project's repo by its git remotes. If you rename a repo on GitHub, change the remote too. What is turned off on a linked computer doesn't count.
