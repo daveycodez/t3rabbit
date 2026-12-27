@@ -17,7 +17,7 @@ if (a[0] === "thread" && a[1] === "start") {
   const text = a.at(-1); f.opened.push({ title: of("--title"), project: a.at(-2), base: a.includes("--worktree") ? of("--worktree") : null, local: a.includes("--local"), ...(a.includes("--model") ? { model: [of("--provider"), of("--model"), ...a.filter((_, i) => a[i - 1] === "--option")].join(" ") } : {}), text });
   if (how !== "refused") { f.threads.push({ threadId: id, title: of("--title"), projectId: "p1", model: "claude-opus-5-6", status: "completed", updatedAt: new Date().toISOString(), pullRequests: [], pendingBackgroundTasks: [] }); f.items = [{ type: "user_message", text, updatedAt: new Date(Date.now() + 400 * 86400000).toISOString() }, { type: "assistant_message", text: f.newSays ?? "Done." }]; }
   fs.writeFileSync(at + ".t3", JSON.stringify(f)); fs.renameSync(at + ".t3", at);
-  if (how) { console.error(how === "lost" ? "no answer in time" : "origin/main is no branch"); process.exit(1); }
+  if (how) { console.error(how === "lost" ? "no answer in time" : how === "no default" ? "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models." : "origin/main is no branch"); process.exit(1); }
   console.log(JSON.stringify({ threadId: id, projectId: "p1", runId: "r-new" })); process.exit(0);
 }
 if (a[0] === "usage" && a[1] === "limits") {

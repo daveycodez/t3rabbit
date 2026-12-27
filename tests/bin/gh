@@ -24,7 +24,13 @@ const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origi
 const has = (p, file, line) => { const d = git("diff", "--no-ext-diff", "--no-textconv", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
 /** The branch a PR comes from, on a repo of its own if it has a `fork`. */
 const head = (p) => ({ headRefName: p.branch ?? `pr/${p.number}`, headRepository: p.fork === null ? null : { nameWithOwner: p.fork ?? p.repo } });
-if (v.query?.includes("state headRefOid baseRefName")) {
+// What gh 2.90 says itself, and the head of what GitHub answers it with. `scopes` is null for a token that doesn't say what it is for.
+if (s.gh === "signed out") die("To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.");
+if (s.gh === "refused") die("gh: Bad credentials (HTTP 401)");
+if (a.join(" ") === "api -i user") {
+  if (s.down) die("error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com");
+  const { scopes = "gist, read:org, repo, workflow" } = s; console.log(["HTTP/2.0 200 OK", "Content-Type: application/json; charset=utf-8", ...(scopes === null ? [] : [`X-Oauth-Scopes: ${scopes}`]), "", JSON.stringify({ login: "me", bio: "X-Oauth-Scopes: repo" })].join("\r\n"));
+} else if (v.query?.includes("state headRefOid baseRefName")) {
   // Someone pushes right after the last look.
   if (s.movesOn) { s.prs[0].sha = "f".repeat(40); delete s.movesOn; save(); }
   const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository");
@@ -36,7 +42,7 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   if (s.oldHangs && p.movedFrom === `${v.owner}/${v.name}`) { s.hung = (s.hung ?? 0) + 1; save(); free(); nap(700); process.exit(1); }
   say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, ...head(p), baseRefName: "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
-  const q = v.query ?? ""; if (s.down) die("could not connect");
+  const q = v.query ?? ""; if (s.down) die("could not connect"); if (s.locked) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("before: $before") ? "older" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
   const at = s.failOn?.findIndex((f) => q.includes(f.on) && --f.left < 0) ?? -1; let after = false;
   // One with `sets` or `pr` doesn't fail: something else changes while GitHub answers.
@@ -51,6 +57,7 @@ if (v.query?.includes("state headRefOid baseRefName")) {
   const older = (p, to = (p.threads ?? []).length) => ({ pageInfo: { hasPreviousPage: to > 3, startCursor: String(Math.max(0, to - 3)) }, nodes: (p.threads ?? []).slice(Math.max(0, to - 3), to).map((t) => ({ id: t.id, isResolved: t.resolved })) });
   if (q === "{ viewer { login } }") say({ viewer: { login: "me" } });
   else if (q.includes("viewer { pullRequests")) say({ viewer: { pullRequests: list(open.filter(isMine)) } });
+  else if (q.includes("repositories(privacy: PRIVATE")) say({ viewer: { repositories: { totalCount: s.privateRepos ?? 0 } } });
   else if (q.includes("viewer { repositories(")) { const from = v.after ? +v.after : 0; say({ viewer: { repositories: { totalCount: repos.length, pageInfo: { hasNextPage: from + 100 < repos.length, endCursor: String(from + 100) }, nodes: repos.slice(from, from + 100).filter((r) => !s.foreign?.includes(r)).map((r) => ({ id: `ID:${r}`, nameWithOwner: r })) } } });
   } else if (q.includes("{ id nameWithOwner } }")) { const r = repos.find((r) => r.toLowerCase() === `${v.owner}/${v.name}`.toLowerCase()); if (!r) die("Could not resolve to a Repository"); say({ repository: { id: `ID:${r}`, nameWithOwner: r } });
   } else if (q.includes("bodyHTML")) {

@@ -28,14 +28,18 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 ## What it needs
 
 - T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
-- The [GitHub CLI](https://cli.github.com), signed in
+- T3 Code's `t3` command. The desktop app has it under **Settings → About**.
+- The [GitHub CLI](https://cli.github.com), signed in. `gh auth login` in the browser is the easy way, but then `gh`, and every agent that uses it, can read and change all your private repos. To allow less, make a [fine-grained token](https://github.com/settings/personal-access-tokens) for only the repos you want reviewed, with Contents (read), Pull requests (read and write) and Commit statuses (read and write). Give it to `gh auth login --with-token`. If your agents push with `gh` too, they need more than that.
 - At least one AI model set up in T3 Code. T3Rabbit looks for Astra, Opus and Neon, which come with Codex, Claude and Antigravity. Without any of them it uses your default model. With two or more, the model that wrote the code isn't the one that reviews it.
+- A default model in T3 Code (**Settings → Threads**), to open a thread for a PR that has none
 
 ## Install
 
 Copy `t3rabbit.ts` into `~/.t3/workflows/`. T3 Code turns it on as soon as the file is there. PRs that are already open get no review until their next push.
 
 If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3`. Copy the file into `workflows` in that folder, and T3Rabbit finds the rest by itself. If you set `T3CODE_WORKFLOWS` to a folder, copy it into that one instead. If you set it to a file, T3 Code only loads that file, so set it to a folder with both files in it.
+
+Within two minutes, T3 Code asks you for whatever is missing and says what to do, under **Needs you** in Workflows. Each of these questions goes away by itself once that is fixed. When all is there, it says once that T3Rabbit is on, and how many open PRs it leaves alone. If GitHub is just down, you only hear of it after 30 minutes.
 
 To update, replace the file. T3 Code goes on with the old one until every review that it started is over, which can take 7 days if one waits for a model that doesn't work, or longer if it waits for usage. To get the new one sooner, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
 
