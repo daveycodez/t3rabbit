@@ -258,7 +258,7 @@ const Told = Schema.Struct({
   for: Schema.NullOr(Schema.String),
   /** Null if it was for a new thread. */
   threadId: Schema.NullOr(Schema.String),
-  /** What a new thread was called, as long as nobody knows whether T3 Code opened it. Also for one that may be it. */
+  /** What a new thread was called, as long as nobody knows whether T3 Code opened it. */
   title: Schema.optional(Schema.String),
   environment: Schema.optional(Schema.String),
   /** Without any of these the thread has it. This is the run that is still sending it, by its key. */
@@ -363,12 +363,7 @@ const Untold = Schema.Struct({
   tries: Schema.Number,
   notBefore: Schema.Number,
   /** The thread that may have it already, as its device dropped off during the last try, and whether it surely has. */
-  sent: Schema.optional(Schema.Struct({
-    threadId: Schema.String,
-    arrived: Schema.Boolean,
-    /** Whether it only has it if it is the new one, which T3 Code never said that it opened. */
-    isNew: Schema.optional(Schema.Boolean),
-  })),
+  sent: Schema.optional(Schema.Struct({ threadId: Schema.String, arrived: Schema.Boolean })),
   /** What a new thread for it was called, which may be there even if T3 Code never said so. */
   opened: Schema.optional(Schema.String),
   /** Why the new thread couldn't be opened. */
@@ -2212,9 +2207,12 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
   };
 });
 
-/** A message as a new thread gets it. What was reviewed is all that the user said yes to, and the branch can have more by now. */
-const forNewThread = ({ message, careful, sha, isReport }: Untold) =>
-  `${message}\n\nNo thread had this PR, so this one is new.${isReport ? "" : ` ${careful ? `Check out the commit \`${sha}\` before you change anything, not the PR's branch. If the branch has moved on from there, stop and say so.` : "Check out the PR's branch before you change anything."}`}`;
+/**
+ * A message as a new thread gets it. What was reviewed is all that the user said yes to, and the branch can have more by
+ * now. It starts in another way than the message itself, so that a thread which got that isn't taken for the new one.
+ */
+const forNewThread = ({ message, careful, sha, isReport }: Pick<Untold, "message" | "careful" | "sha" | "isReport">) =>
+  `${message.replace("\n\n", "\n\nNo thread had this PR, so this one is new.\n\n")}${isReport ? "" : `\n\n${careful ? `Check out the commit \`${sha}\` before you change anything, not the PR's branch. If the branch has moved on from there, stop and say so.` : "Check out the PR's branch before you change anything."}`}`;
 /**
  * Opens a thread with a message for a PR that none has, and returns its id, or null if the PR isn't at that commit any
  * more, unless it only gets a report. Unlike the reviewers' it shows in the sidebar.
@@ -4225,7 +4223,7 @@ const tellThread = workflow(
         "again later",
         { returns: Schema.Void },
         Effect.andThen(
-          sent?.arrived ? Effect.void : noteTold(url, told, to, sent === undefined ? null : { unsure: message.slice(0, 500), ...(sent.isNew ? { title: told.opened } : {}) }),
+          sent?.arrived ? Effect.void : noteTold(url, told, to, sent === undefined ? null : { unsure: message.slice(0, 500) }),
           untoldOf(url, told).update((newer) => {
             if (Option.isSome(newer)) return newer.value;
             const { url: _, repo: __, author: ___, isNews: ____, sent: _____, ...untold } = told;
@@ -4253,16 +4251,19 @@ const tellThread = workflow(
       const looked = yield* step.try(
         "did it arrive?",
         { returns: Schema.Boolean },
-        before.arrived ? Effect.succeed(true) : hasMessage(to, message, told.since),
+        Effect.gen(function* () {
+          if (before.arrived) return true;
+          if (told.opened !== undefined && (yield* hasMessage(to, forNewThread(told), told.since))) {
+            yield* noteTold(url, told, { threadId: null });
+            return true;
+          }
+          return yield* hasMessage(to, message, told.since);
+        }),
       );
       if (looked.outcome === "failed") return yield* later(looked.reason, before);
       arrived = looked.value;
     }
-    const hasIt = step(
-      "note who has it",
-      { returns: Schema.Void },
-      Effect.asVoid(Effect.andThen(noteTold(url, told, to), arrived && before?.isNew ? noteTold(url, told, { threadId: null }) : Effect.void)),
-    );
+    const hasIt = step("note who has it", { returns: Schema.Void }, Effect.asVoid(noteTold(url, told, to)));
     if (arrived) yield* hasIt;
     if (arrived && told.isReport) return yield* skip("Told.");
     let says = "";
@@ -5040,18 +5041,14 @@ const look = Effect.fn(function* () {
       const { unsure } = one;
       if (one.threadId !== null || unsure === undefined) continue;
       const its = { ...message, to: one.for ?? undefined };
-      // Those that got a message of this review otherwise say nothing of a new one, as each can say the same.
-      const got = (yield* noted).filter((other) => other.threadId !== null && other.title === undefined && !other.isRefused);
       const looked = yield* Effect.forEach(all.canBeNew(one.title, url, author), (places) =>
         Effect.map(
           Effect.forEach(places, (place) =>
-            got.some((other) => isAt(other, place))
-              ? Effect.succeed(false)
-              : Effect.match(hasMessage(place, unsure, message.since), {
-                  onSuccess: (has): boolean | null => has,
-                  // Null if its device doesn't say so now.
-                  onFailure: (error) => (isNotFound(error, place.threadId) ? false : null),
-                }),
+            Effect.match(hasMessage(place, unsure, message.since), {
+              onSuccess: (has): boolean | null => has,
+              // Null if its device doesn't say so now.
+              onFailure: (error) => (isNotFound(error, place.threadId) ? false : null),
+            }),
           ),
           (has) => ({ places, has }),
         ),
@@ -5059,7 +5056,8 @@ const look = Effect.fn(function* () {
       const it = looked.find(({ has }) => has.includes(true));
       if (it !== undefined) {
         yield* noteTold(url, its, one);
-        for (const place of it.places) yield* noteTold(url, its, place);
+        // Also if the review has just this message.
+        for (const place of it.places) yield* noteTold(url, { ...its, nth: its.nth ?? 0 }, place);
       } else if (author === null) {
         // It can take T3 Code a while. The message it was for comes back when that is over.
         if (looked.some(({ has }) => has.includes(null)) || (!isIts(one) && now - one.at < 5 * MINUTE)) mayBeOpen = true;
@@ -5150,7 +5148,7 @@ const look = Effect.fn(function* () {
             : { ...rest, opened: title, tries: message.tries + 1, notBefore: now + (message.tries < 2 ? 5 : 60) * MINUTE },
         );
         const isNew = { threadId: null };
-        yield* noteTold(url, message, isNew, { unsure: message.message.slice(0, 500), title });
+        yield* noteTold(url, message, isNew, { unsure: forNewThread(message).slice(0, 500), title });
         // If the project is why it failed, the next try does without.
         yield* Effect.matchEffect(openThread(pr, title, forNewThread(message), message.opened === undefined, message.isReport === true), {
           onSuccess: (threadId) =>
@@ -5173,24 +5171,21 @@ const look = Effect.fn(function* () {
     if (all.isOff(author)) continue;
     let its = message;
     if (isBarred) {
-      // It can be the new one that the user said yes to, if T3 Code never said that it was opened. Another one can have the
-      // same title, but not the id of this review. New ones are only opened here, not on other devices.
-      const canBe = message.opened !== undefined && message.allowed?.to === null && author.environment === undefined;
-      if (!isThere && (!canBe || !(yield* Effect.orElseSucceed(hasMessage(author, message.message, message.since), () => false)))) {
+      // If that is the new one, the user said yes to it before it was there.
+      if (!isThere) {
         yield* askFirst();
         continue;
       }
-      yield* noteTold(url, message, { threadId: null });
-      its = { ...message, sent: { threadId: author.threadId, arrived: true }, allowed: { to } };
+      its = { ...message, allowed: { to } };
     }
     const { failed: _, ...rest } = its;
     // Once it was seen there, it counts as told, also if the thread has gone on so far that it isn't among the last messages.
     const sent = isThere
       ? { threadId: author.threadId, arrived: true }
-      : (its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false, ...(asker === null ? { isNew: true } : {}) } : undefined));
+      : (its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined));
     // With the slash, it isn't how the keys of later tries start, or those of reports.
     const key = `${url}@${message.about}/${message.tries}${suffixOf(message) || "/"}`;
-    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key, unsure: message.message.slice(0, 500), ...(sent?.isNew ? { title: message.opened } : {}) });
+    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key, unsure: message.message.slice(0, 500) });
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key, subject: url });
     yield* forget;
     // One that only hears of it doesn't have the PR.
