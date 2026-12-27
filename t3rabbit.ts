@@ -255,10 +255,15 @@ const Told = Schema.Struct({
   about: Schema.String,
   /** The thread that asked, or null for the one that has the PR. */
   for: Schema.NullOr(Schema.String),
-  threadId: Schema.String,
+  /** Null if it was for a new thread. */
+  threadId: Schema.NullOr(Schema.String),
   environment: Schema.optional(Schema.String),
-  /** The run that is still sending it, by its key. None once the thread has it. */
+  /** Without any of these the thread has it. This is the run that is still sending it, by its key. */
   going: Schema.optional(Schema.String),
+  /** How it starts, if nobody knows whether it got there. */
+  unsure: Schema.optional(Schema.String),
+  /** Whether the user said that it may not go there. */
+  isRefused: Schema.optional(Schema.Boolean),
   at: Schema.Number,
 });
 
@@ -345,8 +350,8 @@ const Untold = Schema.Struct({
   to: Schema.optional(Schema.String),
   /** Whether it only says what was found, as someone else deals with it. So it counts whatever becomes of the PR. */
   isReport: Schema.optional(Schema.Boolean),
-  /** The threads that come before this one with a message about the same review: by who asked, or null for the one that has the PR. Only there if a review has several messages. */
-  others: Schema.optional(Schema.Array(Schema.NullOr(Schema.String))),
+  /** Which one of the messages about its review it is, if there are several. */
+  nth: Schema.optional(Schema.Number),
   /** Whether nobody looks at the PR any more after this, so that no answer to it is read. */
   isOnce: Schema.optional(Schema.Boolean),
   /** The review it is about. */
@@ -450,18 +455,19 @@ const troubleOf = (kind: string) => store.entry(`t3rabbit/trouble/${kind}`, Sche
 const note = (url: string, change: (state: State) => State) =>
   stateOf(url).update((last) => (Option.isSome(last) ? change(last.value) : undefined));
 
-/** Notes which thread gets a message, if its review has others too. With `going` it is only on its way there. */
-const noteTold = (url: string, { about, to, others }: Pick<Untold, "about" | "to" | "others">, { threadId, environment }: Omit<Author, "model">, going?: string) =>
-  others === undefined
+type Spot = { readonly threadId: string | null; readonly environment?: string | undefined };
+const isAt = (a: Spot | null, b: Spot | null) => (a?.threadId ?? null) === (b?.threadId ?? null) && a?.environment === b?.environment;
+/** Notes what became of a message in a thread, if its review has several: that it got there if `how` says nothing else, or nothing for null. */
+const noteTold = (url: string, { about, to, nth }: Pick<Untold, "about" | "to" | "nth">, { threadId, environment }: Spot, how: Pick<typeof Told.Type, "going" | "unsure" | "isRefused"> | null = {}) =>
+  nth === undefined
     ? Effect.void
-    : note(url, (state) => ({
-        ...state,
-        told: [
-          // The others are given up by then.
-          ...(state.told ?? []).filter((one) => !(one.about === about && one.for === (to ?? null)) && Date.now() - one.at < GIVE_UP),
-          { about, for: to ?? null, threadId, ...(environment === undefined ? {} : { environment }), ...(going === undefined ? {} : { going }), at: Date.now() },
-        ],
-      }));
+    : note(url, (state) => {
+        const its = { about, for: to ?? null, threadId, ...(environment === undefined ? {} : { environment }) };
+        // The other messages are given up by then.
+        const all = (state.told ?? []).filter(({ at }) => Date.now() - at < GIVE_UP);
+        const isIt = (one: typeof Told.Type) => one.about === about && one.for === its.for && isAt(one, its);
+        return { ...state, told: [...all.filter((one) => !isIt(one)), ...(how === null ? [] : [{ ...its, ...how, at: Date.now() }])] };
+      });
 
 /** Whether a name is what an entry of a list says, apart from its "!". */
 const matches = (entry: string, name: string) => {
@@ -3642,7 +3648,7 @@ const review = workflow(
         }),
       );
     });
-    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "others"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
+    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "nth"> & { readonly comments: NonNullable<Untold["comments"]> }) => {
       // Its id comes first, as only that tells it from what an earlier review said. See `hasMessage`.
       const itsId = `> **${NAME}** · Review \`${run.id}\``;
       const careful = says.replace(`> **${NAME}**`, () => itsId).replace("\n\n", () => `\n\n${CAREFUL}\n\n`);
@@ -4089,16 +4095,14 @@ const review = workflow(
     const hasOthers = rest.length > (isTold ? 0 : 1);
     if (isTold && isReport) {
       const { says, more } = report();
-      yield* tell(says, { ...more, ...(hasOthers ? { others: [] } : {}) });
+      yield* tell(says, { ...more, ...(hasOthers ? { nth: 0 } : {}) });
     } else if (isTold) {
       const finds = (asks ? Math.max(posted.length, forAgent.length) : 0) + kept.length + stillKept.length;
-      yield* tell(says, { asks, finds, lacks: isHidden, isClean: found + finds === 0, comments, ...(taker === undefined ? {} : { to: taker }), ...(hasOthers ? { others: [] } : {}) });
+      yield* tell(says, { asks, finds, lacks: isHidden, isClean: found + finds === 0, comments, ...(taker === undefined ? {} : { to: taker }), ...(hasOthers ? { nth: 0 } : {}) });
     }
-    const others: Array<string | null> = isTold ? [taker ?? null] : [];
-    for (const to of rest) {
+    for (const [at, to] of rest.entries()) {
       const { says, more } = report();
-      yield* tell(says, { ...more, to, ...(hasOthers ? { others: [...others] } : {}) });
-      others.push(to);
+      yield* tell(says, { ...more, to, ...(hasOthers ? { nth: at + (isTold ? 1 : 0) } : {}) });
     }
     if (asked.onGitHub && isTheirs && pr.posts && !pr.checks && posted.length === 0) {
       // Nothing else there shows that it was reviewed. It doesn't tell whether anything was kept off GitHub.
@@ -4162,14 +4166,15 @@ const tellThread = workflow(
       yield* step(
         "again later",
         { returns: Schema.Void },
-        Effect.asVoid(
+        Effect.andThen(
+          sent?.arrived ? Effect.void : noteTold(url, told, to, sent === undefined ? null : { unsure: message.slice(0, 500) }),
           untoldOf(url, told).update((newer) => {
             if (Option.isSome(newer)) return newer.value;
             const { url: _, repo: __, author: ___, isNews: ____, sent: _____, ...untold } = told;
             const notBefore = Date.now() + (told.tries < 2 ? 5 : 60) * MINUTE;
             return { ...untold, tries: told.tries + 1, notBefore, ...(sent === undefined ? {} : { sent }) };
           }),
-        ),
+        ).pipe(Effect.asVoid),
       );
       return yield* skip(why);
     });
@@ -4284,9 +4289,11 @@ const permission = workflow(
       isAsker: Schema.optional(Schema.Boolean), reportTo: Schema.optional(Schema.String),
       /** What the user knows that thread by. */
       name: Schema.optional(Schema.String),
+      /** To note a no, if the review has several messages. */
+      environment: Schema.optional(Schema.String), askedBy: Untold.fields.to, nth: Untold.fields.nth,
     }),
   },
-  Effect.fn(function* ({ url, repo, number, about, message, to, isAsker, reportTo, name }) {
+  Effect.fn(function* ({ url, repo, number, about, message, to, isAsker, reportTo, name, environment, askedBy, nth }) {
     const isNew = to === null;
     const which = isAsker ? "the thread that asked for it" : "the thread that has the PR";
     yield* title(`${repo}#${number}: may an agent get this?`);
@@ -4307,12 +4314,13 @@ const permission = workflow(
     yield* step(
       "remember that",
       { returns: Schema.Void },
-      Effect.asVoid(
+      Effect.andThen(
+        isAllowed ? Effect.void : noteTold(url, { about, to: askedBy, nth }, { threadId: to, environment }, { isRefused: true }),
         untoldOf(url, { to: reportTo, isReport: reportTo !== undefined }).update((last) =>
           // A newer review may have left another one, which the user hasn't seen.
           Option.isNone(last) || last.value.about !== about ? Option.getOrUndefined(last) : isAllowed ? { ...last.value, allowed: { to }, notBefore: 0 } : undefined,
         ),
-      ),
+      ).pipe(Effect.asVoid),
     );
     return { result: isAllowed ? "An agent gets it." : "No agent gets it." };
   }),
@@ -4909,7 +4917,7 @@ const look = Effect.fn(function* () {
   }
   const lastAsked = Option.match(yield* linkedEntry.get, { onNone: () => 0, onSome: ({ at }) => at });
   if (pushed.length === 0 && untold.every(({ message }) => message.notBefore > now) && now - lastAsked < ASK_DEVICES_EVERY) return started;
-  const all = yield* allThreads([...open.keys()], untold.map(({ url, message }) => ({ url, title: message.opened })), untold.flatMap(({ message: { to, others = [] } }) => [to, ...others].filter((one) => typeof one === "string")));
+  const all = yield* allThreads([...new Set([...open.keys(), ...untold.map(({ url }) => url)])], untold.map(({ url, message }) => ({ url, title: message.opened })), untold.flatMap(({ message: { to } }) => (to === undefined ? [] : [to])));
   yield* reportTrouble(
     "devices",
     "PR reviews can't find threads on your linked devices. This computer's own threads still get theirs.",
@@ -4960,37 +4968,42 @@ const look = Effect.fn(function* () {
     const asker = message.to === undefined ? null : all.nowAt(message.to);
     const author = asker ?? owner;
     const to = author?.threadId ?? null;
-    /** Two that asked can be for the same thread by now, as when one moved or is the helper of the other. That gets just one. */
-    let isToo = false;
-    let isGoing = false;
-    if (message.others?.length) {
-      // What goes on is asked first: once a run is over, it has noted where its message went, or left it for another try.
+    /** Whether the user has to allow a message first. A yes is for one thread, or for a new one. */
+    const isBarredAt = ({ careful, isClean, allowed }: Untold) => careful === true && !isClean && (allowed === undefined || allowed.to !== to);
+    const isBarred = isBarredAt(message);
+    if (message.isReport && message.nth !== undefined) {
+      // Two that asked can be for the same thread by now, as when one moved or is the helper of the other. That gets just one.
+      // What goes on is read first: once a run is over, it has noted what became of its message, or left it for another try.
       const going = (yield* runs({ workflow: MESSAGE, keyPrefix: `${url}@${message.about}/`, limit: 50 })).filter(({ endedAt }: Listed) => endedAt === null).map(({ key }: Listed) => key);
-      const left = (yield* store.entries(UNTOLD, Untold)).flatMap(({ key, value }) => (key.slice(UNTOLD.length).split(" ")[0] === url && value.about === message.about ? [value.to ?? null] : []));
-      const told = (Option.getOrUndefined(yield* stateOf(url).get)?.told ?? []).filter(({ about }) => about === message.about);
-      const isHere = (where: Omit<Author, "model"> | null) => where?.threadId === author?.threadId && where?.environment === author?.environment;
-      for (const one of message.others) {
-        const went = told.find((other) => other.for === one);
-        // What became of a thread since it got its own doesn't matter. One that waits goes wherever it would go now, and
-        // one that the user said no to goes nowhere.
-        if (went !== undefined && went.going === undefined) isToo ||= isHere(went);
-        else if (left.includes(one)) isToo ||= isHere((one === null ? null : all.nowAt(one)) ?? owner);
-        else if (went !== undefined && going.includes(went.going!)) isGoing ||= isHere(went);
+      const left = (yield* store.entries(UNTOLD, Untold)).flatMap(({ key, value }) => (key.slice(UNTOLD.length).split(" ")[0] === url && value.about === message.about && value.to !== message.to ? [value] : []));
+      const here = (Option.getOrUndefined(yield* stateOf(url).get)?.told ?? []).filter((one) => one.about === message.about && isAt(one, author));
+      let isToo = here.some((one) => (one.isRefused ? isBarred : one.going === undefined && one.unsure === undefined));
+      let waits = here.some((one) => one.going !== undefined && going.includes(one.going));
+      for (const { unsure, for: by } of here) {
+        if (isToo || unsure === undefined || author === null) continue;
+        const has = yield* Effect.option(hasMessage(author, unsure, message.since));
+        // If its device doesn't say so now, a later look asks again.
+        if (Option.isNone(has)) waits = true;
+        else yield* noteTold(url, { ...message, to: by ?? undefined }, author, has.value ? {} : null);
+        isToo ||= Option.isSome(has) && has.value;
       }
+      if (isToo) {
+        yield* forget;
+        continue;
+      }
+      // Of those that wait and would go there, the one to make the changes is first, and then one that may go already.
+      const isFirst = (one: Untold) => !one.isReport || (isBarredAt(one) === isBarred ? (one.nth ?? 0) < message.nth! : isBarred);
+      waits ||= left.some((one) => isAt((one.to === undefined ? null : all.nowAt(one.to)) ?? owner, author) && isFirst(one));
+      // That one may not get there, and then this one is needed.
+      if (waits) continue;
     }
-    if (isToo) {
-      yield* forget;
-      continue;
-    }
-    // It may not get there, and then this one is needed.
-    if (isGoing) continue;
     /** Asks the user first. It waits here until then, or until it is too old. */
     const askFirst = Effect.fn(function* () {
       const { about, asked = 0 } = message;
       const says = author === null ? forNewThread(message) : message.message;
       yield* start(
         permission,
-        { url, repo: pr.repo, number: pr.number, about, message: says, to, ...(author === null ? {} : { name: all.nameOf(author) }), ...(asker === null ? {} : { isAsker: true }), ...(suffixOf(message) === "" ? {} : { reportTo: message.to }) },
+        { url, repo: pr.repo, number: pr.number, about, message: says, to, ...(author === null ? {} : { name: all.nameOf(author) }), ...(asker === null ? {} : { isAsker: true }), ...(suffixOf(message) === "" ? {} : { reportTo: message.to }), environment: author?.environment, askedBy: message.to, nth: message.nth },
         { key: `${url}@${about}/${asked}${suffixOf(message)}`, subject: url },
       );
       yield* untoldOf(url, message).update((last) =>
@@ -5000,8 +5013,6 @@ const look = Effect.fn(function* () {
           : Option.getOrUndefined(last),
       );
     });
-    /** A yes is for one thread, or for a new one. */
-    const isBarred = message.careful === true && !message.isClean && (message.allowed === undefined || message.allowed.to !== to);
     if (author === null) {
       if (message.sent?.arrived) {
         // The thread that got it is archived or gone.
@@ -5060,7 +5071,7 @@ const look = Effect.fn(function* () {
     const { failed: _, ...rest } = its;
     const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
     const key = `${url}@${message.about}/${message.tries}${suffixOf(message)}`;
-    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? undefined : key);
+    yield* noteTold(url, message, author, sent?.arrived && sent.threadId === author.threadId ? {} : { going: key });
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url, repo: pr.repo, author, isNews: false }, { key, subject: url });
     yield* forget;
     // One that only hears of it doesn't have the PR.
