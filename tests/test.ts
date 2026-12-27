@@ -1504,6 +1504,12 @@ const scenarios: any[] = [
     reset(); const db = database(), end = yield* cleans(wf), left = new DatabaseSync(db, { readOnly: true }), n = left.prepare("SELECT count(*) AS n FROM workflow_runs").get()!.n; left.close();
     return [...eq("said", [end?.status, end?.title, end?.detail], ["stopped", "Can't delete old review threads", "Can't read T3 Code's database: attempt to write a readonly database"]), ...eq("runs left", n, 5)];
   })), change: (source: string) => source.replace("`WITH RECURSIVE", "`DELETE FROM workflow_runs WHERE ended_at < $before RETURNING run_id AS id; WITH RECURSIVE") },
+  // Its read never ends, and says every 20 ms that it still goes on. T3 Code lets a step go on when its run is cancelled.
+  { name: "a read ends when T3 Code's engine stops", agent: none, check: Effect.fn(function* (w: any) {
+    reset(); const beat = `${database()}.beat`, went = (ms: number) => Effect.gen(function* () { fs.rmSync(beat, { force: true }); for (let i = 0; i < ms / 20 && !fs.existsSync(beat); i++) yield* Effect.sleep(20); return fs.existsSync(beat); });
+    const began = yield* w.server(Effect.fn(function* (wf: any) { yield* wf.start("t3rabbit-cleanup", { scheduledAt: "2026-01-01T00:00:00.000Z" }, { idempotencyKey: `c${++k}` }); return yield* went(10_000); }));
+    yield* Effect.sleep(500); return [...eq("began", began, true), ...eq("goes on", yield* went(1000), false)];
+  }), change: (source: string) => source.replace("  let rows;\n", '  for (;;) { require("node:fs").writeFileSync(workerData.file + ".beat", ""); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); }\n  let rows;\n') },
   world("a database that is gone is said so, and not made anew", none, Effect.fn(function* (_w: any, wf: any) {
     reset(); const db = database(); fs.rmSync(db); const end = yield* cleans(wf);
     return [...eq("said", [end?.status, end?.title, end?.detail], ["stopped", "Can't delete old review threads", "Can't read T3 Code's database: unable to open database file"]), ...eq("made", fs.existsSync(db), false)];

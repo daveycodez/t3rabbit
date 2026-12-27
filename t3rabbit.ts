@@ -383,14 +383,19 @@ const READER = `
   const { parentPort, workerData } = require("node:worker_threads");
   const { DatabaseSync } = require("node:sqlite");
   const db = new DatabaseSync(workerData.file, { readOnly: true });
-  db.exec("PRAGMA busy_timeout = 5000");
-  parentPort.postMessage(db.prepare(workerData.query).all(workerData.values));
-  db.close();
+  let rows;
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    rows = db.prepare(workerData.query).all(workerData.values);
+  } finally {
+    db.close();
+  }
+  parentPort.postMessage(rows);
 `;
 /** The rows that a query finds in T3 Code's database. It is opened so that it can only be read. */
 const rowsOf = (query: string, values: Record<string, string>) =>
   Effect.tryPromise({
-    try: () => {
+    try: (signal) => {
       const reader = new Worker(READER, { eval: true, workerData: { file: join(T3_HOME, "userdata/statev2.sqlite"), query, values } });
       let timer: NodeJS.Timeout;
       return new Promise<ReadonlyArray<any>>((resolve, reject) => {
@@ -398,6 +403,8 @@ const rowsOf = (query: string, values: Record<string, string>) =>
         reader.once("message", resolve);
         reader.once("error", reject);
         reader.once("exit", () => reject(new Error("no answer")));
+        // When T3 Code's engine stops, so does this.
+        signal.addEventListener("abort", () => reject(new Error("stopped")));
       }).finally(() => {
         clearTimeout(timer);
         void reader.terminate();
