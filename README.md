@@ -290,9 +290,24 @@ review: ["auth-ts/*"],
 
 - Split `reviewOnComment` and `reviewOnRequest` the same way, or both computers review a PR that you ask for.
 - If a computer is off, its repos wait until it is back.
-- Threads on another computer only get messages if the two are linked in T3 Code.
+- Threads on another computer only get messages if it is linked, in most cases [with full access](#threads-on-another-computer).
 - If T3Rabbit sees that another computer reviews the same repo, it says so in T3 Code, once per repo. Both go on reviewing until you leave the repo out on one of them.
 - It can only see that from what the other one posts on GitHub. Where nothing goes on GitHub, you get no warning.
+
+### Threads on another computer
+
+If the thread that has a PR is on another computer, T3 Code has to be linked to that one. On the computer that runs T3Rabbit, link it under **Settings → Environments → Linked environments**, and choose **Full access**. Or run this there, with a code from `t3 pair` on the other one:
+
+```sh
+t3 environment link <address> --pairing-code <code> --access full-access
+```
+
+- Without `--access`, the link only has "approval required" access. With that, or anything else below full access, T3 Code lets no messages through to the threads you started there, whatever mode they run in. Only threads that the link itself started can get them, if they don't run in a mode above its access.
+- If T3 Code doesn't let a message through, it tells you, once for each computer. Link that one again with full access, and what still waits is sent within a few minutes, without a new push. It waits for the thread it was for, for up to 7 days after the review, also if you remove the link meanwhile.
+- With "read only" access, T3Rabbit leaves the computer out and doesn't tell you. It doesn't know of the threads there then, so a PR of theirs gets a new thread here.
+
+> [!WARNING]
+> Full access isn't only for T3Rabbit. All other agents, workflows and MCP clients on this computer can then start threads on the other one too, and send messages to all that are there, also to your own and to those with full access. An agent can do so up to the access of its own thread. If you don't want that, leave the link as it is, and read what is posted on GitHub there. Or run T3Rabbit on the other computer, for the repos you work on there.
 
 ## Tests
 
