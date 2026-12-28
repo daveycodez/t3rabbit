@@ -52,7 +52,7 @@ When a reviewer is out of usage, the next one on the list takes its place, and n
 
 > Every reviewer is out of usage. The review runs at 3:00 PM PST, when GPT-6.3 Astra is back.
 
-- The check, the PR's comment and a message in T3 Code all say this. The check stays pending. The PR's thread is told too, and once more when the review goes on. A PR without a thread doesn't get one for this.
+- The check, the PR's comment and a message in T3 Code all say this. The check stays pending. The PR's thread is told too, and once more when the review goes on, and so is each thread that [asked for the review](#asking-for-a-review). A PR without a thread doesn't get one for this.
 - The review runs a minute after that time. If you get usage back sooner, it notices within about 30 minutes.
 - If T3 Code doesn't know when a reviewer is back, all of this says that the review is tried again, without a time. That is after 5 minutes, twice, and then every hour, or sooner if it knows that another one is back by then.
 - A new push takes the place of the review that waits.

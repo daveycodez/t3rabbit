@@ -4241,15 +4241,34 @@ const review = workflow(
       if (isIts) yield* showStatus(pr, { isOn: true });
       else if (pr.shows || pr.of !== "replies") yield* showPending(pr, waits ?? "Reviewing");
     });
-    /** Tells the PR's thread that the review waits for usage, or that it goes on. Each only once for a review, and there is nothing to do for it. */
-    const tellNews = (what: "waits" | "back", message: string) =>
-      isTheirs || pr.author === null
-        ? Effect.void
-        : start(
-            tellThread,
-            { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, about: run.id, since: Date.now(), tries: 0, notBefore: 0, url: pr.url, repo: pr.repo, author: pr.author, isNews: true },
-            { key: `${pr.url}@${run.id}/${what}`, subject: pr.url },
-          );
+    /**
+     * Tells the PR's thread, and those that asked for the review, that it waits for usage, or that it goes on. Each only once for
+     * a review, and there is nothing to do for it. A thread that has someone else's PR but didn't ask hears nothing.
+     */
+    const tellNews = Effect.fn(function* (what: "waits" | "back", message: string) {
+      const told = new Set<string>();
+      const tellOne = (author: Author, to?: string) => {
+        const its = `${author.environment ?? ""} ${author.threadId}`;
+        if (told.has(its)) return Effect.void;
+        told.add(its);
+        return start(
+          tellThread,
+          { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, ...(to === undefined ? {} : { to }), about: run.id, since: Date.now(), tries: 0, notBefore: 0, url: pr.url, repo: pr.repo, author, isNews: true },
+          { key: `${pr.url}@${run.id}/${what}${suffixOf({ to })}`, subject: pr.url },
+        );
+      };
+      if (!isTheirs && pr.author !== null) yield* tellOne(pr.author);
+      const { asks = [] } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
+      const asked = asks.flatMap((ask) => (ask.run === run.id && ask.to !== undefined ? [ask.to] : []));
+      if (asked.length === 0) return;
+      // The review doesn't stop for this. While it waits, the next look at the usage tries again.
+      const all = yield* Effect.option(allThreads([], [], asked, false));
+      if (Option.isNone(all)) return;
+      for (const to of asked) {
+        const at = all.value.nowAt(to);
+        if (at !== null) yield* tellOne(at, to);
+      }
+    });
     /**
      * Has a job done. Once all models have failed at it, they are tried again every hour, or once the first of them has usage
      * again if they are all out of it. That goes on for as long as the commit is still the one to review, or until there were
@@ -5076,8 +5095,8 @@ const review = workflow(
 // ---- Telling the thread ------------------------------------------------------------------------
 
 const MESSAGE = "t3rabbit-message";
-/** How the key of a message ends that is only news. */
-const NEWS = /\/(?:started|waits|back)$/;
+/** What the key of a message has that is only news. */
+const NEWS = /\/(?:started|waits|back)(?: |$)/;
 /** The thread that the key of a message names, if that is a report for one. */
 const threadIn = (key: string) => key.split(" ")[1] ?? "";
 /**
