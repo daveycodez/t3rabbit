@@ -464,8 +464,8 @@ const Untold = Schema.Struct({
   since: Schema.Number,
   tries: Schema.Number,
   notBefore: Schema.Number,
-  /** The thread that may have it already, as its device dropped off during the last try, and whether it surely has. */
-  sent: Schema.optional(Schema.Struct({ threadId: Schema.String, arrived: Schema.Boolean })),
+  /** The thread that may have it already, as its device dropped off during the last try, with the id of that device if it is another one, and whether it surely has. */
+  sent: Schema.optional(Schema.Struct({ threadId: Schema.String, environment: Schema.optional(Schema.String), arrived: Schema.Boolean })),
   /** The thread on a linked computer that it wasn't let through to, and the access that the link had then, or "" if that isn't known. */
   refused: Schema.optional(Schema.Struct({ threadId: Schema.String, environment: Schema.String, access: Schema.String })),
   /** What a new thread for it was called, which may be there even if T3 Code never said so. */
@@ -2541,8 +2541,8 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
     everywhere.find((one) => one.threadId === to.threadId && (one.environment ?? home) === to.environmentId);
   /** The threads on linked devices that led to somebody. */
   const used = new Set<any>();
-  /** Who a thread's PRs are with: itself wherever it moved, or the thread that handed it the work. */
-  const ownerOf = (thread: any) => {
+  /** Who a thread's PRs are with: itself wherever it moved, or the thread that handed it the work. If that one isn't listed, `missing` is where it should be. */
+  const follow = (thread: any) => {
     let now = thread;
     let boss: Where | null = null;
     let updatedAt = new Date(0).toISOString();
@@ -2555,17 +2555,16 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
       const next: Where | null = now.movedTo ?? boss;
       if (!now.movedTo) boss = null;
       if (next === null) {
-        if (now.archived) return null;
-        return {
-          updatedAt,
-          author: { threadId: now.threadId, model: now.model, ...(now.environment === undefined ? {} : { environment: now.environment }) } as Author,
-        };
+        if (now.archived) return {};
+        const author: Author = { threadId: now.threadId, model: now.model, ...(now.environment === undefined ? {} : { environment: now.environment }) };
+        return { owner: { updatedAt, author } };
       }
       now = find(next);
-      if (now === undefined) return null;
+      if (now === undefined) return { missing: next };
     }
-    return null;
+    return {};
   };
+  const ownerOf = (thread: any) => follow(thread).owner ?? null;
   const found = everywhere.flatMap((thread) => {
     const links = urls.flatMap((url) => {
       const isOpened = opened.some((one) => one.url === url && one.title !== undefined && one.title === thread.title);
@@ -2605,8 +2604,16 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
     const thread = one && find({ environmentId: one.environment ?? home, threadId: one.threadId });
     return (thread && ownerOf(thread)?.author) ?? null;
   };
+  /** Whether nobody can tell where a thread's work is now, as that is on a device that is off, isn't linked or can only be read. One that is gone or archived isn't away. */
+  const isAway = ({ threadId, environment = home }: Pick<Author, "threadId" | "environment">) => {
+    const at = { environmentId: environment, threadId };
+    const thread = find(at);
+    const missing = thread === undefined ? at : follow(thread).missing;
+    return missing !== undefined && missing.environmentId !== home && !answered.has(missing.environmentId);
+  };
   return {
     nowWith,
+    isAway,
     /**
      * The thread that was active last of those that have the PR. One that only has it because it is stacked with its own
      * comes after those, and then the one that had it before: its helper may be gone by now, and its link with it.
@@ -5154,13 +5161,14 @@ const tellThread = workflow(
     });
 
     // Sent twice, it would have the agent do it all again.
-    const before = told.sent?.threadId === to.threadId ? told.sent : undefined;
+    const before = told.sent;
     let arrived = false;
     if (before !== undefined) {
       const looked = yield* step.try(
         "did it arrive?",
         { returns: Schema.Boolean },
-        before.arrived ? Effect.succeed(true) : hasMessage(to, message, told.since),
+        // It can have moved since, and has it there too then.
+        before.arrived && before.threadId === to.threadId && before.environment === to.environment ? Effect.succeed(true) : hasMessage(to, message, told.since),
       );
       if (looked.outcome === "failed") return yield* later(looked.reason, before);
       arrived = looked.value;
@@ -5170,7 +5178,7 @@ const tellThread = workflow(
     if (arrived) {
       yield* untilDone();
       const read = yield* step.try("what it said", { returns: Schema.NullOr(Schema.String) }, answerOf(to));
-      if (read.outcome === "failed") return yield* later(read.reason, { threadId: to.threadId, arrived });
+      if (read.outcome === "failed") return yield* later(read.reason, { ...to, arrived });
       if (read.value === null) return yield* skip("You stopped the agent.");
       says = read.value;
     } else {
@@ -5188,7 +5196,7 @@ const tellThread = workflow(
         const isLost = /may still be running|turn was cut short: Environment \S+ refused t3_/.test(sent.reason);
         // With this, only the answer may have been lost.
         const isUnsure = author.environment !== undefined && sent.reason.includes("could not be started");
-        return yield* later(sent.reason, isLost || isUnsure ? { threadId: to.threadId, arrived: isLost } : undefined);
+        return yield* later(sent.reason, isLost || isUnsure ? { ...to, arrived: isLost } : undefined);
       }
       if (told.isReport) return yield* skip("Told.");
       says = String(sent.value);
@@ -5285,7 +5293,7 @@ const permission = workflow(
       Effect.asVoid(
         untoldOf(pr, { to: reportTo }).update((last) =>
           // A newer review may have left another one, which the user hasn't seen.
-          Option.isNone(last) || last.value.about !== about ? Option.getOrUndefined(last) : isAllowed ? { ...last.value, allowed: { to, ...(environment === undefined ? {} : { environment }) }, notBefore: 0 } : undefined,
+          Option.isNone(last) || last.value.about !== about ? Option.getOrUndefined(last) : isAllowed ? { ...last.value, refused: undefined, allowed: { to, ...(environment === undefined ? {} : { environment }) }, notBefore: 0 } : undefined,
         ),
       ),
     );
@@ -6451,11 +6459,12 @@ const look = Effect.fn(function* () {
       if (message.failed !== undefined) failed.push(message.failed);
       continue;
     }
-    // One that was refused is for that thread, so it waits for its computer, also if that isn't linked for now or can only be read.
-    if (refused !== undefined && (link === undefined || link.access === READ_ONLY || all.isOff(refused))) continue;
+    // The thread that it was refused for, or that may have it already. It waits for that one, also if its computer isn't linked for now or can only be read.
+    const bound = refused ?? message.sent;
+    if (bound !== undefined && all.isAway(bound)) continue;
     // The one that asked, if it is still there.
     const asker = message.to === undefined ? null : all.nowAt(message.to);
-    const author = all.nowWith(refused) ?? asker ?? all.nowWith(message.owner) ?? all.whoHas(pr.url, states.get(id)?.author);
+    const author = all.nowWith(bound) ?? asker ?? all.nowWith(message.owner) ?? all.whoHas(pr.url, states.get(id)?.author);
     const to = author?.threadId ?? null;
     /** Whether the user has to allow it first. A yes is for one thread, or for a new one. */
     const isBarred = message.careful === true && !message.isClean && (message.allowed === undefined || message.allowed.to !== to || message.allowed.environment !== author?.environment);
@@ -6469,8 +6478,8 @@ const look = Effect.fn(function* () {
         { key: `${id}@${about}/${asked}${suffixOf(message)}`, subject: pr.url },
       );
       yield* untoldOf(id, message).update((last) =>
-        // The answer can't have come yet, but for a run that was cut off right here before.
-        Option.isSome(last) && last.value.about === about && last.value.allowed?.to === message.allowed?.to
+        // The answer can be there already, as when a run was cut off right here before.
+        Option.isSome(last) && last.value.about === about && last.value.allowed?.to === message.allowed?.to && last.value.allowed?.environment === message.allowed?.environment
           ? { ...last.value, refused: undefined, asked: asked + 1, notBefore: message.since + GIVE_UP }
           : Option.getOrUndefined(last),
       );
@@ -6535,7 +6544,7 @@ const look = Effect.fn(function* () {
     }
     const { failed: _, refused: __, ...rest } = its;
     const access = author.environment === undefined ? undefined : all.links?.get(author.environment)?.access;
-    const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
+    const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, ...(author.environment === undefined ? {} : { environment: author.environment }), arrived: false } : undefined);
     yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), ...(access === undefined ? {} : { access }), url: pr.url, repo: pr.repo, author, isNews: false }, { key: `${id}@${message.about}/${message.tries}${suffixOf(message)}`, subject: pr.url });
     yield* forget;
     // One that only hears of it doesn't have the PR.
