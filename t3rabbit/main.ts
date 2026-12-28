@@ -99,13 +99,13 @@ export interface Settings {
    * or on the provider after an "@", as in "opus@claude-work". How hard it thinks can follow, as in "opus@claude-work:medium".
    * "default" is T3 Code's default model, for when none of the others is set up, or T3 Code can't tell for 10 minutes.
    */
-  reviewers: Readonly<Record<string, { readonly use?: number; readonly from: ReadonlyArray<string> }>>;
+  reviewers: Readonly<Record<string, { readonly use?: number; readonly from?: ReadonlyArray<string> }>>;
 
   /**
    * The same for security reviews. A model that does the normal review only does this one too if there is no other. A PR gets
    * one if a reviewer asks for it, and with `always: true` on every push.
    */
-  securityReviewers: Readonly<Record<string, { readonly use?: number; readonly from: ReadonlyArray<string>; readonly always?: boolean }>>;
+  securityReviewers: Readonly<Record<string, { readonly use?: number; readonly from?: ReadonlyArray<string>; readonly always?: boolean }>>;
 
   /** How hard reviewers think, where their name doesn't say it. "default" is what each model does by itself. */
   defaultEffort: string;
@@ -2781,7 +2781,7 @@ const capabilitiesOf = (call: Tools): Capabilities => async (input) =>
 /** Who reviews in a repo, by one of the two settings. */
 const reviewersFor = (all: Settings["securityReviewers"], repo: string) => {
   const entry = entryFor(Object.keys(all), repo);
-  const { use = 1, from, always = false } = entry === undefined ? { from: ["default"] } : all[entry]!;
+  const { use = 1, from = ["default"], always = false } = entry === undefined ? {} : all[entry]!;
   return { use, from, always };
 };
 
@@ -3182,7 +3182,7 @@ const reviewerLists = (role: "models" | "readers" = "models") => {
   const isCovered = (entry: string) => keys.some((key, at) => !key.startsWith("!") && matches(key, entry) && !keys.slice(at).some((later) => later.startsWith("!")));
   const hasOthers = used ? used.has(undefined) : SETTINGS.review.some((entry) => !entry.startsWith("!") && !isCovered(entry));
   return [
-    ...Object.entries(SETTINGS.reviewers).flatMap(([repos, { from }]) => ((used ? used.has(repos) : !repos.startsWith("!")) ? [{ repos, from }] : [])),
+    ...Object.entries(SETTINGS.reviewers).flatMap(([repos, { from = [] }]) => ((used ? used.has(repos) : !repos.startsWith("!")) ? [{ repos, from }] : [])),
     ...(hasOthers ? [{ repos: OTHERS, from: ["default"] }] : []),
   ];
 };
@@ -5560,7 +5560,7 @@ let typos: { readonly at: number; readonly all: ReadonlyArray<string> } = { at: 
 const reportEfforts = Effect.fn(function* () {
   const now = Date.now();
   if (now - typos.at >= ASK_DEVICES_EVERY) {
-    const list = [...new Set([SETTINGS.reviewers, SETTINGS.securityReviewers].flatMap((all) => Object.values(all).flatMap(({ from }) => from)))].filter((entry) => !isDefault(entry));
+    const list = [...new Set([SETTINGS.reviewers, SETTINGS.securityReviewers].flatMap((all) => Object.values(all).flatMap(({ from = [] }) => from)))].filter((entry) => !isDefault(entry));
     const found = list.filter((entry) => entryOf(entry).typo !== undefined);
     const all: Array<string> = [];
     for (const entry of found) {
@@ -6769,11 +6769,15 @@ const cleanup = workflow(
 /** Says what is wrong with a value, if anything is. `at` is where it is, such as `reviewers["*"].use`. */
 type Check = (value: unknown, at: string) => ReadonlyArray<string>;
 
+/** Whether it is written as { … }. A Map, for one, would look as if it had nothing in it. */
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const shown = (value: unknown) =>
   value === undefined ? "missing"
   : typeof value === "string" ? JSON.stringify(value.length > 80 ? `${value.slice(0, 80)}…` : value)
   : Array.isArray(value) ? "a list"
-  : typeof value === "object" && value !== null ? "an object"
+  : isObject(value) ? "an object"
+  : typeof value === "object" && value !== null ? `a ${value.constructor.name}`
   : typeof value === "function" ? "a function"
   : String(value);
 const must = (be: string, isRight: (value: unknown) => boolean): Check => (value, at) =>
@@ -6786,7 +6790,8 @@ const listOfThese = (example: string, rule: string, isRight: (entry: string) => 
   Array.isArray(value)
     ? Array.from(value).flatMap((one) => (typeof one === "string" && isRight(one) ? [] : [`\`${at}\` has ${one === undefined ? "an empty place" : shown(one)} in its list. ${rule}`]))
     : [`\`${at}\` is ${shown(value)}. It has to be a list, such as ${example}.`];
-const isRepo = (entry: string) => /^!?[\w.*-]+(\/[\w.*-]+)?$/.test(entry) && /[*/]/.test(entry);
+/** Without a "/", only "*" itself: "my-company*" would also be every account whose name starts like that. */
+const isRepo = (entry: string) => /^!?(\*|[\w.*-]+\/[\w.*-]+)$/.test(entry);
 const REPO_RULE = 'It can have "owner/repo", "owner/*" for an account and "*" for all, each with "!" before it to leave that out.';
 const repos = listOfThese('["*"]', REPO_RULE, isRepo);
 const people = (everybody: string) =>
@@ -6806,18 +6811,22 @@ const models = listOfThese(
 
 /** An object with only these in it. All but those in `needed` can be left out. */
 const having = (checks: Readonly<Record<string, Check>>, needed: ReadonlyArray<string> = []): Check => (value, at) => {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return [`\`${at}\` is ${shown(value)}. It has to be an object, such as { ${Object.keys(checks)[0]}: … }.`];
-  const its = value as Record<string, unknown>;
+  if (!isObject(value)) return [`\`${at}\` is ${shown(value)}. It has to be an object, such as { ${Object.keys(checks)[0]}: … }.`];
   return [
-    ...Object.keys(its).filter((name) => !Object.hasOwn(checks, name)).map((name) => `\`${at}\` has \`${name}\` in it, which is no setting. It can have ${listOf(Object.keys(checks).map((one) => `\`${one}\``))}.`),
-    ...Object.entries(checks).flatMap(([name, check]) => (its[name] === undefined && !needed.includes(name) ? [] : check(its[name], at === CALL ? name : `${at}.${name}`))),
+    ...Object.keys(value).filter((name) => !Object.hasOwn(checks, name)).map((name) => `\`${at}\` has \`${name}\` in it, which is no setting. It can have ${listOf(Object.keys(checks).map((one) => `\`${one}\``))}.`),
+    ...Object.entries(checks).flatMap(([name, check]) => (value[name] === undefined && !needed.includes(name) ? [] : check(value[name], at === CALL ? name : `${at}.${name}`))),
   ];
 };
+/** What a repo with "!" has, which is nothing, as nobody would read it. */
+const nothing: Check = (value, at) =>
+  isObject(value) && Object.values(value).every((one) => one === undefined || (Array.isArray(one) && one.length === 0))
+    ? []
+    : [`\`${at}\` has settings, but "!" only leaves a repo out, and nothing in it counts. It has to be {}. What all other repos get goes under "*".`];
 /** An object with this for each repo. */
 const byRepo = (example: string, check: Check): Check => (value, at) =>
-  typeof value !== "object" || value === null || Array.isArray(value)
+  !isObject(value)
     ? [`\`${at}\` is ${shown(value)}. It has to be an object, such as { ${example} }.`]
-    : Object.entries(value).flatMap(([repo, its]) => [...(isRepo(repo) ? [] : [`\`${at}\` has ${shown(repo)} as a repo. ${REPO_RULE}`]), ...check(its, `${at}[${shown(repo)}]`)]);
+    : Object.entries(value).flatMap(([repo, its]) => [...(isRepo(repo) ? [] : [`\`${at}\` has ${shown(repo)} as a repo. ${REPO_RULE}`]), ...(repo.startsWith("!") ? nothing : check)(its, `${at}[${shown(repo)}]`)]);
 
 const use = must("a whole number from 1 up, or Infinity for all, without quotes", wholeFrom(1));
 const CALL = "t3rabbit({ … })";
