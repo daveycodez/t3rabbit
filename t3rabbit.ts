@@ -451,8 +451,11 @@ const Stuck = Schema.Struct({
   paused: Schema.Boolean,
   /** Whether its check says so by now. */
   shown: Schema.optional(Schema.Boolean),
-  /** What it says if it waits for usage, and the same with the day, as `says` no longer has that once it is today. */
-  waits: Schema.optional(Schema.Struct({ says: Schema.String, for: Schema.String })),
+  /**
+   * What it says if it waits for usage, and the same with the day, as `says` no longer has that once it is today. `newsTo` is
+   * the thread that has the PR, if that hears of it too.
+   */
+  waits: Schema.optional(Schema.Struct({ says: Schema.String, for: Schema.String, newsTo: Schema.NullOr(Author) })),
 });
 
 const At = Schema.Struct({ environmentId: Schema.String, threadId: Schema.String });
@@ -3985,6 +3988,35 @@ const endAsks = Effect.fn(function* (url: string, end: End) {
 /** An open comment of an earlier review, or a point that only its thread was told, by the name a reviewer knows it by. */
 type Open = { readonly name: string; readonly comment: Comment | null; readonly point: Kept };
 
+/**
+ * Tells the PR's thread, and those that asked for the review, that it waits for usage, or that it goes on. Each only once for a
+ * review, however often this is called, and there is nothing to do for it.
+ */
+const tellNews = Effect.fn(function* (pr: Pr, runId: string, what: "waits" | "back", to: Author | null, message: string) {
+  const told = new Set<string>();
+  const tellOne = (author: Author, asker?: string) => {
+    const its = `${author.environment ?? ""} ${author.threadId}`;
+    if (told.has(its)) return Effect.void;
+    told.add(its);
+    return start(
+      tellThread,
+      { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, ...(asker === undefined ? {} : { to: asker }), about: runId, since: Date.now(), tries: 0, notBefore: 0, url: pr.url, repo: pr.repo, author, isNews: true },
+      { key: `${pr.url}@${runId}/${what}${suffixOf({ to: asker })}`, subject: pr.url },
+    );
+  };
+  if (to !== null) yield* tellOne(to);
+  const { asks = [] } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
+  const asked = asks.flatMap((ask) => (ask.run === runId && ask.to !== undefined ? [ask.to] : []));
+  if (asked.length === 0) return;
+  // Nothing stops for this. While the review waits, the next look at the usage tries again.
+  const all = yield* Effect.option(allThreads([], [], asked, false));
+  if (Option.isNone(all)) return;
+  for (const asker of asked) {
+    const at = all.value.nowAt(asker);
+    if (at !== null) yield* tellOne(at, asker);
+  }
+});
+
 const review = workflow(
   "t3rabbit",
   {
@@ -4242,34 +4274,6 @@ const review = workflow(
       else if (pr.shows || pr.of !== "replies") yield* showPending(pr, waits ?? "Reviewing");
     });
     /**
-     * Tells the PR's thread, and those that asked for the review, that it waits for usage, or that it goes on. Each only once for
-     * a review, and there is nothing to do for it. A thread that has someone else's PR but didn't ask hears nothing.
-     */
-    const tellNews = Effect.fn(function* (what: "waits" | "back", message: string) {
-      const told = new Set<string>();
-      const tellOne = (author: Author, to?: string) => {
-        const its = `${author.environment ?? ""} ${author.threadId}`;
-        if (told.has(its)) return Effect.void;
-        told.add(its);
-        return start(
-          tellThread,
-          { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, ...(to === undefined ? {} : { to }), about: run.id, since: Date.now(), tries: 0, notBefore: 0, url: pr.url, repo: pr.repo, author, isNews: true },
-          { key: `${pr.url}@${run.id}/${what}${suffixOf({ to })}`, subject: pr.url },
-        );
-      };
-      if (!isTheirs && pr.author !== null) yield* tellOne(pr.author);
-      const { asks = [] } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
-      const asked = asks.flatMap((ask) => (ask.run === run.id && ask.to !== undefined ? [ask.to] : []));
-      if (asked.length === 0) return;
-      // The review doesn't stop for this. While it waits, the next look at the usage tries again.
-      const all = yield* Effect.option(allThreads([], [], asked, false));
-      if (Option.isNone(all)) return;
-      for (const to of asked) {
-        const at = all.value.nowAt(to);
-        if (at !== null) yield* tellOne(at, to);
-      }
-    });
-    /**
      * Has a job done. Once all models have failed at it, they are tried again every hour, or once the first of them has usage
      * again if they are all out of it. That goes on for as long as the commit is still the one to review, or until there were
      * `most` rounds. The first round can be over already, as `went`, or have something `beside` it, and then the models for it
@@ -4313,7 +4317,7 @@ const review = workflow(
                   const show = Effect.gen(function* () {
                     yield* stuckOf(run.id).delete;
                     yield* showWait(undefined);
-                    yield* tellNews("back", `${signed(null)}${nameOf(turn.model.model)} is back and has started reviewing ${linkTo(pr)}.`);
+                    yield* tellNews(pr, run.id, "back", newsTo, `${signed(null)}${nameOf(turn.model.model)} is back and has started reviewing ${linkTo(pr)}.`);
                   });
                   // If that fails, the next try or another one shows it.
                   yield* Effect.onError(show, () => Effect.sync(() => { isShown = false; }));
@@ -4363,10 +4367,10 @@ const review = workflow(
                 ...(isSame && before.shown ? { shown: true } : {}),
                 why: `${label}: ${waits ?? why}`,
                 paused: false,
-                ...(waits === undefined ? {} : { waits: { says: waits, for: saysOut(outs, true) } }),
+                ...(waits === undefined ? {} : { waits: { says: waits, for: saysOut(outs, true), newsTo } }),
               });
               if (waits !== undefined || before?.waits !== undefined) yield* showWait(waits);
-              if (waits !== undefined) yield* tellNews("waits", `${signed(linkTo(pr))}${waits}`);
+              if (waits !== undefined) yield* tellNews(pr, run.id, "waits", newsTo, `${signed(linkTo(pr))}${waits}`);
               return waitFor(outs, round < 3 ? 5 : 60);
             }),
           );
@@ -4413,6 +4417,8 @@ const review = workflow(
     ].map((one, index) => ({ name: `E${index + 1}`, ...one }));
     /** Whether it is for someone else to change. A bot's PR gets a thread that does so if the settings have it reviewed, but not just as someone asked. */
     const isTheirs = pr.by !== undefined || pr.isOnce === true;
+    /** The thread that hears the news. One that has someone else's PR but didn't ask hears nothing. */
+    const newsTo = isTheirs ? null : pr.author;
     const WHO = { reviewer: "The reviewer", agent: !isTheirs ? "The agent or its user" : "The user", opener: `@${pr.by}, who opened the PR,` };
     /** Each further line starts with a bar, so that none can look like the reply of another. */
     const barred = (says: string) => says.split(LINE).join("\n  | ");
@@ -6227,6 +6233,14 @@ const look = Effect.fn(function* () {
       // A second one of the same commit would find the same.
       yield* changeAsks(pr.url, (last) => last.map((ask) => (ask.run === undefined && ask.sha === pr.sha ? { ...ask, run: run.id } : ask)));
       asks = [];
+      // The others know already if it waits for usage.
+      const waits = Option.getOrUndefined(yield* stuckOf(run.id).get)?.waits;
+      if (waits !== undefined) yield* tellNews(pr, run.id, "waits", waits.newsTo, `${signed(linkTo(pr))}${waits.says}`);
+    }
+    if (run && !run.key.startsWith(`${pr.url}@${pr.sha}`) && Option.getOrUndefined(yield* stuckOf(run.id).get)?.waits !== undefined) {
+      // It only waits for usage, for a commit that a newer push replaced. The next look starts the one of that push.
+      yield* cancel(run.id, REPLACED);
+      continue;
     }
     const waiting = asks.filter((ask) => ask.run === undefined);
     asks = waiting.filter((ask) => ask.sha === pr.sha);
@@ -6289,11 +6303,6 @@ const look = Effect.fn(function* () {
     const isSpent = reviewer === "readOnly" && !isAtOnce && startsOf(state).length >= READ_ONLY_A_DAY;
     if (isPushed || isAsked) {
       const run = yield* reviewOf(pr.url);
-      if (run && !run.key.startsWith(`${pr.url}@${pr.sha}`) && Option.getOrUndefined(yield* stuckOf(run.id).get)?.waits !== undefined) {
-        // It has nothing more to do than to wait. The next look starts the one of this push.
-        yield* cancel(run.id, REPLACED);
-        continue;
-      }
       const last = state?.next?.sha === pr.sha ? state.next : undefined;
       if (isPushed && (last === undefined || (last.failed !== undefined && last.failed.notBefore <= now))) {
         const tries = (last?.failed?.tries ?? 0) + 1;
