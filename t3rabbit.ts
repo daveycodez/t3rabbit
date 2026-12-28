@@ -481,6 +481,9 @@ const UNTOLD = "t3rabbit/untold/";
 const STUCK = "t3rabbit/stuck/";
 const REVIEWED = "t3rabbit/reviewed-repo/";
 const stateOf = (url: string) => store.entry(`${PRS}${url}`, State);
+/** What is known of a PR while another one has its address and it isn't seen under a new one, by GitHub's id for it. `closed` is since when. */
+const LEFT = "t3rabbit/left/";
+const leftOf = (id: string) => store.entry(`${LEFT}${id}`, State);
 /** What the user said to remember about a repo. Unlike what is known of a PR, it stays. */
 const rulesOf = (repo: string) => store.entry(`${REPOS}${repo}`, Rules);
 /** Where a message waits. A PR has one, and one more for each thread that only gets a report. */
@@ -1266,7 +1269,7 @@ const othersPrs = Effect.fn(function* (states: ReadonlyMap<string, State>) {
 const openPrs = Effect.fn(function* () {
   const mine = yield* prsIn(MY_PRS, ({ viewer }) => viewer.pullRequests);
   const known = new Map((yield* store.entries(PRS, State)).map(({ key, value }) => [key.slice(PRS.length), value]));
-  const others = yield* Effect.tapError(othersPrs(known), () => Effect.sync(() => (myRepos = null)));
+  const others = yield* Effect.tapError(othersPrs(new Map([...known, ...(yield* store.entries(LEFT, State)).map(({ key, value }) => [key, value] as const)])), () => Effect.sync(() => (myRepos = null)));
   const listed = new Set([...mine, ...others.prs].map(({ pr }) => pr.url));
   // Those that nobody looks at are only asked about while there is something to do for them.
   const untold = new Set((yield* store.entries(UNTOLD, Untold)).flatMap(({ key, value }) => (value.isReport ? [] : [key.slice(UNTOLD.length)])));
@@ -1893,10 +1896,12 @@ const checkOf = (state: string, says: string, link: string) => `${state}: ${says
  * It asks GitHub first who has this address: never another PR's repo, and no link to an old name, which may not be for everyone.
  */
 const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", says: string, its?: string) {
-  const { id, repo } = yield* prNow(pr.url);
-  if (id !== pr.id) return yield* Effect.fail(new Error("Another PR has this address now."));
-  const link = its ?? pageOf({ ...pr, repo: repo || pr.repo });
-  yield* gh(`repos/${repo || pr.repo}/statuses/${pr.sha}`, { state, context: NAME, description: says.slice(0, 140), target_url: link });
+  const now = yield* prNow(pr.url);
+  const { id, repo } = now;
+  // What comes with a link of its own goes by how the PR was just before, so whoever has it looks again.
+  if (id !== pr.id || repo === "" || (its !== undefined && whatChanged(pr, now) !== "")) return yield* Effect.fail(new Error("The PR isn't what it was."));
+  const link = its ?? pageOf({ ...pr, repo });
+  yield* gh(`repos/${repo}/statuses/${pr.sha}`, { state, context: NAME, description: says.slice(0, 140), target_url: link });
   const check = checkOf(state, says, link);
   yield* note(pr.url, ({ status, next, pending = [], ...last }) => ({
     ...last,
@@ -2117,7 +2122,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       // It doesn't wait for the comment, which some repos don't take. GitHub keeps every check, so none is written twice.
       // Once its opener gets no reviews, only one that is pending still has to change. Where the user can't put one, only one
       // from before does, once they can again.
-      const isUp = status.check === last || (!isWaiting && (!gets || (!pr.checks && status.check === undefined))) || (yield* show(check, says, link));
+      const isUp = status.check === last || (!isWaiting && (!gets || (!pr.checks && status.check === undefined))) || (yield* show(check, says, changed ? undefined : link));
       const id = yield* putComment(pr, status, comment, !changed && now.open && (isReview || status.id === undefined || status.posting !== undefined));
       const after = yield* note(pr.url, ({ status: its, ...state }) => {
         if (its === undefined) return state;
@@ -3719,11 +3724,11 @@ const diffAt = (runId: string, folder: string, name: string, base: string | unde
 const changeAsks = (url: string, change: (asks: ReadonlyArray<Ask>) => ReadonlyArray<Ask>) => note(url, (state) => (state.asks?.length ? { ...state, asks: change(state.asks) } : state));
 /** Has a review that ended early, or was over before one asked, be done again for whoever asked. */
 const waitAgain = ({ run: _, ...ask }: Ask, isRetry = ask.isRetry): Ask => ({ ...ask, at: Date.now(), ...(isRetry ? { isRetry } : {}) });
-/** Says to each who asked why there is no review, or why `about` ended early. */
-const refuse = (url: string, asks: ReadonlyArray<Ask>, why: string, about?: string) =>
+/** Says to each who asked why there is no review, or why `about` ended early. `its` is the id of the PR if nothing is known of it here. */
+const refuse = (url: string, asks: ReadonlyArray<Ask>, why: string, about?: string, its?: string) =>
   // Nobody waits for one that GitHub sent, and that is over with the PR.
   Effect.flatMap(stateOf(url).get, (state) =>
-    Effect.forEach(asks.filter(({ from }) => why !== CLOSED || from !== "request"), ({ id, from, to }) => start(noReview, { url, pr: Option.getOrUndefined(state)?.id, why, from, about, ...(to === undefined ? {} : { to }) }, { key: id }), { discard: true }),
+    Effect.forEach(asks.filter(({ from }) => why !== CLOSED || from !== "request"), ({ id, from, to }) => start(noReview, { url, pr: its ?? Option.getOrUndefined(state)?.id, why, from, about, ...(to === undefined ? {} : { to }) }, { key: id }), { discard: true }),
   );
 type End = { readonly id: string; readonly outcome: string; readonly reason: string | undefined };
 /** Why a review ended before it was done. */
@@ -5051,11 +5056,15 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     if (now - value.since < TROUBLE_WAIT) continue;
     details.push(value.why);
     if (value.shown) continue;
+    let isShown = true;
     for (const pr of open.values()) {
       const run = yield* reviewOf(pr.url);
-      if (run?.id === id && !run.key.includes(IN_THREAD)) yield* showEnd({ ...pr, sha: run.key.split("@")[1]!.split("#")[0]!, ...(run.key.includes(ONLY_SECURITY) ? { of: "security" as const } : {}) }, CANT_RUN, id);
+      if (run?.id !== id || run.key.includes(IN_THREAD)) continue;
+      // Another PR can have got this address since the last look. The next one ends this review then.
+      isShown = Option.getOrUndefined(yield* stateOf(pr.url).get)?.id === pr.id;
+      if (isShown) yield* showEnd({ ...pr, sha: run.key.split("@")[1]!.split("#")[0]!, ...(run.key.includes(ONLY_SECURITY) ? { of: "security" as const } : {}) }, CANT_RUN, id);
     }
-    yield* stuckOf(id).update((last) => (Option.isSome(last) ? { ...last.value, shown: true } : undefined));
+    if (isShown) yield* stuckOf(id).update((last) => (Option.isSome(last) ? { ...last.value, shown: true } : undefined));
   }
   yield* reportTrouble("stuck", "PR reviews are stuck. You can resume or cancel them on the Workflows page.", details, 0);
 });
@@ -5121,7 +5130,8 @@ const refreshPending = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
  */
 const refreshStatuses = Effect.fn(function* (open: ReadonlyMap<string, Effect.Success<ReturnType<typeof openPrs>>["prs"][number]>) {
   const now = Date.now();
-  const states = (yield* store.entries(PRS, State)).map(({ key, value }) => ({ url: key.slice(PRS.length), ...value }));
+  // Another PR can have got an address since the last look. The next one sees to that.
+  const states = (yield* store.entries(PRS, State)).map(({ key, value }) => ({ url: key.slice(PRS.length), ...value })).filter(({ url, id }) => (open.get(url)?.pr.id ?? id) === id);
   /** Whether something of it still has to get to GitHub, whatever is resolved there. */
   const isLeft = (status: Status) => status.seen === undefined || status.failed !== undefined;
   /** Whether it says that a security review is still to come though the PR is closed, or that it is closed though it is open. */
@@ -5401,7 +5411,22 @@ const refuseRest = Effect.fn(function* (url: string, why: string) {
   yield* Effect.forEach(rest, (ask) => refuse(url, [ask], why, ask.run), { discard: true });
   yield* changeAsks(url, (now) => now.filter(({ id }) => !rest.some((one) => one.id === id)));
 });
-/** Does so for one that isn't open any more, or that is `lost`, and says so to those who still wait for a review. Returns what became of it. */
+/**
+ * Ends what goes on for a PR that doesn't have this address any more, and keeps what is known of it by its id, so that
+ * another one can have the address. The look that sees it under a new one goes on from there. Returns whether it did so, as
+ * its review has to be over first.
+ */
+const moveOut = Effect.fn(function* (url: string) {
+  yield* end(url, MOVED);
+  yield* refuseRest(url, MOVED);
+  if (yield* reviewOf(url)) return false;
+  const state = Option.getOrUndefined(yield* stateOf(url).get);
+  if (state?.id === undefined) return true;
+  yield* leftOf(state.id).set({ ...state, closed: Date.now() });
+  yield* stateOf(url).update((last) => (Option.isSome(last) && last.value.id !== state.id ? last.value : undefined));
+  return true;
+});
+/** Ends what goes on for a PR that isn't open any more, or that is `lost`, and says so to those who still wait for a review. Returns what became of it. */
 const close = Effect.fn(function* (url: string, its: string | undefined, lost: boolean) {
   const { is, why } = yield* Effect.match(prNow(url), {
     // GitHub still finds one by the old name of its repo. It goes on under the new one. Or another PR has that name now.
@@ -5447,15 +5472,13 @@ const addAsk = Effect.fn(function* (link: string, ask: Pick<Ask, "id" | "from" |
   const { isUser } = now.opener;
   // By the name that GitHub has for it, as the link can have another.
   const url = `https://github.com/${now.repo}/pull/${link.split("/")[6]}`;
-  const known = Option.getOrUndefined(yield* stateOf(url).get);
-  const isAnother = known !== undefined && (known.id ?? now.id) !== now.id;
-  if (isAnother) {
-    // What is known of the PR that had this address goes with it first, which the next look sees to. Whoever asks tries again.
-    if ((known.onlyAsked ?? known.closed) === undefined || (yield* reviewOf(url))) return yield* Effect.fail(new Error("Another PR had this address until now."));
-    yield* refuseRest(url, MOVED);
-  }
-  yield* stateOf(url).update((last) => {
-    const { closed: _, ...state }: State = { ...Option.getOrElse(isAnother ? Option.none() : last, (): State => ({ sha: "", ...(isUser ? {} : { isOthers: true, onlyAsked: Date.now() }) })), id: now.id };
+  const isAnother = (state: State | undefined) => (state?.id ?? now.id) !== now.id;
+  const inTheWay = Effect.fail(new Error("Another PR had this address until now."));
+  if (isAnother(Option.getOrUndefined(yield* stateOf(url).get)) && !(yield* moveOut(url))) return yield* inTheWay;
+  const after = yield* stateOf(url).update((last) => {
+    // The watcher can have changed whose this is since.
+    if (Option.isSome(last) && isAnother(last.value)) return last.value;
+    const { closed: _, ...state }: State = { ...Option.getOrElse(last, (): State => ({ sha: "", ...(isUser ? {} : { isOthers: true, onlyAsked: Date.now() }) })), id: now.id };
     // Anyone can have GitHub ask as often as they like, so one of those is enough for each review.
     const isSame = (one: Ask) => one.id === ask.id || (ask.from === "request" && one.from === "request" && (one.run === undefined || one.sha === now.sha));
     if (state.asks?.some(isSame)) {
@@ -5469,14 +5492,14 @@ const addAsk = Effect.fn(function* (link: string, ask: Pick<Ask, "id" | "from" |
       asks: [...(state.asks ?? []), { ...ask, at: Date.now(), sha: now.sha }],
     };
   });
-  return "";
+  return isAnother(Option.getOrUndefined(after)) ? yield* inTheWay : "";
 });
 
 const MY_COMMENTS = `query($after: String) { viewer { login issueComments(first: 20, after: $after, orderBy: { field: UPDATED_AT, direction: DESC }) {
   pageInfo { hasNextPage endCursor }
-  nodes { id body createdAt updatedAt lastEditedAt pullRequest { url } }
+  nodes { id body createdAt updatedAt lastEditedAt pullRequest { id url } }
 } } }`;
-const ONE_COMMENT = `query($id: ID!) { node(id: $id) { ... on IssueComment { body lastEditedAt author { __typename login } } } }`;
+const ONE_COMMENT = `query($id: ID!) { node(id: $id) { ... on IssueComment { body lastEditedAt pullRequest { id } author { __typename login } } } }`;
 /** Since when the comments of a repo were read, and when a PR there had last changed by then. */
 const heardIn = new Map<string, { readonly at: number; readonly changed: number }>();
 /**
@@ -5495,7 +5518,7 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
       trouble.push(message);
       return Effect.succeed([] as ReadonlyArray<A>);
     });
-  type Heard = { readonly id: string; readonly url: string; readonly at: number; /** Who wrote it if that isn't the user, and the user's permission there. */ readonly by?: { readonly who: Opener; readonly permission: string } };
+  type Heard = { readonly id: string; /** GitHub's id of the PR. */ readonly pr: string; readonly url: string; readonly at: number; /** Who wrote it if that isn't the user, and the user's permission there. */ readonly by?: { readonly who: Opener; readonly permission: string } };
   const isNew = (body: string, at: number) => ASKS.test(body) && at >= from;
   const own = yield* orNone(
     Effect.gen(function* () {
@@ -5505,7 +5528,7 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
         myName = viewer.login;
         const { nodes, pageInfo } = viewer.issueComments;
         for (const { id, body, createdAt, lastEditedAt, pullRequest } of nodes) {
-          if (pullRequest !== null && lastEditedAt === null && isNew(body, Date.parse(createdAt)) && has(REVIEW_ON_COMMENT, repoOf(pullRequest.url))) found.push({ id, url: pullRequest.url, at: Date.parse(createdAt) });
+          if (pullRequest !== null && lastEditedAt === null && isNew(body, Date.parse(createdAt)) && has(REVIEW_ON_COMMENT, repoOf(pullRequest.url))) found.push({ id, pr: pullRequest.id, url: pullRequest.url, at: Date.parse(createdAt) });
         }
         if (!pageInfo.hasNextPage || Date.parse(nodes.at(-1)?.updatedAt ?? 0) < from) break;
         after = pageInfo.endCursor;
@@ -5542,8 +5565,8 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
               const { node }: any = yield* graphql(ONE_COMMENT, { id });
               const who = openerOf({ viewerDidAuthor: false, author: node?.author });
               const at = Date.parse(createdAt);
-              if (!node || node.lastEditedAt !== null || !ASKS.test(node.body) || who.name === "") over[id] = at;
-              else theirs.push({ id, url: link.split("#")[0]!, at, by: { who, permission } });
+              if (!node?.pullRequest || node.lastEditedAt !== null || !ASKS.test(node.body) || who.name === "") over[id] = at;
+              else theirs.push({ id, pr: node.pullRequest.id, url: link.split("#")[0]!, at, by: { who, permission } });
             }
             if (all.length < 100) break;
           }
@@ -5554,7 +5577,7 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
     { concurrency: 4 },
   );
   const done = over;
-  for (const { id, url, at, by } of [...own, ...theirs].sort((a, b) => a.at - b.at)) {
+  for (const { id, pr, url, at, by } of [...own, ...theirs].sort((a, b) => a.at - b.at)) {
     if (last.done[id] !== undefined) continue;
     const trusted = by === undefined ? true : yield* isTrusted(by.who, repoOf(url), by.permission, true);
     // If GitHub can't tell, a later look asks again for a while. Until then they aren't trusted.
@@ -5567,7 +5590,7 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
       heardIn.delete(repoOf(url));
       continue;
     }
-    if (why !== "") yield* refuse(url, [{ id, from: "comment", at }], why);
+    if (why !== "") yield* refuse(url, [{ id, from: "comment", at }], why, undefined, pr);
     done[id] = at;
   }
   // After trouble the next look goes back as far as this one did.
@@ -5637,7 +5660,7 @@ const askForReview = workflow(
 /** Tells whoever asked for a review why there is none: in their thread, on the PR if they asked there, or else in T3 Code. */
 const noReview = workflow(
   "t3rabbit-no-review",
-  { version: 1, payload: Schema.Struct({ url: Schema.String, /** The id of the PR that had this address then. */ pr: Schema.optional(Schema.String), why: Schema.String, from: Ask.fields.from, about: Schema.optional(Schema.String), to: Schema.optional(Schema.String) }) },
+  { version: 1, payload: Schema.Struct({ url: Schema.String, /** The id of the PR that they asked about. Without it, nothing goes on GitHub. */ pr: Schema.optional(Schema.String), why: Schema.String, from: Ask.fields.from, about: Schema.optional(Schema.String), to: Schema.optional(Schema.String) }) },
   Effect.fn(function* ({ url, pr, why, from, about, to }, run) {
     const [, repo = "", nth = ""] = PR_LINK.exec(url.trim()) ?? [];
     const number = Number(nth);
@@ -5653,7 +5676,7 @@ const noReview = workflow(
         { returns: Schema.Boolean, retry: { times: 2 } },
         Effect.gen(function* () {
           const now = yield* prNow(url);
-          if (!postsOn(now.permission, now.repo) || now.id !== (pr ?? now.id)) return false;
+          if (!postsOn(now.permission, now.repo) || now.id !== pr) return false;
           const { status } = Option.getOrElse(yield* stateOf(url).get, (): Partial<State> => ({}));
           // The comment that shows how the PR stands says it.
           if (about !== undefined && status?.endedBy === about) return true;
@@ -5668,16 +5691,51 @@ const noReview = workflow(
   }),
 );
 
+/**
+ * Notes which PR has which address and what may be posted there, and has those count as new where that changed. Returns the
+ * addresses that wait for that until the review from before is over, so that it notes nothing after it.
+ */
+const seeMoves = Effect.fn(function* (prs: ReadonlyArray<Pr>) {
+  const open = new Map(prs.map((pr) => [pr.url, pr]));
+  const urls = new Map(prs.map(({ id, url }) => [id, url]));
+  const states = new Map((yield* store.entries(PRS, State)).map(({ key, value }) => [key.slice(PRS.length), value]));
+  const busy = new Set<string>();
+  for (const [url, { id, allows }] of states) {
+    const pr = open.get(url);
+    if (id === undefined || (pr === undefined ? !urls.has(id) : pr.id === id && allows === allowedOn(pr))) continue;
+    if (pr?.id === id) {
+      yield* stopReview(url, CHANGED);
+      if (yield* reviewOf(url)) busy.add(url);
+    } else if (!(yield* moveOut(url))) busy.add(url).add(urls.get(id) ?? url);
+  }
+  const left = new Map((yield* store.entries(LEFT, State)).map(({ key, value }) => [key.slice(LEFT.length), value]));
+  for (const pr of prs) {
+    const [allows, before, state] = [allowedOn(pr), left.get(pr.id), states.get(pr.url)];
+    if (busy.has(pr.url) || (before === undefined && state?.id === pr.id && state.allows === allows)) continue;
+    yield* stateOf(pr.url).update((last) => {
+      const own = Option.getOrElse(last, (): State => ({ sha: "" }));
+      // Someone can have asked under the new name already. Whether REVIEW leaves that out is another matter than before.
+      const known = before !== undefined ? renew({ ...before, asks: own.asks, isFollowed: own.isFollowed }) : (own.allows ?? allows) !== allows ? renew(own) : own;
+      return { ...known, id: pr.id, allows };
+    });
+    if (before !== undefined) yield* leftOf(pr.id).delete;
+  }
+  for (const [id, { closed = 0 }] of left) if (!urls.has(id) && Date.now() - closed > KEEP_REVIEWS_DAYS * DAY) yield* leftOf(id).delete;
+  return busy;
+});
+
 /** Looks at GitHub once: starts the reviews that are due, and sends what earlier ones left for their threads. */
 const look = Effect.fn(function* () {
   const { prs, repos, asking, unseen } = yield* openPrs();
   const now = Date.now();
   yield* noteRepos(prs.filter(({ isOn }) => isOn).map(({ pr }) => pr), now);
+  // Before anyone's ask is read, so that each goes to the right PR.
+  const busy = yield* seeMoves(prs.map(({ pr }) => pr));
   // The first look only notes what is there, so turning this on reviews no old PRs.
   const began = yield* turnedOn.get;
   if (Option.isNone(began)) {
     // Someone can have asked for a review of one already.
-    for (const { pr, latest, isOthers } of prs) yield* stateOf(pr.url).update((last) => ({ ...Option.getOrUndefined(last), sha: pr.sha, latest, isOthers, id: pr.id, allows: allowedOn(pr) }));
+    for (const { pr, latest, isOthers } of prs) yield* note(pr.url, (last) => ({ ...last, sha: pr.sha, latest, isOthers }));
     yield* turnedOn.set(now);
     return 0;
   }
@@ -5685,48 +5743,6 @@ const look = Effect.fn(function* () {
 
   const states = new Map((yield* store.entries(PRS, State)).map(({ key, value }) => [key.slice(PRS.length), value]));
   const open = new Map(prs.map(({ pr }) => [pr.url, pr]));
-  const urls = new Map(prs.map(({ pr }) => [pr.id, pr.url]));
-  /** The addresses that a PR has left, and what is known of each of those PRs, by id. */
-  const left = new Map<string, string>();
-  const moved = new Map<string, State>();
-  /** Those that change once the review from before is over, so that it notes nothing after that. */
-  const busy = new Set<string>();
-  for (const [url, { id, allows }] of states) {
-    const pr = open.get(url);
-    if (id === undefined || (pr === undefined ? !urls.has(id) : pr.id === id && allows === allowedOn(pr))) continue;
-    if (pr?.id === id) yield* stopReview(url, CHANGED);
-    else {
-      yield* end(url, MOVED);
-      yield* refuseRest(url, MOVED);
-      left.set(url, id);
-    }
-    if (yield* reviewOf(url)) busy.add(url);
-    else if (pr?.id !== id) moved.set(id, Option.getOrThrow(yield* stateOf(url).get));
-  }
-  // One can have the address that another still has to leave. So all of them wait then, or what is known of one would be lost.
-  const ways = [...left].map(([url, id]) => [url, urls.get(id) ?? url]);
-  if (ways.flat().some((url) => busy.has(url))) {
-    for (const url of ways.flat()) busy.add(url);
-    left.clear();
-  }
-  for (const { pr } of prs) {
-    const [allows, before, state] = [allowedOn(pr), moved.get(pr.id), states.get(pr.url)];
-    if (busy.has(pr.url) || (before === undefined && state?.id === pr.id && state.allows === allows)) continue;
-    const now = yield* stateOf(pr.url).update((last) => {
-      const its = Option.getOrUndefined(last);
-      // Another PR can have had this address.
-      const own: State = its !== undefined && (its.id ?? pr.id) === pr.id ? its : { sha: "" };
-      // Someone can have asked under the new name already. Whether REVIEW leaves that out is another matter than before.
-      const known = before !== undefined ? renew({ ...before, asks: own.asks, isFollowed: own.isFollowed }) : (own.allows ?? allows) !== allows ? renew(own) : own;
-      return { ...known, id: pr.id, allows };
-    });
-    states.set(pr.url, Option.getOrThrow(now));
-  }
-  for (const url of left.keys()) {
-    if (open.has(url)) continue;
-    yield* stateOf(url).delete;
-    states.delete(url);
-  }
   for (const [url, state] of states) {
     if (open.has(url)) {
       if (state.closed !== undefined) yield* note(url, ({ closed: _, ...rest }) => rest);
