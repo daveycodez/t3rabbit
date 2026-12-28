@@ -501,8 +501,8 @@ const Untold = Schema.Struct({
   since: Schema.Number,
   tries: Schema.Number,
   notBefore: Schema.Number,
-  /** The thread that may have it already, as its device dropped off during the last try, with the id of that device if it is another one, whether it surely has, and the run that lost sight of it, whose note in `got` still counts. */
-  sent: Schema.optional(Schema.Struct({ threadId: Schema.String, environment: Schema.optional(Schema.String), arrived: Schema.Boolean, run: Schema.optional(Schema.String) })),
+  /** The thread that may have it already, as its device dropped off during the last try, with the id of that device if it is another one, and whether it surely has. */
+  sent: Schema.optional(Schema.Struct({ threadId: Schema.String, environment: Schema.optional(Schema.String), arrived: Schema.Boolean })),
   /** The thread on a linked computer that it wasn't let through to, and the access that the link had then, or "" if that isn't known. */
   refused: Schema.optional(Schema.Struct({ threadId: Schema.String, environment: Schema.String, access: Schema.String })),
   /** What a new thread for it was called, which may be there even if T3 Code never said so. */
@@ -2789,11 +2789,12 @@ const queueOf = async (call: Tools, on: object, threadId: string) => {
   return queue;
 };
 
-/** Whether a thread got a message, which was written at `since`. Its first line has the id of its review. Fails if the thread can't be asked. */
+/** Whether a thread got a message, which was written at `since`. No other message has the same first line. Fails if the thread can't be asked. */
 const hasMessage = ({ threadId, environment }: Thread, message: string, since: number) =>
   withTools(async (call) => {
     const on = environment == null ? {} : { environmentId: environment };
-    const isIt = ({ text }: any) => !!text?.startsWith(message.split("\n", 1)[0]!);
+    const first = (text: string) => text.split("\n", 1)[0];
+    const isIt = ({ text }: any) => typeof text === "string" && first(text) === first(message);
     if ((await queueOf(call, on, threadId)).some(isIt)) return true;
     const { items } = await call("t3_thread_read", { ...on, threadId, view: "messages", limit: 100, maxCharsPerItem: 1000 });
     // The minute is for a device whose clock is behind.
@@ -4807,15 +4808,15 @@ const review = workflow(
       const all = [...forMe.map((one) => `- ${NEEDS_ME} ${linked(one)}`), ...(kept.length === 0 ? [] : [written(list)])];
       return { list, says: n === 0 ? "" : `\n\nThe user decides on ${n === 1 ? "this one, so leave it" : "these, so leave them"} as ${n === 1 ? "it is" : "they are"}:\n\n${all.join("\n\n")}` };
     };
-    /** A message as its thread gets it. */
-    const whole = (says: string) => {
-      // Its id is in the first line, as only that tells it from what an earlier review said. See `hasMessage`.
-      const itsId = `Review \`${run.id}\``;
+    /** A message as its thread gets it. `nth` is for a report to one of the threads that asked, counted from 1. */
+    const whole = (says: string, nth = 0) => {
+      // Its id is in the first line, as only that tells it from the others of this review and of earlier ones. See `hasMessage`.
+      const itsId = `Review \`${run.id}${nth === 0 ? "" : `/${nth}`}\``;
       const all = onlyReads ? says.replace(`> **${NAME}**`, (name) => `${name} · ${itsId}`).replace("\n\n", () => `\n\n${CAREFUL}\n\n`) : says.replace("\n\n", (end) => ` · ${itsId}${end}`);
       return cutTo(all, MESSAGE_ROOM);
     };
-    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "owner" | "ifClosed" | "lists">) => {
-      const message = whole(says);
+    const tell = (says: string, more: Pick<Untold, "asks" | "finds" | "lacks" | "isClean" | "to" | "isReport" | "owner" | "ifClosed" | "lists">, nth?: number) => {
+      const message = whole(says, nth);
       return step(
         `leave a message${more.to === undefined ? "" : ` for ${more.to}`}`,
         { returns: Schema.Void },
@@ -5330,7 +5331,7 @@ const review = workflow(
     } else if (isTold) {
       const finds = (asks ? Math.max(posted.length, forAgent.length) : 0) + kept.length + stillKept.length;
       const closed = report("the PR was closed or moved since");
-      const ifClosed = both === undefined ? undefined : { to: both, message: whole(closed.says), lists: closed.more.lists, finds: closed.more.finds, isClean: closed.more.isClean };
+      const ifClosed = both === undefined ? undefined : { to: both, message: whole(closed.says, asked.indexOf(both) + 1), lists: closed.more.lists, finds: closed.more.finds, isClean: closed.more.isClean };
       // Those that are up to the user are in it with their titles, which can be anybody's words.
       yield* tell(says, { asks, finds, lacks: isHidden, isClean: posted.length + finds + forMe.length === 0, lists, owner, ifClosed });
     }
@@ -5338,7 +5339,7 @@ const review = workflow(
     // One that is gone is only needed if nobody else gets anything.
     for (const to of isTold || others.length > 0 ? others : asked.slice(0, 1)) {
       const { says, more } = report();
-      yield* tell(says, { ...more, to });
+      yield* tell(says, { ...more, to }, asked.indexOf(to) + 1);
     }
     yield* title(`${label}: ${counts}`);
     // Last, as a review that breaks off before this has to be there for the next request.
@@ -5431,7 +5432,7 @@ const tellThread = workflow(
     // Sent twice, it would have the agent do it all again.
     const before = told.sent;
     /** Where it may be already, for the next try. */
-    const sentTo = (arrived: boolean, sender = before?.run) => ({ ...to, arrived, ...(sender === undefined ? {} : { run: sender }) });
+    const sentTo = (arrived: boolean) => ({ ...to, arrived });
     /** Notes what the thread has in full once it has this, and returns the message without what it had before. */
     const noteGot = (name: string, isThere: boolean) =>
       step(
@@ -5443,7 +5444,7 @@ const tellThread = workflow(
           let says = message;
           yield* note(id, (state) => {
             const isHere = (one: Thread) => one.threadId === to.threadId && one.environment === to.environment;
-            const others = (state.got ?? []).filter((one) => one.run !== run.id && (one.isThere || !gone.has(one.run)) && !(!isThere && one.run === before?.run && isHere(one)));
+            const others = (state.got ?? []).filter((one) => one.run !== run.id && (one.isThere || !gone.has(one.run)));
             const had = new Set(others.filter(isHere).flatMap(({ keys }) => keys));
             says = messageFor(told, had);
             const keys = [...new Set(keysIn(told))].filter((key) => !had.has(key));
@@ -5500,7 +5501,7 @@ const tellThread = workflow(
         }
         // With this, only the answer may have been lost.
         const isUnsure = author.environment !== undefined && sent.reason.includes("could not be started");
-        return yield* later(sent.reason, isLost ? sentTo(true, run.id) : isUnsure ? { ...to, arrived: false } : undefined);
+        return yield* later(sent.reason, isLost || isUnsure ? sentTo(isLost) : undefined);
       }
       yield* settleGot(true);
       if (told.isReport) return yield* skip("Told.");
@@ -6869,9 +6870,18 @@ const look = Effect.fn(function* (runId: string) {
       }
       its = { ...message, sent: { threadId: author.threadId, arrived: true }, allowed: { to } };
     }
-    // One that moved has what it got there too.
+    // One that moved has what it got there too, but maybe not what isn't sure to have been there by then.
     yield* note(id, (last) =>
-      last.got === undefined ? last : { ...last, got: last.got.map((one) => { const now = all.nowWith(one); return now === null ? one : { ...one, threadId: now.threadId, environment: now.environment }; }) },
+      last.got === undefined
+        ? last
+        : {
+            ...last,
+            got: last.got.flatMap((one) => {
+              const now = all.nowWith(one);
+              if (now === null || (now.threadId === one.threadId && now.environment === one.environment)) return [one];
+              return one.isThere ? [{ ...one, threadId: now.threadId, environment: now.environment }] : [];
+            }),
+          },
     );
     const { failed: _, refused: __, ...rest } = its;
     const access = author.environment === undefined ? undefined : all.links?.get(author.environment)?.access;
