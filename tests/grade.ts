@@ -125,8 +125,8 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const asked = new Map<string, AgentTurnInput>();
   /** The first turn of each thread that a run made. */
   const made = new Map<string, AgentTurnInput>();
-  /** Turns on a device that can't be reached any more. */
-  const lost = new Set<string>();
+  /** Turns on a device that can't be reached any more, or doesn't say how they are, and why. */
+  const lost = new Map<string, string>();
   const agents = WorkflowAgents.of({
     start: Effect.fn("gradeWorkflow.agents.start")(function* (its) {
       // A later turn there has what the thread was made with, and `own` instead of a thread that was there before.
@@ -151,8 +151,9 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
       const said: any = agent(asked.get(turn.turnId)!);
       if (said.hang) return yield* Effect.never;
       while (said.held?.()) yield* Effect.sleep(100);
-      if (said.lost?.()) lost.add(turn.turnId);
-      if (lost.has(turn.turnId)) return yield* new WorkflowAgentError({ reason: "Environment a refused t3_thread_wait: unreachable" });
+      const why = said.lost?.();
+      if (why) lost.set(turn.turnId, typeof why === "string" ? why : "unreachable");
+      if (lost.has(turn.turnId)) return yield* new WorkflowAgentError({ reason: `Environment a refused t3_thread_wait: ${lost.get(turn.turnId)}` });
       return yield* Effect.succeed({
         ending: "completed" as const,
         detail: "",
