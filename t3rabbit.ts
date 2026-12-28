@@ -5498,10 +5498,19 @@ const end = Effect.fn(function* (url: string) {
   // What a thread asked for it still gets.
   const left = yield* untoldOf(url).get;
   if (Option.isSome(left)) yield* reportClosed(url, left.value);
-  yield* untoldOf(url).delete;
+  // A review can leave one right now, which the watcher then finds.
+  yield* untoldOf(url).update((last) => (Option.isSome(last) && Option.isSome(left) && last.value.about === left.value.about && last.value.tries === left.value.tries ? undefined : Option.getOrUndefined(last)));
+});
+/** Says why there is no review to all who asked, but for those that a review which is done still tells what it found. */
+const refuseRest = Effect.fn(function* (url: string, why: string) {
+  const asks = Option.match(yield* stateOf(url).get, { onNone: () => [], onSome: ({ asks = [] }) => asks });
+  // One that joined a review once it was done isn't among those it tells.
+  const rest = asks.filter((ask) => ask.run === undefined || (!ask.isTold && asks.some((one) => one.isTold === true && one.run === ask.run)));
+  yield* refuse(url, rest, why);
+  yield* changeAsks(url, (now) => now.filter(({ id }) => !rest.some((one) => one.id === id)));
 });
 /** Does so for one that isn't open any more, and says so to those who still wait for a review. Returns whether it is that, or still open, or gone for good. */
-const close = Effect.fn(function* (url: string, asks: ReadonlyArray<Ask> = []) {
+const close = Effect.fn(function* (url: string) {
   const { is, why } = yield* Effect.match(prNow(url), {
     // GitHub still finds one by the old name of its repo. It goes on under the new one.
     onSuccess: ({ open, repo }) => (!open ? { is: "closed" as const, why: CLOSED } : repo === repoOf(url) ? { is: "open" as const, why: "" } : { is: "closed" as const, why: MOVED }),
@@ -5510,9 +5519,8 @@ const close = Effect.fn(function* (url: string, asks: ReadonlyArray<Ask> = []) {
   });
   if (is === "open") return is;
   yield* end(url);
-  // The review for the others says so itself.
-  yield* refuse(url, asks.filter(({ run }) => run === undefined), why);
-  yield* changeAsks(url, (now) => now.filter(({ run }) => run !== undefined));
+  // A review that was ended says so itself to those it was for.
+  yield* refuseRest(url, why);
   return is;
 });
 /**
@@ -5808,11 +5816,11 @@ const look = Effect.fn(function* () {
       const isLost = state.isOthers === true && state.onlyAsked === undefined && !repos.has(repoOf(url));
       if (isLost && !isPending(state.status) && !state.pending?.some(({ check }) => check.startsWith("pending"))) {
         yield* end(url);
-        yield* refuse(url, (state.asks ?? []).filter(({ run }) => run === undefined), NOT_FOUND);
+        yield* refuseRest(url, NOT_FOUND);
         yield* stateOf(url).delete;
         continue;
       }
-      const is = yield* close(url, state.asks);
+      const is = yield* close(url);
       if (is === "gone" && isLost) yield* stateOf(url).delete;
       else if (is !== "open") yield* note(url, (last) => (is === "gone" ? { ...last, closed: now, pending: undefined } : showsOwed({ ...last, closed: now })));
       else if (isIdle) yield* note(url, (last) => ({ ...last, onlyAsked: now }));
