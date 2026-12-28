@@ -61,7 +61,7 @@ T3 Code may go on with the old code until every review that it started is over. 
 
 To end the wait, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
 
-If the old code still runs and T3 Code says nothing, it read the folder while that was being replaced. Change anything in `t3rabbit.ts`, such as adding an empty line, and save it.
+If the old code still runs and T3 Code says nothing, it read the folder while that was being replaced, or a busy Mac never told it of the change. Open `t3rabbit.ts` in T3 Code, on the Workflows page under **Definitions**, change anything, such as adding an empty line, and save it there. A save in another editor can go unnoticed too.
 
 ### Remove
 
@@ -104,7 +104,7 @@ GitHub allows only one unfinished review per person on a PR, and T3Rabbit posts 
 
 ## Settings
 
-They are in `t3rabbit.ts`. You can change it in T3 Code, on the Workflows page under **Definitions**, or in any editor. It counts as soon as you save it, without a restart:
+They are in `t3rabbit.ts`. You can change it in T3 Code, on the Workflows page under **Definitions**, or in any editor. It counts as soon as you save it, without a restart. On a busy Mac, T3 Code can miss a save in another editor, and goes on with the old settings without saying so. To be sure, save it in T3 Code. For example:
 
 ```ts
 export default t3rabbit({

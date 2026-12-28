@@ -3585,19 +3585,26 @@ const DEFAULTS = { review: ["*"], alsoReview: {}, reviewOnComment: ["*"], review
 const top = (its: string) => `import { t3rabbit } from "./t3rabbit/main.ts";\n\nexport default t3rabbit(${its});\n`;
 /** Runs a test with T3Rabbit in a workflows folder that T3 Code watches. The test gets that folder and what T3 Code's editor uses, as `dir` and `files`. */
 const installed = (one: any, text = bothFiles) => ({ ...one, check: (w: any) => Effect.suspend(() => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3rabbit-installed-")); install(dir, text());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3rabbit-installed-")); install(dir, text()); if (CAN_MISS) fs.writeFileSync(path.join(dir, NOTHING), "export default [];\n");
   return Effect.ensuring(one.check({ ...w, server: (use: any) => w.watching(dir, (wf: any, files: any) => use({ ...wf, files, dir })) }), Effect.sync(() => fs.rmSync(dir, { recursive: true, force: true })));
 }) });
+/**
+ * A busy Mac drops word of changed files, and Node doesn't pass on that it did. T3 Code then never looks at the change, however long a test waits.
+ * So on a Mac, T3 Code is made to look if it hasn't after 2 seconds: it reads the whole folder when its editor saves any file, and this one has nothing in it.
+ * This hasn't been seen on Linux, so there, as on GitHub, the tests still fail if T3 Code doesn't notice a change by itself.
+ */
+const CAN_MISS = os.type() === "Darwin", NOTHING = "zz-nothing.ts";
+const looksAgain = Effect.fn(function* (wf: any, waited: number) { if (CAN_MISS && waited > 0 && waited % 2000 === 0) yield* wf.files.save(NOTHING, "export default [];\n"); });
 const setIn = (dir: string, its: string) => fs.writeFileSync(path.join(dir, "t3rabbit.ts"), top(its));
 /** What T3 Code says is wrong with the file, once that is as it should be, or after 25 seconds. A change that waits for a run is looked at every 15. */
-const wrongWith = Effect.fn(function* (wf: any, isIt: (said: string) => boolean) { for (let t = 0; ; t += 50) { const { files: [file] } = yield* wf.files.read, said = file.problems.map((one: any) => one.message).join("\n"); if (isIt(said) || t > 25_000) return said; yield* Effect.sleep(50); } });
+const wrongWith = Effect.fn(function* (wf: any, isIt: (said: string) => boolean) { for (let t = 0; ; t += 50) { const { files: [file] } = yield* wf.files.read, said = file.problems.map((one: any) => one.message).join("\n"); if (isIt(said) || t > 25_000) return said; yield* looksAgain(wf, t); yield* Effect.sleep(50); } });
 /** Puts other code in the folder, all at once, as an update does. */
 const update = (dir: string, change: (code: string) => string) => { const next = path.join(dir, ".next"), code = fs.readFileSync(CODE, "utf8"), now = change(code); if (now === code) throw new Error("the update is the same"); fs.mkdirSync(next); fs.writeFileSync(path.join(next, "main.ts"), now); fs.renameSync(path.join(dir, "t3rabbit"), path.join(dir, ".old")); fs.renameSync(next, path.join(dir, "t3rabbit")); fs.rmSync(path.join(dir, ".old"), { recursive: true }); };
 const SAYS_NEW = (code: string) => code.replace('const ASK_REVIEW = "Review this PR.', 'const ASK_REVIEW = "Review this PR now.'), RAISED = (code: string) => SAYS_NEW(code).replace(/(const review = workflow\(\s*"t3rabbit",\s*\{\s*version: )\d+/, "$199");
 /** How hard each review thought, and whether the new code asked for it. */
 const asReviewed = (w: any) => w.turns.filter((t: any) => stepOf(t) === "review").map((t: any) => `${t.model.options.find((one: any) => one.id === "reasoningEffort")?.value}, ${t.prompt.includes("Review this PR now.") ? "new" : "old"}`);
 /** What has to happen for a change that T3 Code loads: the text isn't known, so the last time that it said something is. */
-const loads = Effect.fn(function* (wf: any, act: () => void) { const { revision } = yield* wf.files.read; act(); for (let t = 0; t < 10_000; t += 50) { if ((yield* wf.files.read).revision !== revision) return true; yield* Effect.sleep(50); } return false; });
+const loads = Effect.fn(function* (wf: any, act: () => void) { const { revision } = yield* wf.files.read; act(); for (let t = 0; t < 10_000; t += 50) { if ((yield* wf.files.read).revision !== revision) return true; yield* looksAgain(wf, t); yield* Effect.sleep(50); } return false; });
 
 scenarios.push(
   installed(test("settings: each has its default if it is left out, or all are, and the t3rabbit.ts that comes with T3Rabbit changes none", {}, () => ({}), Effect.fn(function* (_w: any, wf: any) {
