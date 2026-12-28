@@ -5501,6 +5501,10 @@ const end = Effect.fn(function* (url: string) {
   // A review can leave one right now, which the watcher then finds.
   yield* untoldOf(url).update((last) => (Option.isSome(last) && Option.isSome(left) && last.value.about === left.value.about && last.value.tries === left.value.tries ? undefined : Option.getOrUndefined(last)));
 });
+/** Whether someone asked for a review of a PR and heard nothing yet. */
+const isAwaited = ({ asks = [] }: State) => asks.some(({ isTold }) => !isTold);
+/** Forgets a PR, unless someone asked for a review right now. The next look then sees whether it is open. */
+const forgetPr = (url: string) => stateOf(url).update((last) => (Option.isSome(last) && isAwaited(last.value) ? last.value : undefined));
 /**
  * Says why there is no review to all who asked, but for those that one tells what it found. A review that is ended says so
  * itself to those it was for, but it can have been over right before that. Nobody hears it twice, as `refuse` goes by the ask.
@@ -5818,18 +5822,15 @@ const look = Effect.fn(function* () {
       if (isLost && !isPending(state.status) && !state.pending?.some(({ check }) => check.startsWith("pending"))) {
         yield* end(url);
         yield* refuseRest(url, NOT_FOUND);
-        yield* stateOf(url).delete;
+        yield* forgetPr(url);
         continue;
       }
       const is = yield* close(url);
-      if (is === "gone" && isLost) yield* stateOf(url).delete;
-      else if (is !== "open") yield* note(url, (last) => (is === "gone" ? { ...last, closed: now, pending: undefined } : showsOwed({ ...last, closed: now })));
+      if (is === "gone" && isLost) yield* forgetPr(url);
+      // It can be open again by now, and someone have asked. The next look sees that, so nobody is left on one noted as closed.
+      else if (is !== "open") yield* note(url, (last) => (isAwaited(last) ? last : is === "gone" ? { ...last, closed: now, pending: undefined } : showsOwed({ ...last, closed: now })));
       else if (isIdle) yield* note(url, (last) => ({ ...last, onlyAsked: now }));
-    } else {
-      // Someone can have asked right as it was closed.
-      if (state.asks?.some(({ isTold }) => !isTold)) yield* refuseRest(url, CLOSED);
-      if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* stateOf(url).delete;
-    }
+    } else if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* forgetPr(url);
   }
 
   /** Also while a review notes something of its own. */
