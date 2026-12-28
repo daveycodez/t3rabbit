@@ -1994,8 +1994,9 @@ const endCheck = Effect.fn(function* (pr: Pr, why: string) {
 
 type Item = { readonly title: string; readonly url: string };
 /** The title of a finding, from what its comment says. */
+const HEADING = /^\*\*(?:Major|Minor)(?: · Security)?: (.+)\*\*\s*$/m;
 const titleOf = (problem: string) =>
-  /^\*\*(?:Major|Minor)(?: · Security)?: (.+)\*\*\s*$/m.exec(problem)?.[1] ?? (problem.split(LINE).find((line) => line.trim() !== "") ?? "").replace(/^[\s*]+|[\s*]+$/g, "");
+  HEADING.exec(problem)?.[1] ?? (problem.split(LINE).find((line) => line.trim() !== "") ?? "").replace(/^[\s*]+|[\s*]+$/g, "");
 /** Where each finding on GitHub stands. `loose` are those that got no comment of their own. */
 const standingOf = (comments: ReadonlyArray<Comment>, loose: ReadonlyArray<Item>) => {
   const itemsOf = (some: ReadonlyArray<Comment>) => some.map(({ problem, url }): Item => ({ title: titleOf(problem), url }));
@@ -3779,11 +3780,14 @@ const forMessage = (comment: Comment, room: number) => {
   /** Where the first so many characters of the comment end in the list. */
   const endOf = (length: number) => itemOf({ where: comment.where, problem: comment.problem.slice(0, length) }).length;
   const [before = "", where] = ITS_PLACE.exec(comment.problem) ?? [];
-  const title = titleOf(comment.problem.slice(before.length));
-  const end = endOf(comment.problem.indexOf(title, before.length) + title.length);
+  const says = comment.problem.slice(before.length);
+  const title = titleOf(says);
+  // The title can be the word before it too, so what comes before it is skipped.
+  const heading = HEADING.exec(says);
+  const end = endOf(before.length + says.indexOf(title, heading === null ? 0 : heading.index + heading[0].indexOf(": ") + 2) + title.length);
   const left = title.slice(0, Math.max(0, title.length - Math.max(0, end - seen)));
   const named = left.trim() === "" ? `[Its comment](${comment.url})` : linked({ title: left === title ? title : `${left}${CUT}`, url: comment.url });
-  const isPlaceShown = seen >= endOf(where === undefined ? 0 : where.length + 2);
+  const isPlaceShown = seen >= (where === undefined ? endOf(0) - ": ".length : endOf("**".length + where.length));
   const name = isPlaceShown ? itemOf({ where: where ?? comment.where, problem: named }) : `- ${named}`;
   return { id: comment.id, item: `${parts.join("")}${link.trimEnd()}`, name };
 };
