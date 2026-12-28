@@ -202,6 +202,8 @@ const GIVE_UP = 7 * DAY;
 const HEAR_AGAIN = 10 * MINUTE;
 /** How often linked devices are asked which PRs their threads have, to know it once they sleep. */
 const ASK_DEVICES_EVERY = 10 * MINUTE;
+/** The same while the access of a link keeps a message from its thread, as the user may be changing that. */
+const ASK_LINKS_EVERY = MINUTE;
 /** How often GitHub is asked which repos the user has, and at most whether the same person can push to one. */
 const ASK_ACCESS_EVERY = 10 * MINUTE;
 /** A PR can say it changed a few seconds before it shows the change. */
@@ -464,6 +466,8 @@ const Untold = Schema.Struct({
   notBefore: Schema.Number,
   /** The thread that may have it already, as its device dropped off during the last try, and whether it surely has. */
   sent: Schema.optional(Schema.Struct({ threadId: Schema.String, arrived: Schema.Boolean })),
+  /** The linked computer that didn't let it through, and the access that the link had then, or "" if that isn't known. */
+  refused: Schema.optional(Schema.Struct({ environment: Schema.String, access: Schema.String })),
   /** What a new thread for it was called, which may be there even if T3 Code never said so. */
   opened: Schema.optional(Schema.String),
   /** Why the new thread couldn't be opened. */
@@ -531,6 +535,8 @@ const REVIEWED = "t3rabbit/reviewed-repo/";
 const TROUBLE = "t3rabbit/trouble/";
 /** The kind of trouble that is only that reviews wait for usage, with what they say. */
 const USAGE = "usage/";
+/** The kind of trouble that a link lets no messages through, with the id of the linked computer. */
+const LINK = "link/";
 /** What is known of a PR, by GitHub's id for it. So it stays when its repo gets another name, and another PR at the same address has its own. */
 const stateOf = (id: string) => store.entry(`${PRS}${id}`, State);
 /** What the user said to remember about a repo. Unlike what is known of a PR, it stays. */
@@ -2476,14 +2482,20 @@ const threadsOn = async (call: Tools, environment?: string) => {
   return threads;
 };
 
+/** The access that a link needs, as T3 Code calls it. With any less, only threads that the link itself started get messages. */
+const FULL_ACCESS = "full-access";
+/** How T3 Code says that a link has too little access: for what the thread may do, and for a thread that the link didn't start. */
+const LACKS_ACCESS = /above the environment link's approved|A link paired with full access is not limited this way/;
+
 /**
  * Every device linked to this computer that can be written to, and whether it answers. `home` is this computer's own id, by
- * which threads that moved or were handed over name it.
+ * which threads that moved or were handed over name it. `links` has the name and the access of each, also of those that can only be read.
  */
 const linkedDevices = async (call: Tools) => {
   const { environmentId, links } = await call("t3_environment_links", {});
   const devices = links as ReadonlyArray<{ readonly environmentId: string; readonly label: string; readonly status: string; readonly access?: string }>;
-  return { home: environmentId as string, devices: devices.filter((device) => device.access !== "read-only") };
+  const all = new Map(devices.map(({ environmentId, label, access = "" }) => [environmentId, { label, access }]));
+  return { home: environmentId as string, devices: devices.filter((device) => device.access !== "read-only"), links: all };
 };
 
 const later = (a: string, b: string) => (Date.parse(b) > Date.parse(a) ? b : a);
@@ -2494,7 +2506,7 @@ const later = (a: string, b: string) => (Date.parse(b) > Date.parse(a) ? b : a);
  * and `askers` the threads of this computer that asked for a review.
  */
 const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: ReadonlyArray<{ readonly url: string; readonly title: string | undefined }>, askers: ReadonlyArray<string>, isWatcher = true) {
-  const { here, home, devices, answered, trouble } = yield* withTools(async (call) => {
+  const { here, home, devices, links, answered, trouble } = yield* withTools(async (call) => {
     const trouble: Array<string> = [];
     const answered = new Map<string, Array<any>>();
     const ask = async (device: { readonly environmentId: string; readonly label: string; readonly status: string }) => {
@@ -2506,12 +2518,12 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
         (error: Error) => trouble.push(`${device.label}: ${error.message}`),
       );
     };
-    const { home, devices } = await linkedDevices(call).catch((error: Error) => {
+    const { home, devices, links } = await linkedDevices(call).catch((error: Error) => {
       trouble.push(error.message);
-      return { home: "this computer", devices: null };
+      return { home: "this computer", devices: null, links: null };
     });
     const [here] = await Promise.all([threadsOn(call), ...(devices ?? []).map(ask)]);
-    return { here, home, devices, answered, trouble };
+    return { here, home, devices, links, answered, trouble };
   });
   const before = Option.match(yield* linkedEntry.get, { onNone: () => [], onSome: ({ threads }) => threads });
   /** Whether a device is off. This computer has no id here. */
@@ -2613,6 +2625,8 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
     isOff: ({ environment }: Author) => isOff(environment),
     /** Whether any device is off, which may have a thread that nobody knows of here. */
     someOff: devices === null || devices.some((device) => !answered.has(device.environmentId)),
+    /** The name and the access of each link, or null if T3 Code can't tell. */
+    links,
     trouble,
   };
 });
@@ -5077,6 +5091,8 @@ const tellThread = workflow(
       author: Author,
       /** Whether it only says that a review has started, waits or goes on. */
       isNews: Schema.Boolean,
+      /** The access of the link to the thread's computer, as it was before this is sent. */
+      access: Schema.optional(Schema.String),
     }),
   },
   Effect.fn(function* (told, run) {
@@ -5108,16 +5124,16 @@ const tellThread = workflow(
       }),
     );
     /** Leaves it for another try, unless a review has left a newer one since. */
-    const later = Effect.fn(function* (why: string, sent: Untold["sent"]) {
+    const later = Effect.fn(function* (why: string, sent: Untold["sent"], refused?: Untold["refused"]) {
       yield* step(
         "again later",
         { returns: Schema.Void },
         Effect.asVoid(
           untoldOf(id, told).update((newer) => {
             if (Option.isSome(newer)) return newer.value;
-            const { repo: _, author: __, isNews: ___, sent: ____, ...untold } = told;
+            const { repo: _, author: __, isNews: ___, sent: ____, access: _____, ...untold } = told;
             const notBefore = Date.now() + (told.tries < 2 ? 5 : 60) * MINUTE;
-            return { ...untold, tries: told.tries + 1, notBefore, ...(sent === undefined ? {} : { sent }) };
+            return { ...untold, tries: told.tries + 1, notBefore, ...(sent === undefined ? {} : { sent }), ...(refused === undefined ? {} : { refused }) };
           }),
         ),
       );
@@ -5160,6 +5176,10 @@ const tellThread = workflow(
       if (told.isNews) return yield* skip("Told.");
       if (sent.outcome === "failed") {
         if (sent.reason.includes("turn was stopped")) return yield* skip("You stopped the agent.");
+        // It didn't get there. The watcher tells the user, and has it sent again once the link has another access.
+        if (author.environment !== undefined && LACKS_ACCESS.test(sent.reason)) {
+          return yield* later(sent.reason, undefined, { environment: author.environment, access: told.access ?? "" });
+        }
         // T3 Code says the first of a turn it lost sight of, up to 0.1.18 only that the device didn't answer.
         const isLost = /may still be running|turn was cut short: Environment \S+ refused t3_/.test(sent.reason);
         // With this, only the answer may have been lost.
@@ -5324,9 +5344,9 @@ const isByList = (kind: string) => BY_LIST.some((role) => role === kind);
 /** Those that someone may do without. */
 const OPTIONAL: ReadonlyArray<string> = ["private", "readers", "default"] satisfies ReadonlyArray<Need>;
 
-/** Warns once a day while something keeps failing, or just once about models, usage and what someone may do without, and takes it back once it works. */
+/** Warns once a day while something keeps failing, or just once about models, links, usage and what someone may do without, and takes it back once it works. */
 const reportTrouble = Effect.fn(function* (
-  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}` | `${typeof USAGE}${string}`,
+  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}` | `${typeof LINK}${string}` | `${typeof USAGE}${string}`,
   problem: string,
   details: ReadonlyArray<string>,
   wait = TROUBLE_WAIT,
@@ -5340,7 +5360,7 @@ const reportTrouble = Effect.fn(function* (
     }
     return;
   }
-  const once = /^(?:models|readers|off)\//.test(kind) || kind.startsWith(USAGE) || OPTIONAL.includes(kind);
+  const once = /^(?:models|readers|off)\//.test(kind) || kind.startsWith(LINK) || kind.startsWith(USAGE) || OPTIONAL.includes(kind);
   const now = Date.now();
   // Several reviews can find out at once.
   const began = Option.getOrElse(yield* entry.update((since) => Option.getOrElse(since, () => now)), () => now);
@@ -5351,6 +5371,28 @@ const reportTrouble = Effect.fn(function* (
     { problem, details, ...(once ? { once } : {}) },
     { key: `${kind}/${began}/${once ? 0 : Math.floor(lasted / (DAY))}` },
   );
+});
+
+/** Says once for each linked computer that the access of its link keeps messages from its threads, until it has full access or isn't linked any more. */
+const reportLinks = Effect.fn(function* (links: ReadonlyMap<string, { readonly label: string; readonly access: string }>, untold: ReadonlyArray<Untold>) {
+  const first = new Map(untold.toReversed().flatMap((message) => (message.refused === undefined ? [] : [[message.refused.environment, message] as const])));
+  const known = (yield* store.entries(`${TROUBLE}${LINK}`, Schema.Number)).map(({ key }) => key.slice(`${TROUBLE}${LINK}`.length));
+  for (const environment of new Set([...known, ...first.keys()])) {
+    const link = links.get(environment);
+    const message = first.get(environment);
+    if (link === undefined || link.access === FULL_ACCESS) yield* reportTrouble(`${LINK}${environment}`, "", []);
+    else if (message !== undefined) {
+      yield* reportTrouble(
+        `${LINK}${environment}`,
+        `T3Rabbit's messages don't get to the threads on ${link.label}.`,
+        [
+          `The message about ${repoOf(message.url)}#${message.number} waits, as the link to ${link.label} doesn't have full access. T3 Code lets no messages to your threads there through with less.`,
+          `Link ${link.label} again on this computer, under Settings → Environments → Linked environments, and choose "Full access". What waits is sent by itself then, for up to 7 days after its review.`,
+        ],
+        0,
+      );
+    }
+  }
 });
 
 type Listed = Effect.Success<ReturnType<typeof runs>>[number];
@@ -6345,13 +6387,19 @@ const look = Effect.fn(function* () {
     if (!untold.some((message) => run.key.startsWith(`${message.id}@${message.about}/`) && threadIn(run.key) === (message.to ?? "") && (message.isReport || unseen.has(message.id) || open.get(message.id)?.sha === message.sha))) yield* cancel(run.id, "The PR has moved on.");
   }
   const lastAsked = Option.match(yield* linkedEntry.get, { onNone: () => 0, onSome: ({ at }) => at });
-  if (pushed.length === 0 && untold.every(({ notBefore }) => notBefore > now) && now - lastAsked < ASK_DEVICES_EVERY) return started;
+  if (pushed.length === 0 && untold.every(({ notBefore }) => notBefore > now) && now - lastAsked < (untold.some(({ refused }) => refused !== undefined) ? ASK_LINKS_EVERY : ASK_DEVICES_EVERY)) return started;
   const all = yield* allThreads([...new Set([...open.values(), ...untold].map(({ url }) => url))], untold.map(({ url, opened }) => ({ url, title: opened })), untold.flatMap(({ to }) => (to === undefined ? [] : [to])));
   yield* reportTrouble(
     "devices",
     "PR reviews can't find threads on your linked devices. This computer's own threads still get theirs.",
     all.trouble,
   );
+  if (all.links !== null) yield* reportLinks(all.links, untold);
+  /** Whether a message was refused and the link has another access by now. While it isn't linked at all, the user may be about to link it again. */
+  const isLetIn = (refused: Untold["refused"]) => {
+    const access = refused && all.links?.get(refused.environment)?.access;
+    return access !== undefined && access !== refused!.access;
+  };
 
   for (const { pr, latest, since, asks } of pushed) {
     const author = all.whoHas(pr.url, states.get(pr.id)?.author);
@@ -6375,7 +6423,7 @@ const look = Effect.fn(function* () {
   }
 
   const failed: Array<string> = [];
-  for (const message of untold) {
+  for (const { refused, ...message } of untold) {
     const { id } = message;
     if (unseen.has(id) && !message.isReport) continue;
     // What is only a report doesn't need the PR to be as it was.
@@ -6391,9 +6439,15 @@ const look = Effect.fn(function* () {
       yield* forget;
       continue;
     }
-    if (message.notBefore > now) {
+    if (message.notBefore > now && !isLetIn(refused)) {
       if (message.failed !== undefined) failed.push(message.failed);
       continue;
+    }
+    // From here on it waits for other things, such as the user's word, which a change of the link must not cut short.
+    if (refused !== undefined) {
+      yield* untoldOf(id, message).update((last) =>
+        Option.isSome(last) && last.value.about === message.about && last.value.tries === message.tries ? { ...last.value, refused: undefined, notBefore: 0 } : Option.getOrUndefined(last),
+      );
     }
     // The one that asked, if it is still there.
     const asker = message.to === undefined ? null : all.nowAt(message.to);
@@ -6476,8 +6530,9 @@ const look = Effect.fn(function* () {
       its = { ...message, sent: { threadId: author.threadId, arrived: true }, allowed: { to } };
     }
     const { failed: _, ...rest } = its;
+    const access = author.environment === undefined ? undefined : all.links?.get(author.environment)?.access;
     const sent = its.sent ?? (message.opened !== undefined ? { threadId: author.threadId, arrived: false } : undefined);
-    yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), url: pr.url, repo: pr.repo, author, isNews: false }, { key: `${id}@${message.about}/${message.tries}${suffixOf(message)}`, subject: pr.url });
+    yield* start(tellThread, { ...rest, ...(sent === undefined ? {} : { sent }), ...(access === undefined ? {} : { access }), url: pr.url, repo: pr.repo, author, isNews: false }, { key: `${id}@${message.about}/${message.tries}${suffixOf(message)}`, subject: pr.url });
     yield* forget;
     // One that only hears of it doesn't have the PR.
     if (message.to === undefined) yield* note(id, (last) => ({ ...last, author }));

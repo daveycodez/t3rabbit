@@ -45,6 +45,7 @@ const { resolveProjectProviderInstanceEnabled } = await import("./.t3code/packag
 const V2 = await import("./.t3code/packages/contracts/src/orchestrationV2.ts"), { OrchestratorMcpThreadDetail, OrchestratorMcpEnvironmentLinksResult } = await import("./.t3code/packages/contracts/src/orchestratorMcp.ts");
 const { ORCHESTRATION_PROTOCOL_VERSION, ORCHESTRATION_PROTOCOL_QUERY_PARAM } = await import("./.t3code/packages/contracts/src/environment.ts"), { WS_METHODS } = await import("./.t3code/packages/contracts/src/rpc.ts");
 const { runMigrations } = await import("./.t3code/apps/server/src/persistence/Migrations.ts"), { makePersistedServerRuntimeState } = await import("./.t3code/apps/server/src/serverRuntimeState.ts");
+const { assertTargetWithinLimits } = await import("./.t3code/apps/server/src/mcp/threadAccess.ts"), { assertSameLink } = await import("./.t3code/apps/server/src/mcp/linkOrigin.ts"), { clientModeCeiling } = await import("./.t3code/apps/server/src/mcp/McpInvocationContext.ts");
 
 // Only a Mac has Codex as a reviewer that can only read. From here on, once T3 Code's packages have found their own files for this computer.
 Object.defineProperty(process, "platform", { value: "darwin" });
@@ -226,6 +227,16 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   const port = (server.address() as any).port; answersAt(port);
   return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); } };
 });
+/** Why T3 Code lets no message through to a thread on a linked device, in its own words, or nothing if it does. The thread runs in `mode`, and the link didn't start it. */
+const refusal = ({ thread: id, environment }: any) => {
+  const { devices = [], mode: runtimeMode = "auto" } = read(), access = devices.find((d: any) => d.environmentId === environment)?.access;
+  if (id === undefined || access === undefined) return undefined;
+  const client: any = { sessionId: "s", label: "T3 Code · Mac", access, linked: true, narrowedTo: { runtimeMode: "full-access", interactionMode: "default" } };
+  const asked = Effect.andThen(assertTargetWithinLimits(clientModeCeiling(client), { id, runtimeMode, interactionMode: "default" } as any, client), assertSameLink({ scope: { client }, caller: undefined } as any, { id } as any));
+  return Effect.runSync(Effect.match(asked as Effect.Effect<void, Error>, { onSuccess: () => undefined, onFailure: ({ message }) => `Environment ${environment} refused t3_thread_send: ${message}` }));
+};
+/** Links a device with this access, also if it was linked before. */
+const links = (id: string, access: string) => edit((s) => { s.devices = [...s.devices.filter((d: any) => d.environmentId !== id), { ...device(id), access }]; });
 const wake = (id: string) => edit((s) => { s.devices.find((d: any) => d.environmentId === id).status = "reachable"; });
 /**
  * Whether nothing can happen for at least so long, by the engine's own records: all that isn't over sleeps or asks the
@@ -317,7 +328,7 @@ const going = () => sql(`SELECT r.run_id AS id, r.workflow, r.status, r.detail F
   return `its ${workflow} is ${status}${detail ? `: ${detail}` : ""}, after ${steps.join("; ")}`.replace(/\s+/g, " ").slice(0, 15_000);
 });
 const test = (name: string, setup: any, answers: () => Record<string, any>, check: any, change?: (source: string) => string) => {
-  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(Effect.suspend(() => { engine = wf; resumed.length = 0; return check(w, wf); }), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
+  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? refusal(t) ?? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(Effect.suspend(() => { engine = wf; resumed.length = 0; return check(w, wf); }), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
 };
 const MOVED = path.join(F, "data/Acme T3");
 /** Has T3 Code keep its data in `folder`, started with this T3CODE_HOME and these arguments. Nothing answers in the old ~/.t3. */
@@ -540,6 +551,7 @@ const computers = () => {
 const warnings = () => runsOf("t3rabbit-warning").map((r: any) => `${r.status}: ${r.title}`);
 /** Looks until nothing but warnings is left. */
 const looks = Effect.fn(function* (w: any, wf: any, times = 3) { for (let i = 0; i < times; i++) { yield* tick2(w, wf); yield* until(() => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status <> 'paused' AND workflow NOT IN ('t3rabbit-warning', 't3rabbit-welcome', 't3rabbit-permission')")[0].n === 0, 10_000); } yield* until(() => warnings().every((one: string) => !one.startsWith("running")), 10_000); });
+const ACCESS_OF = (id: string) => `T3Rabbit's messages don't get to the threads on Mac ${id}.`;
 const TOO = "Another computer reviews the PRs of me/app too.";
 const gotIt = Effect.fn(function* (wf: any) { for (const { id } of runsOf("t3rabbit-warning").filter((r: any) => r.status === "waiting")) yield* wf.signal({ runId: id, wait: "look" }, { choice: "Got it" }, { id: `g${++k}` }); yield* until(over); });
 /** The questions whether an agent may get what was found, and an answer to those that wait. */
@@ -1488,6 +1500,35 @@ const scenarios: any[] = [
     edit((s) => { s.noAnswer = true; }); const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* pushes(w, wf); drop(); const b1 = later(2 * 60 * 60_000); yield* go(w, wf, 2); const off = said(w).length, left = stored("t3rabbit/untold")[0]; edit((s) => { delete s.noAnswer; s.items = [{ type: "user_message", text: left.message, updatedAt: new Date(left.since - 5 * 60_000).toISOString() }]; }); wake("a"); yield* go(w, wf, 3); b1(); t3.close();
     return [...eq("while off", off, 0), ...eq("turns", after(w), ["review", "tell@a1", "replies"]), ...eq("left", stored("t3rabbit/untold"), [])];
   })),
+  // ---- links with too little access
+  ...([["approval-required", "auto", "above the environment link's approved approval-required access"], ["approval-required", "approval-required", "A link paired with full access is not limited this way"], ["auto", "full-access", "above the environment link's approved auto access"], ["auto", "auto", "A link paired with full access is not limited this way"]] as const).map(([access, mode, words]) =>
+  test(`a link with "${access}" access to a thread in "${mode}": the user is told soon, and the message is sent after they link it with full access`, { ...HERE, mode, devices: [{ ...device("a"), access }] }, () => ({ review: rev2([A]), tell: { reply: "Not needed" }, replies: OK }), Effect.fn(function* (w: any, wf: any) {
+    const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* pushes(w, wf); let back = later(2 * 60_000); yield* sees(w, wf); back(); const warned = warnings(), asked = details(), sent = said(w), why = runsOf("t3rabbit-message").at(-1)!.detail, left = stored("t3rabbit/untold").map((one: any) => one.sent);
+    links("a", "full-access"); back = later(4 * 60_000); yield* go(w, wf, 3); back(); t3.close();
+    return [...eq("warned", warned, [`waiting: ${ACCESS_OF("a")}`]), ...has("which PR", asked, "The message about me/app#7 waits, as the link to Mac a doesn't have full access."), ...has("how", asked, 'Link Mac a again on this computer, under Settings → Environments → Linked environments, and choose "Full access".'), ...has("T3's words", why, words), ...eq("sent before", sent, []), ...eq("it never got there", left, [null]),
+      ...eq("reviews", said(w, "review").length, 1), ...eq("then", after(w), ["review", "tell@a1", "replies"]), ...eq("where", w.turns.find((t: any) => stepOf(t) === "tell").environment, "a"), ...eq("left", stored("t3rabbit/untold"), []), ...eq("taken back", warnings(), [`cancelled: ${ACCESS_OF("a")}`])];
+  }))),
+  test("two links with too little access and three PRs: the user is told once for each computer, also after they have seen it", { ...HERE, devices: ["a", "b"].map((id) => ({ ...device(id), access: "approval-required" })) }, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    const at = (number: number) => [{ url: `https://github.com/me/app/pull/${number}` }]; const t3 = yield* tools({ a: [thread({ threadId: "a1" }), thread({ threadId: "a2", pullRequests: at(8) })], b: [thread({ threadId: "b1", pullRequests: at(9) })] });
+    yield* on(w, wf); push(); opensPr(8); opensPr(9); yield* go(w, wf); let back = later(2 * 60_000); yield* sees(w, wf); back(); const first1 = warnings().sort(), left = stored("t3rabbit/untold").map((one: any) => one.refused); yield* gotIt(wf); back = later(2 * 60 * 60_000); yield* go(w, wf, 2); yield* sees(w, wf); back(); back = later(2 * DAY); yield* go(w, wf, 2); yield* sees(w, wf); back(); t3.close();
+    return [...eq("first", first1, [`waiting: ${ACCESS_OF("a")}`, `waiting: ${ACCESS_OF("b")}`]), ...eq("refused", left.map((one: any) => one?.environment).sort(), ["a", "a", "b"]), ...eq("later", warnings().sort(), [`completed: ${ACCESS_OF("a")}`, `completed: ${ACCESS_OF("b")}`]), ...eq("messages", said(w), [])];
+  })),
+  test("a link is removed before it is made again: no new thread is opened meanwhile, and the message is sent once that computer is back", { ...HERE, devices: [{ ...device("a"), access: "approval-required" }] }, () => ({ review: rev2([A]), tell: { reply: "Not needed" }, replies: OK }), Effect.fn(function* (w: any, wf: any) {
+    const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* pushes(w, wf); edit((s) => { s.devices = []; }); let back = later(2 * 60_000); yield* go(w, wf, 2); back(); links("a", "full-access"); back = later(4 * 60_000); yield* go(w, wf, 1); const then = said(w).length; back(); t3.close();
+    return [...eq("opened", opened(), []), ...eq("then", then, 1), ...eq("turns", after(w).slice(0, 2), ["review", "tell@a1"])];
+  })),
+  test("a link gets full access while its computer is off: the message is sent once that is back", { ...HERE, devices: [{ ...device("a"), access: "approval-required" }] }, () => ({ review: rev2([A]), tell: { reply: "Not needed" }, replies: OK }), Effect.fn(function* (w: any, wf: any) {
+    const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* pushes(w, wf); links("a", "full-access"); drop(); let back = later(2 * 60_000); yield* go(w, wf, 2); const off = said(w).length; wake("a"); back(); back = later(3 * 60_000); yield* go(w, wf, 2); back(); t3.close();
+    return [...eq("while off", off, 0), ...eq("turns", after(w).slice(0, 2), ["review", "tell@a1"])];
+  })),
+  test("a message that fails for another reason, with a link that has full access: nothing is said about the link", { ...HERE, devices: [{ ...device("a"), access: "full-access" }], noAnswer: true }, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* pushes(w, wf); const back = later(2 * 60_000); yield* sees(w, wf); back(); t3.close(); return [...eq("warned", warnings(), []), ...eq("left", stored("t3rabbit/untold").map((one: any) => [one.refused ?? null, one.sent]), [[null, { threadId: "a1", arrived: false }]])];
+  })),
+  test("a careful message that a link refused, and another thread has the PR once the link has full access: the user is asked again just once", { threads: [], devices: [{ ...device("a"), access: "approval-required" }], pr: { by: "dependabot[bot]" }, reads: { codex: { points: [A] } } }, () => ({ tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
+    const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* on(w, wf); yield* settled(w, wf); yield* allow(w, wf); let back = later(7 * 60_000); yield* go(w, wf, 2); back(); const refused = stored("t3rabbit/untold").map((one: any) => one.refused?.environment ?? null);
+    links("a", "full-access"); edit((s) => { s.threads = [thread({ updatedAt: "2026-06-01T00:00:00Z" })]; }); for (const minutes of [9, 11, 13]) { back = later(minutes * 60_000); yield* go(w, wf, 1); back(); } t3.close();
+    return [...eq("refused", refused, ["a"]), ...eq("asked", mayIt(), ["completed", "waiting"]), ...eq("messages", said(w), [])];
+  }), READS),
   test("the user stopped the agent while its device was out of sight: it is left alone", { ...HERE, pr: {} }, () => ({ review: rev2([A]), tell: () => { drop(); return { lost: () => true }; } }), Effect.fn(function* (w: any, wf: any) {
     const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* pushes(w, wf); const back = later(2 * 60 * 60_000); edit((s) => { s.runs = { a1: [{ runId: "r1", status: "interrupted" }] }; }); wake("a"); yield* go(w, wf, 3); back(); t3.close(); return eq("turns", after(w), ["review", "tell@a1"]);
   })),
