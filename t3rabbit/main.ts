@@ -1508,8 +1508,11 @@ const nameOf = (model: string) =>
     .replace(/(^|-)([a-z])/g, (_, dash, letter) => `${dash && " "}${letter.toUpperCase()}`)
     .replaceAll("-", " ")
     .replace(/^Gpt /, "GPT-");
-/** What each comment and message starts with: a bar with its name, and the model's. */
+/** What each message to a thread starts with: a bar with its name, and the model's. */
 const signed = (by: string | null) => `> **${NAME}**${by === null ? "" : ` · ${by}`}\n\n`;
+/** The same for all that goes on GitHub. It is from the user's account there, so this says that they didn't write it. */
+const labeled = (by: string, what: "review" | "reply" = "review") => `> **${NAME}** · ${by === "" ? "Automated comment" : `AI ${what} by ${by}`}\n\n`;
+/** Either of them. */
 const SIGNATURE = new RegExp(`^> \\*\\*${NAME}\\*\\*.*\\n+`);
 /** What a comment says, without what is only there to tell whose it is. */
 const wordsOf = (body: string) => body.replace(MARK, "").replace(SIGNATURE, "").trim();
@@ -1813,7 +1816,7 @@ const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], run
     const isAnswered = last.replies.some(({ run }) => run === runId);
     if ((is !== "fixed" || hasReply(comment) || comment.refused || !canResolve) && !isAnswered) {
       if (yield* hasOwnReview(pr.id)) return yield* Effect.fail(new OwnReview());
-      const { addPullRequestReviewThreadReply: reply } = yield* replyTo(id, `${signed(by)}${SAYS[is]}${cutTo([reason, ...noted].join("\n\n"), COMMENT_ROOM)}${mark(runId, KIND[is], computer)}`, own);
+      const { addPullRequestReviewThreadReply: reply } = yield* replyTo(id, `${labeled(by, "reply")}${SAYS[is]}${cutTo([reason, ...noted].join("\n\n"), COMMENT_ROOM)}${mark(runId, KIND[is], computer)}`, own);
       // The user started one just then, and it is in there. It counts once they submit that, and is written again if they don't.
       if (reply.comment.state === "PENDING") return yield* Effect.fail(new OwnReview());
     }
@@ -1956,7 +1959,7 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
     if (find(noteOf(nth))) continue;
     const where = cutTo(at, 1000);
     const words = cutTo(problem, COMMENT_ROOM);
-    const bodyOf = (says: string) => `${signed(by)}${says}${noteOf(nth)}`;
+    const bodyOf = (says: string) => `${labeled(by)}${says}${noteOf(nth)}`;
     const named = bodyOf(`**${where}**\n\n${words}`);
     const place = placeIn(files, where);
     if (place === null || place.to === null) {
@@ -2114,7 +2117,7 @@ const statusSays = (pr: Pr, state: State, status: Omit<Status, "run">, { comment
   ];
   // On a public repo, nobody is told who did a security review.
   const names = [...by, ...(pr.isPrivate ? securedBy : [])];
-  const comment = (first: string) => `${signed(names.length === 0 ? null : listOf(names))}${[first, ...(lines.length === 0 ? [] : [lines.join("\n")])].join("\n\n")}`;
+  const comment = (first: string) => `${labeled(listOf(names))}${[first, ...(lines.length === 0 ? [] : [lines.join("\n")])].join("\n\n")}`;
   if (is === "reviewing") return { check: waits === CANT_RUN ? ("error" as const) : ("pending" as const), says: waits ?? "Reviewing", comment: comment(isWaiting ? `${commit}: ${waits}` : `Reviewing ${commit}…`) };
   const isOwed = state.owed?.sha === sha;
   const why = whyNone(state, status, pr.repo) ?? (!isOwed ? undefined : !now.open ? CLOSED : now.sha !== sha ? REPLACED : undefined);
@@ -5188,7 +5191,7 @@ const review = workflow(
             Effect.gen(function* () {
               const diff = yield* disk(() => readFile(files.diff, "utf8"));
               // On a public repo, nobody is told that there was a security review.
-              const says = `${signed(pr.isPrivate ? by : listOf(reviews.map((one) => nameOf(one.by))))}${didIt} ${pr.sha.slice(0, 7)} and left ${rated(posted)}.`;
+              const says = `${labeled(pr.isPrivate ? by : listOf(reviews.map((one) => nameOf(one.by))))}${didIt} ${pr.sha.slice(0, 7)} and left ${rated(posted)}.`;
               return yield* postReview(pr, run.id, says, posted, diff);
             }),
           );
@@ -6464,7 +6467,7 @@ const noReview = workflow(
           // The comment that shows how the PR stands says it.
           if (about !== undefined && status?.endedBy === about) return true;
           // Wherever that PR is by now.
-          yield* commentOn({ id: pr, repo: now.repo, number }, `${signed(null)}This PR gets no review. ${why}`, run.id);
+          yield* commentOn({ id: pr, repo: now.repo, number }, `${labeled("")}This PR gets no review. ${why}`, run.id);
           return true;
         }),
       );

@@ -11,9 +11,15 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 1. You or your agent open a PR, or push to one.
 2. A second model reviews it. It isn't the model that wrote the code, if T3Rabbit can tell which one did. You can have [several](#reviewers) review it at the same time.
-3. Each finding becomes a review comment on the PR, posted from your GitHub account with a T3Rabbit label.
+3. Each finding becomes a review comment on the PR, posted from your GitHub account. Its first line says that it is from an AI.
 4. The T3 Code thread that wrote the PR gets a message with the findings. Its agent fixes them, or replies with why not.
 5. The next push gets reviewed too, and T3Rabbit resolves what is fixed.
+
+What it posts on GitHub starts with a line like this:
+
+> **T3Rabbit** · AI review by GPT-6.3 Astra and Claude Opus 5.6
+
+Answers to replies say "AI reply by" there. Where no model is named, it says "Automated comment".
 
 - **One comment shows how the PR stands:** It says what is still open, what needs your decision and how much is fixed. T3Rabbit posts it with the first review, also when nothing is found, and edits it from then on. The "T3Rabbit" check and the message to your agent have the same counts, in the same words.
 - **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you. The PR's comment, the check and the next message say "needs your decision" until you resolve the comment, or reply what you want.
