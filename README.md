@@ -104,7 +104,7 @@ GitHub allows only one unfinished review per person on a PR, and T3Rabbit posts 
 
 ## Settings
 
-They are in `t3rabbit.ts`. You can change it in T3 Code, on the Workflows page under **Definitions**, or in any editor. It counts as soon as you save it, without a restart. Only on a busy Mac, T3 Code can miss a save in another editor, and goes on with the old settings without saying so. To be sure, save it in T3 Code. For example:
+They are in `t3rabbit.ts`. You can change it in T3 Code, on the Workflows page under **Definitions**, or in any editor. It counts as soon as you save it, without a restart. On a busy Mac, T3 Code can miss a save in another editor, and goes on with the old settings without saying so. To be sure, save it in T3 Code. For example:
 
 ```ts
 export default t3rabbit({
