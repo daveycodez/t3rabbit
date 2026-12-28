@@ -80,6 +80,8 @@ They are at the top of `t3rabbit.ts`.
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
 
+If you rename a repo on GitHub, turn comments on or off for it, or make it public or private, each of its open PRs that gets reviews by itself gets a new one of its latest commit. The check and the comment on the PR can be out of date until that is done.
+
 ### Asking for a review
 
 You can have any PR on GitHub reviewed that your account can see, whoever opened it and whatever repo it is in. If you gave `gh` a fine-grained token, that has to have access to the repo. There are two ways:

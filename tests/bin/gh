@@ -35,12 +35,10 @@ if (a.join(" ") === "api -i user") {
   // Someone pushes right after the last look.
   if (s.movesOn) { s.prs[0].sha = "f".repeat(40); delete s.movesOn; save(); }
   const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository");
+  // An account whose company wants another sign-in.
+  if (p.refused) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   // GitHub can't be reached. With a number, only after it told so many times more what a PR is.
   if (typeof s.viewDown === "number" && s.viewDown > 0) { s.viewDown--; if (s.viewDown === 0) s.viewDown = true; save(); } else if (s.viewDown) die("could not connect");
-  // So many times, GitHub can't tell what a PR is under the old name of its repo.
-  if (s.oldDown > 0 && p.movedFrom === `${v.owner}/${v.name}`) { s.oldDown--; save(); die("HTTP 502"); }
-  // GitHub takes long to tell what a PR is under the old name of its repo.
-  if (s.oldHangs && p.movedFrom === `${v.owner}/${v.name}`) { s.hung = (s.hung ?? 0) + 1; save(); free(); nap(700); process.exit(1); }
   say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect"); if (s.locked) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
@@ -51,9 +49,9 @@ if (a.join(" ") === "api -i user") {
   const mine = s.prs.find((p) => p.repo === `${v.owner}/${v.name}` && p.number === v.number);
   const byThread = (t) => s.prs.find((p) => p.threads?.some((x) => x.id === t));
   // A PR is the user's own unless it says who opened it with `by`: null is a deleted account, and one with [bot] is a bot.
-  const open = s.prs.filter((p) => p.state === "OPEN"), isMine = (p) => p.by === undefined, repos = [...new Set([...s.prs.map((p) => p.repo), ...(s.repos ?? [])])].filter((r) => !s.lost?.includes(r)), first = (repo) => s.prs.find((p) => p.repo === repo) ?? {};
+  const open = s.prs.filter((p) => p.state === "OPEN" && !p.refused), isMine = (p) => p.by === undefined, repos = [...new Set([...s.prs.map((p) => p.repo), ...(s.repos ?? [])])].filter((r) => !s.lost?.includes(r)), first = (repo) => s.prs.find((p) => p.repo === repo) ?? {};
   // A list from right before a push still has the commit that `listed` names.
-  const nodeOf = (p) => ({ url: p.url, number: p.number, title: p.title, headRefOid: p.listed ?? p.sha, ...head(p), createdAt: p.createdAt ?? "2026-01-01T00:00:00Z", viewerDidAuthor: isMine(p), author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => (/reviews\(last: 1, states: \[([^\]]*)\]/.exec(q)?.[1] ?? r.state).includes(r.state)).slice(-1).map((r) => ({ id: r.id })) } });
+  const nodeOf = (p) => ({ id: `PR ${s.prs.indexOf(p)}`, url: p.url, number: p.number, title: p.title, headRefOid: p.listed ?? p.sha, ...head(p), createdAt: p.createdAt ?? "2026-01-01T00:00:00Z", viewerDidAuthor: isMine(p), author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => (/reviews\(last: 1, states: \[([^\]]*)\]/.exec(q)?.[1] ?? r.state).includes(r.state)).slice(-1).map((r) => ({ id: r.id })) } });
   const list = (all) => { const from = v.after ? +v.after : 0; return { totalCount: all.length + (s.extra ?? 0), pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) },
       nodes: all.slice(from, from + 2).map((p) => p.hidden ? null : nodeOf(p)) }; };
   /** The last 3 threads before this one. */
@@ -127,6 +125,9 @@ if (a.join(" ") === "api -i user") {
   const p = s.prs.find((p) => a[1] === `repos/${p.repo}/pulls/${p.number}/comments`); if (v.subject_type !== "file" || s.noFiles?.includes(v.path) || !has(p, v.path) || p.reviews?.some((r) => r.state === "PENDING")) die("gh: Validation Failed (HTTP 422)");
   const t = id("T"); (p.threads ??= []).push({ id: t, path: v.path, resolved: false, comments: [{ body: v.body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); if (s.whilePosting) { Object.assign(p, s.whilePosting); delete s.whilePosting; save(); } if (after) die("HTTP 502"); console.log(JSON.stringify({ node_id: `C ${t} 0` }));
 } else if (a[0] === "api") {
-  if (s.noStatus) { if (s.noStatus !== true) { s.noStatus--; save(); } die("HTTP 403"); } (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context, repo: a[1].split("/").slice(1, 3).join("/") }); save(); console.log("{}");
+  if (s.noStatus) { if (s.noStatus !== true) { s.noStatus--; save(); } die("HTTP 403"); }
+  // Something changes right while a check with this state is written.
+  if (s.onStatus?.is === v.state) { Object.assign(s.prs[0], s.onStatus.pr); delete s.onStatus; }
+  (s.statuses ??= []).push({ sha: a[1].split("/").at(-1), state: v.state, says: v.description, link: v.target_url, name: v.context, repo: a[1].split("/").slice(1, 3).join("/") }); save(); console.log("{}");
 } else if (a[0] === "repo" && a[1] === "clone") { if (s.onClone) { Object.assign(s.prs[0], s.onClone); delete s.onClone; save(); } free(); cp.execFileSync("/usr/bin/git", ["clone", "-q", "--no-checkout", path.join(F, "origin"), a[3]], { stdio: "inherit" });
 } else die("unexpected gh " + a.join(" "));
