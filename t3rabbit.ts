@@ -453,9 +453,9 @@ const Stuck = Schema.Struct({
   shown: Schema.optional(Schema.Boolean),
   /**
    * What it says if it waits for usage, and the same with the day, as `says` no longer has that once it is today. `newsTo` is
-   * the thread that has the PR, if that hears of it too.
+   * the thread that has the PR, if that hears of it too. Once that is over, `isOver` stays until a reviewer is at it again.
    */
-  waits: Schema.optional(Schema.Struct({ says: Schema.String, for: Schema.String, newsTo: Schema.NullOr(Author) })),
+  waits: Schema.optional(Schema.Struct({ says: Schema.String, for: Schema.String, newsTo: Schema.NullOr(Author), isOver: Schema.optional(Schema.Boolean) })),
 });
 
 const At = Schema.Struct({ environmentId: Schema.String, threadId: Schema.String });
@@ -4377,7 +4377,15 @@ const review = workflow(
           yield* sleep(`${name}${again}: wait${nth}`, wait);
           const after = yield* step(`${name}${again}, after the wait${nth}: still so?`, { returns: Schema.String }, stillSo(pr));
           if (after !== "") return yield* skip(after);
-          if (outs.length > 0) outs = yield* step(`${name}${again}, after the wait${nth}: still out?`, { returns: Schema.Array(Out) }, stillOut(outs));
+          if (outs.length > 0) {
+            outs = yield* step(
+              `${name}${again}, after the wait${nth}: still out?`,
+              { returns: Schema.Array(Out) },
+              Effect.tap(stillOut(outs), (left) =>
+                left.length > 0 ? Effect.void : stuckOf(run.id).update((last) => Option.getOrUndefined(Option.map(last, (is) => (is.waits === undefined ? is : { ...is, waits: { ...is.waits, isOver: true } })))),
+              ),
+            );
+          }
           if (outs.length === 0) break;
         }
       }
@@ -6233,9 +6241,9 @@ const look = Effect.fn(function* () {
       // A second one of the same commit would find the same.
       yield* changeAsks(pr.url, (last) => last.map((ask) => (ask.run === undefined && ask.sha === pr.sha ? { ...ask, run: run.id } : ask)));
       asks = [];
-      // The others know already if it waits for usage.
+      // The others know already if it waits for usage. If that is over, but no reviewer is at it yet, the time has passed.
       const waits = Option.getOrUndefined(yield* stuckOf(run.id).get)?.waits;
-      if (waits !== undefined) yield* tellNews(pr, run.id, "waits", waits.newsTo, `${signed(linkTo(pr))}${waits.says}`);
+      if (waits !== undefined && !waits.isOver) yield* tellNews(pr, run.id, "waits", waits.newsTo, `${signed(linkTo(pr))}${waits.says}`);
     }
     if (run && !run.key.startsWith(`${pr.url}@${pr.sha}`) && Option.getOrUndefined(yield* stuckOf(run.id).get)?.waits !== undefined) {
       // It only waits for usage, for a commit that a newer push replaced. The next look starts the one of that push.
