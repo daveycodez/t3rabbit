@@ -2141,6 +2141,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       read = undefined;
       const { check, says, comment } = statusSays({ ...pr, isPrivate: now.isPrivate }, state, status, onPr, changed, now);
       const isSame = (now: Status) => contentOf(now) === contentOf(status);
+      const isShown = (after: Effect.Success<ReturnType<typeof note>>) => Option.isNone(after) || after.value.status === undefined || isSame(after.value.status);
       // A review from before can have more in it than may be told now.
       const link = changed ? pageOf({ ...pr, repo: now.repo || pr.repo }) : status.link;
       const last = checkOf(check, says, link);
@@ -2149,13 +2150,13 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       if (!isAllowed) {
         // Nothing is posted there any more. Only a check from before doesn't stay pending, and tells nothing of the review.
         if (isWaiting && status.is !== "reviewing" && !(yield* show("error", check === "error" ? says : off || OFF_LIST))) return yield* lacksCheck;
-        return yield* Effect.asVoid(
-          note(pr.id, ({ status: its, ...state }) => {
-            if (its === undefined) return state;
-            const { failed: _, ...rest } = its;
-            return { ...state, status: { ...rest, seen: seen ?? rest.seen ?? "", open: now.open } };
-          }),
-        );
+        const after = yield* note(pr.id, (state) => {
+          if (state.status === undefined || !isSame(state.status)) return state;
+          const { failed: _, ...rest } = state.status;
+          return { ...state, status: { ...rest, seen: seen ?? rest.seen ?? "", open: now.open } };
+        });
+        isDone = isShown(after);
+        continue;
       }
       // It doesn't wait for the comment, which some repos don't take. GitHub keeps every check, so none is written twice.
       // Once its opener gets no reviews, only one that is pending still has to change. Where the user can't put one, only one
@@ -2168,7 +2169,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
         return { ...state, status: { ...rest, ...(id === undefined ? { posting } : { id }), ...(isUp ? {} : { failed }), ...(isSame(its) && isUp ? { seen: onPr.resolved, open: now.open } : {}) } };
       });
       if (!isUp) return yield* lacksCheck;
-      isDone = Option.isNone(after) || after.value.status === undefined || isSame(after.value.status);
+      isDone = isShown(after);
     }
   });
   yield* Effect.catch(Effect.retry(show, { times: 2 }), () =>
@@ -3937,17 +3938,21 @@ const tellNews = Effect.fn(function* (pr: Pr, runId: string, what: "waits" | "ba
   }
 });
 
-/** The PRs that get a review started right now, or whose review notes how it ended. */
-const inUse = new Set<string>();
+/** The PRs that `alone` is at. When this file changes, T3 Code loads it again next to what still runs, so it is kept for both. */
+const inUse: Set<string> = ((globalThis as any)[Symbol.for("t3rabbit/inUse")] ??= new Set());
 /**
- * Starts a review of a PR, or has one note how it ended, and never both at once. T3 Code can get to the second late, and it
- * asks GitHub things, so it could otherwise write over what the next review says by then.
+ * Starts a review of a PR, has one note how it ended, or shows how the PR stands without one, and never two of these at once.
+ * T3 Code can get to the second late, and it asks GitHub things, so it could otherwise write over what the others say by then.
  */
 const alone = <A, E, R>(id: string, work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-  Effect.suspend(() =>
-    inUse.has(id)
-      ? Effect.andThen(Effect.sleep(50), alone(id, work))
-      : Effect.acquireUseRelease(Effect.sync(() => inUse.add(id)), () => work, () => Effect.sync(() => inUse.delete(id))),
+  Effect.flatMap(
+    Effect.acquireUseRelease(
+      // In one go, as another one can get its turn between two steps.
+      Effect.sync(() => !inUse.has(id) && inUse.add(id) === inUse),
+      (isMine) => (isMine ? Effect.map(work, (its) => Option.some(its)) : Effect.succeed(Option.none<A>())),
+      (isMine) => Effect.sync(() => isMine && inUse.delete(id)),
+    ),
+    Option.match({ onNone: () => Effect.andThen(Effect.sleep(50), alone(id, work)), onSome: (its) => Effect.succeed(its) }),
   );
 
 const review = workflow(
@@ -5354,8 +5359,9 @@ const reviewOf = Effect.fn(function* (id: string) {
   const all: ReadonlyArray<Listed> = yield* runs({ workflow: review, keyPrefix: `${id}@`, limit: 10 });
   const going = all.find(({ endedAt }) => endedAt === null);
   const last = all[0];
-  if (going === undefined && inUse.has(id)) return last;
-  if (going !== undefined || last?.status !== "cancelled" || Date.now() - Date.parse(last.endedAt!) > 60 * MINUTE) return going;
+  if (going !== undefined || last?.status !== "cancelled") return going;
+  if (inUse.has(id)) return last;
+  if (Date.now() - Date.parse(last.endedAt!) > 60 * MINUTE) return undefined;
   const ended = yield* Effect.option(rowsOf("SELECT 1 FROM workflow_steps WHERE run_id = $run AND name = 'onEnd' AND status = 'completed'", { run: last.id }));
   return Option.isSome(ended) && ended.value.length > 0 ? undefined : last;
 });
@@ -5495,7 +5501,7 @@ const refreshPending = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     const at = Option.getOrUndefined(yield* Effect.option(unlisted(one)));
     if (at === undefined) continue;
     const { pr, now } = at;
-    for (const { sha } of left) yield* endCheck({ ...pr, sha }, whyOff(pr, now) || (!now.open ? CLOSED : now.sha !== sha ? REPLACED : NOT_REVIEWED));
+    for (const { sha } of left) yield* alone(pr.id, endCheck({ ...pr, sha }, whyOff(pr, now) || (!now.open ? CLOSED : now.sha !== sha ? REPLACED : NOT_REVIEWED)));
   }
 });
 /**
@@ -5525,7 +5531,7 @@ const refreshStatuses = Effect.fn(function* (open: ReadonlyMap<string, Effect.Su
     const listed = open.get(id)?.pr;
     const pr = listed?.posts ? listed : Option.getOrUndefined(yield* Effect.option(unlisted(one)))?.pr;
     // It asks itself whether the opener still gets reviews.
-    if (pr !== undefined) yield* showStatus(pr, { seen });
+    if (pr !== undefined) yield* alone(id, showStatus(pr, { seen }));
   }
 });
 
@@ -6150,7 +6156,7 @@ const look = Effect.fn(function* () {
     const run = active.get(pr.id);
     if (run) yield* cancel(run.id, OFF_LIST);
     const waits = state?.pending?.some(({ sha, why }) => sha === pr.sha && sha !== state.status?.sha && why === undefined);
-    if (waits || state?.owed?.sha === pr.sha) yield* showEnd(pr, OFF_LIST);
+    if (waits || state?.owed?.sha === pr.sha) yield* alone(pr.id, showEnd(pr, OFF_LIST));
     if (run || state?.sha !== pr.sha || state.latest !== seen.latest || state.unread !== undefined || state.owed !== undefined) {
       yield* change(pr.id, { ...seen, next: undefined, unread: undefined, owed: undefined });
     }
@@ -6167,12 +6173,12 @@ const look = Effect.fn(function* () {
     const isOn = isListed || state?.followed === pr.repo;
     const seen = { sha: pr.sha, latest, isOthers };
     if (state?.next !== undefined && state.next.sha !== pr.sha) {
-      yield* endCheck({ ...pr, sha: state.next.sha }, REPLACED);
+      yield* alone(pr.id, endCheck({ ...pr, sha: state.next.sha }, REPLACED));
       yield* change(pr.id, { next: undefined });
     }
     if (state?.owed !== undefined && state.owed.sha !== pr.sha) {
       // The review of the newer push has its own.
-      yield* showEnd({ ...pr, sha: state.owed.sha }, REPLACED);
+      yield* alone(pr.id, showEnd({ ...pr, sha: state.owed.sha }, REPLACED));
       yield* change(pr.id, { owed: undefined });
     }
     const run = active.get(pr.id);
@@ -6232,7 +6238,7 @@ const look = Effect.fn(function* () {
         const why = `${pr.repo}#${pr.number}: ${saysSecurityOut(outs)}`;
         const isSame = why === owed.why;
         yield* note(pr.id, (last) => (last.owed?.sha === pr.sha ? { ...last, owed: { ...last.owed, outs, why, notBefore: now + waitFor(outs, 60) } } : last));
-        if (!isSame && pr.posts) yield* showStatus(pr);
+        if (!isSame && pr.posts) yield* alone(pr.id, showStatus(pr));
         owed = undefined;
       }
     }
