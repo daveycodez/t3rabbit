@@ -28,6 +28,7 @@ wait "$checking"
 if grep '^check' "$types/log"; then failed=1; else echo "types: ok"; fi
 # A part that ended early has not said how many passed, so what it did say is shown.
 for log in "$out"/log-*; do grep -q ' passed; ' "$log" || { failed=1; cat "$log"; }; done
-cat "$out"/log-* | grep '^FAIL'
+# All that is wrong with each, which can be several lines.
+cat "$out"/log-* | awk '/^FAIL/ { more = 1; print; next } more && /^      / { print; next } { more = 0 }'
 cat "$out"/log-* | awk '/ passed; / { passed += $1; ran += $3; all = $5 } END { print passed " of " ran " passed, of " all " in all"; exit !(ran > 0 && passed == ran && (only || ran == all)) }' only=$([ -n "$1" ] && echo 1) || failed=1
 exit ${failed:-0}

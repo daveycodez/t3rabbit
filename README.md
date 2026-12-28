@@ -42,11 +42,21 @@ If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3
 
 Within two minutes, T3 Code asks you for whatever is missing and says what to do, under **Needs you** in Workflows. Each of these questions goes away by itself once that is fixed. When all is there, it says once that T3Rabbit is on, and how many open PRs it leaves alone. If GitHub is just down, you only hear of it after 30 minutes.
 
-To update, replace the file. T3 Code goes on with the old one until every review that it started is over, which can take 7 days if one waits for a model that doesn't work. To get the new one sooner, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
+To update, replace the file. T3 Code goes on with the old one until every review that it started is over, which can take 7 days if one waits for a model that doesn't work, or longer if it waits for usage. To get the new one sooner, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
 
 To stop it, remove the file.
 
 ## Usage limits
+
+When a reviewer is out of usage, the next one on the list takes its place, and nobody is told. When all of them are out, the review waits until the first one has usage again, and says so:
+
+> Every reviewer is out of usage. The review runs at 3:00 PM PST, when GPT-6.3 Astra is back.
+
+- The check, the PR's comment and a message in T3 Code all say this. The check stays pending. The PR's thread is told too, and once more when the review goes on, and so is each thread that [asked for the review](#asking-for-a-review). A PR without a thread doesn't get one for this.
+- The review runs a minute after that time. If you get usage back sooner, it notices within about 30 minutes.
+- If T3 Code doesn't know when a reviewer is back, all of this says that the review is tried again, without a time. That is after 5 minutes, twice, and then every hour, or sooner if it knows that another one is back by then.
+- A new push takes the place of the review that waits.
+- T3Rabbit gets the times from `t3 usage limits` and from the threads of its reviewers. It uses only those and how much is used, and keeps nothing else of it, such as your email address.
 
 Reviews count toward the usage of your AI subscriptions. So do security reviews, answers to replies, and the fixes your agents make. By default there is no limit on how many reviewers run at once, and all of them run at high effort. On a small plan, a few busy agents that push often could use up your limit, and then your own work stops too.
 
@@ -185,7 +195,7 @@ const REVIEWERS = {
 - If several repos match, the last one counts, and only that. A repo that none matches, or that one with a `"!"` leaves out, gets T3 Code's default model.
 - T3Rabbit takes the first ones that are set up in T3 Code and didn't write the PR. If there are too few, the one that wrote it helps out. `use` is 1 if you leave it out, and `Infinity` is all of them.
 - They all start at the same time, and none sees what the others find. You get one review and one message, with the names of all that took part. If two find the same problem, it is posted once, with both names.
-- If one fails or is at its usage limit, the next one on the list takes its place right away. If none is left, you get what the others found. Only when none of them works does T3Rabbit wait and try again.
+- If one fails or is at its usage limit, the next one on the list takes its place right away. If none is left, you get what the others found. Only when none of them works does T3Rabbit wait and try again. See [Usage limits](#usage-limits) for when all are out of usage.
 - Models are named without a version: `"opus"` is the newest Opus you have.
 
 `"opus"` only runs on Claude. If you have Opus on Antigravity too, that can be the backup:
@@ -217,7 +227,7 @@ const SECURITY_REVIEWERS = {
 };
 ```
 
-If it can't run just then, you get the rest of the review. The check stays pending until the security review is done, and the PR's comment says that it is still to come. T3Rabbit tries it until it works. If you stop it, both say that the commit got none, until the next push gets one. Replies alone don't get one.
+If it can't run just then, you get the rest of the review. The check stays pending until the security review is done, and the PR's comment says that it is still to come. T3Rabbit tries it until it works. If all its reviewers are out of usage, the check, the comment and the message to the thread say when it runs. On a public repo, only the thread hears which model that waits for. If you stop it, both say that the commit got none, until the next push gets one. Replies alone don't get one.
 
 #### Who sees your code
 
