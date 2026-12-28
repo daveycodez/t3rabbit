@@ -635,7 +635,7 @@ const sh = (command: string, args: ReadonlyArray<string>, minutes = 1, input = "
   });
 const shJson = (command: string, args: ReadonlyArray<string>, minutes?: number, input?: string) =>
   Effect.map(sh(command, args, minutes, input), (out) => JSON.parse(out));
-const disk = <A>(work: () => Promise<A>) =>
+const disk = <A>(work: (signal: AbortSignal) => Promise<A>) =>
   Effect.tryPromise({ try: work, catch: (error) => error as Error });
 /** Asks a database one thing, in a thread of its own. T3 Code would stand still until the answer otherwise. */
 const READER = `
@@ -2256,7 +2256,7 @@ const t3Origin = Effect.flatMap(ownServer, (server) =>
  * The same, for what changes something: this fails if there is any doubt that the folder is that of the T3 Code that this
  * runs in. `runId` is the run that asks, which only the database in use has as one that still goes on.
  */
-const surelyOwnOrigin = Effect.fn(function* (runId: string, name: "t3rabbit-cleanup" | "t3rabbit-watch") {
+const surelyOwnOrigin = Effect.fn(function* (runId: string, name: "t3rabbit" | "t3rabbit-cleanup" | "t3rabbit-watch") {
   const server = yield* ownServer;
   const [own] = yield* rowsOf(
     "SELECT run.run_id FROM workflow_runs AS run WHERE run.run_id = $runId AND run.workflow = $name AND run.ended_at IS NULL",
@@ -2345,10 +2345,10 @@ const withTools = Effect.fn(function* <A>(use: (call: Tools) => Promise<A>, at?:
 });
 
 const NOT_LET_IN = "T3 Code refused the connection.";
-/** Asks T3 Code something over the connection that its app uses, for what its tools don't have. */
+/** Asks T3 Code something over the connection that its app uses, for what its tools don't have. Once nobody waits for the answer, it closes that. */
 const askApp = (origin: string, token: string, tag: string, payload: object) =>
   disk(
-    () =>
+    (signal) =>
       new Promise<any>((resolve, reject) => {
         const socket = new (WebSocket as any)(
           `${origin.replace(/^http/, "ws")}/ws?orchestrationProtocol=${T3_PROTOCOL}`,
@@ -2356,16 +2356,19 @@ const askApp = (origin: string, token: string, tag: string, payload: object) =>
         );
         const end = (error: Error | null, value?: unknown) => {
           clearTimeout(timer);
+          // One that isn't open yet would still send what it was opened for.
+          socket.onopen = socket.onerror = socket.onclose = socket.onmessage = null;
           socket.close();
           if (error) reject(error);
           else resolve(value);
         };
         const timer = setTimeout(() => end(new Error("T3 Code didn't answer.")), 2 * MINUTE);
+        signal.addEventListener("abort", () => end(new Error("stopped")));
         socket.onopen = () => socket.send(JSON.stringify({ _tag: "Request", id: "0", tag, payload, headers: [] }));
         socket.onerror = () => {
           // That doesn't say why, so this asks whether it is the sign-in.
           socket.onclose = null;
-          fetch(`${origin}/api/auth/session`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20_000) })
+          fetch(`${origin}/api/auth/session`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) })
             .then((response) => response.json())
             .then(
               ({ authenticated }: any) => end(new Error(authenticated === false ? NOT_LET_IN : "T3 Code dropped the connection.")),
@@ -2630,7 +2633,7 @@ const forNewThread = ({ message, careful, sha, isReport }: Untold) =>
  * more, or in that repo, unless it only gets a report. Unlike the reviewers' it shows in the sidebar.
  * It gets a worktree of the PR's repo, or is in "No project" if T3 Code has no project for that.
  */
-const openThread = Effect.fn(function* (pr: Pick<Pr, "id" | "url" | "repo" | "sha">, title: string, message: string, inProject: boolean, isReport: boolean) {
+const openThread = Effect.fn(function* (pr: Pick<Pr, "id" | "url" | "repo" | "sha">, title: string, message: string, inProject: boolean, isReport: boolean, runId: string) {
   const { projects, home, homeAt, defaultsOf, offIn, isFree } = yield* providersFor(pr.repo);
   /** The project that turned off the default model of this one. It can be another one with the same repo. */
   const offFor = (one: any) => defaultsOf(one).slice(0, 1).map(({ instanceId }) => offIn(instanceId))[0];
@@ -2644,6 +2647,8 @@ const openThread = Effect.fn(function* (pr: Pick<Pr, "id" | "url" | "repo" | "sh
   // By itself, T3 Code takes another model for one that is hidden or at its limit, which can be on a provider that is off.
   const [model] = isFree ? [] : defaultsOf(project ?? home);
   const named = model === undefined ? [] : ["--provider", model.instanceId, "--model", model.model, ...model.options.flatMap(({ id, value }) => ["--option", `${id}=${value}`])];
+  // This can take a while, so the PR is looked at after it.
+  if (project === undefined) yield* needHome(runId, "t3rabbit-watch");
   const now = yield* prNow(pr.id);
   if (!isReport && (!now.open || now.sha !== pr.sha || now.repo !== pr.repo)) return null;
   const where = project === undefined ? ["--local"] : ["--worktree", `origin/${now.base}`];
@@ -2911,6 +2916,57 @@ const hasRepo = Effect.fn(function* ({ repositoryIdentity, workspaceRoot, tracke
   return false;
 });
 
+/** "No project" among T3 Code's projects. If its folder is a link, or in one, T3 Code goes on with a project it has where that leads. */
+const homeIn = Effect.fn(function* (projects: ReadonlyArray<any>) {
+  const isAt = (folder: string) => projects.find(({ workspaceRoot }) => workspaceRoot === folder);
+  return isAt(yield* Effect.orElseSucceed(disk(() => realpath(REVIEW_PROJECT)), () => REVIEW_PROJECT)) ?? isAt(REVIEW_PROJECT);
+});
+/** What T3 Code itself says about why it can't do what its app asked for, or nothing if the error isn't one of those. */
+const refusalIn = (message: string): string | undefined => {
+  try {
+    const [cause] = JSON.parse(message);
+    return cause._tag === "Fail" && typeof cause.error?.message === "string" ? cause.error.message : undefined;
+  } catch {
+    return undefined;
+  }
+};
+/**
+ * Has T3 Code make "No project" if that or its folder isn't there, as T3 Code only does so once someone picks it. Returns
+ * what the user can do if that fails, or nothing if it is there. `runId` is the run that asks, and `name` its workflow.
+ */
+const lacksHome = Effect.fn(function* (runId: string, name: "t3rabbit" | "t3rabbit-watch") {
+  const home = yield* homeIn(yield* withTools(listProjects));
+  if (home !== undefined && (yield* Effect.orElseSucceed(disk(async () => (await stat(home.workspaceRoot)).isDirectory()), () => false))) return [];
+  const make = Effect.gen(function* () {
+    const origin = yield* surelyOwnOrigin(runId, name);
+    // This sign-in may change things, so it ends however this does, also if this is stopped while T3 Code still makes it.
+    return yield* Effect.acquireUseRelease(
+      signIn("1m", ["--scope", "orchestration:operate", "--label", "t3rabbit setup"]),
+      Effect.fn(function* ({ token }) {
+        if ((yield* surelyOwnOrigin(runId, name)) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed."));
+        return yield* Effect.timeoutOption(askApp(origin, token, "projects.ensureScratch", {}), "30 seconds");
+      }),
+      ({ sessionId }) => signOut(sessionId),
+    );
+  });
+  const why = yield* Effect.match(make, {
+    onSuccess: (made) => (Option.isSome(made) ? null : TOO_SLOW),
+    onFailure: ({ message }) => message,
+  });
+  if (why === null) return [];
+  const refusal = refusalIn(why);
+  return refusal === undefined
+    ? ["In T3 Code, start a new thread and choose \"No project\" for it.", `T3Rabbit couldn't make it: ${why}`]
+    : [`T3 Code can't make it: ${refusal}`, `Its folder is ${REVIEW_PROJECT}.`];
+});
+/** The same for what can't go on without it. The user is asked right away, and what this fails with can go on GitHub. */
+const needHome = Effect.fn(function* (runId: string, name: "t3rabbit" | "t3rabbit-watch") {
+  const lacks = yield* lacksHome(runId, name);
+  if (lacks.length === 0) return;
+  yield* reportTrouble("home", NEEDS.home, lacks, 0);
+  return yield* Effect.fail(new Error(NEEDS.home));
+});
+
 /**
  * What T3 Code's settings say about the providers for a repo. `offIn` names the project that has one turned off, of all
  * those with the repo. `toolOf` is what a provider that is on has for a reviewer that can only read. `defaultsOf` has the models that T3 Code itself starts in a project: its default one, and the one for
@@ -2920,9 +2976,7 @@ const hasRepo = Effect.fn(function* ({ repositoryIdentity, workspaceRoot, tracke
 const providersFor = Effect.fn(function* (repo: string | null) {
   const projects = yield* withTools(listProjects);
   const settings = yield* readSettings();
-  const isAt = (folder: string) => projects.find(({ workspaceRoot }) => workspaceRoot === folder);
-  // If that folder is a link, or in one, T3 Code goes on with a project it has where that leads.
-  const home = isAt(yield* Effect.orElseSucceed(disk(() => realpath(REVIEW_PROJECT)), () => REVIEW_PROJECT)) ?? isAt(REVIEW_PROJECT);
+  const home = yield* homeIn(projects);
   /** Whether a project turns providers on or off by itself. */
   const sets = (project: any, enabled: boolean) =>
     Object.values<any>(settings.projectSettingsOverrides[project?.id ?? ""]?.providerInstances ?? {}).some((one) => one.enabled === enabled);
@@ -4072,7 +4126,11 @@ const review = workflow(
 
     /** Says which models can do a job. When that fails, as while T3 Code can't be asked, it says why. */
     const readyFor = Effect.fn(function* ({ name, list, last }: Job, round = 1) {
-      const able = yield* step.try(`${name}: which models${round === 1 ? "" : ` ${round}`}`, { returns: Able }, modelsFor(pr.repo, list, last, pr.reviewer));
+      const able = yield* step.try(`${name}: which models${round === 1 ? "" : ` ${round}`}`, { returns: Able }, Effect.andThen(
+        // The reviewer that can only read has no thread.
+        onlyReads ? Effect.void : needHome(run.id, "t3rabbit"),
+        modelsFor(pr.repo, list, last, pr.reviewer),
+      ));
       if (able.outcome === "failed") return { models: [], unsure: null, none: true, guarded: [], defaults: [], off: [], failed: able.reason } as Ready;
       const { none, unsure, defaults } = able.value;
       // A provider that T3 Code can't tell about may be back in a moment, so it gets two waits before the default model does it.
@@ -5332,6 +5390,7 @@ const NEEDS = {
   company: "An organization on GitHub doesn't let T3Rabbit in, so no PR gets a review.",
   models: NO_MODEL,
   readers: NO_READER,
+  home: "T3 Code has no \"No project\", which reviewers run in.",
   default: "T3 Code has no default model, so T3Rabbit can't open a thread for a PR that has none.",
 };
 const CANT_TELL = "T3 Code can't tell T3Rabbit which models are set up.";
@@ -5684,7 +5743,7 @@ const listsWithoutModel = Effect.suspend(() =>
 );
 const TOO_SLOW = "It took too long to answer.";
 /** Does so for all that T3 Code needs. What is known first is asked for first, as finding out about the models can take minutes. */
-const checkT3 = Effect.fn(function* () {
+const checkT3 = Effect.fn(function* (runId: string) {
   const providers = yield* Effect.match(Effect.timeoutOption(providersFor(null), "30 seconds"), {
     onSuccess: (found) => Option.getOrElse(found, () => TOO_SLOW),
     onFailure: ({ message }) => message,
@@ -5697,7 +5756,9 @@ const checkT3 = Effect.fn(function* () {
     };
   }
   const [first] = providers.defaultsOf(providers.home);
-  const needs = yield* askFor({ t3: [], default: first !== undefined ? [] : [CHOOSE_DEFAULT] });
+  const known = yield* askFor({ t3: [], default: first !== undefined ? [] : [CHOOSE_DEFAULT] });
+  const home = yield* Effect.match(lacksHome(runId, "t3rabbit-watch"), { onSuccess: (lacks) => ({ lacks }), onFailure: ({ message }) => message });
+  const needs: Needs = typeof home === "string" ? known : { ...known, ...(yield* askFor({ home: home.lacks })) };
   const lists = reviewerLists();
   const told = yield* listsWithoutModel;
   // A review can also need one that only reads for a PR of the user's own that someone else pushed to.
@@ -5746,15 +5807,15 @@ const checkT3 = Effect.fn(function* () {
   for (const { role, repos } of told) if (![...toCheck, ...others].some((one) => one.role === role && one.repos === repos)) yield* reportNoModel(role, repos, [], lists);
   // While one can't be told, neither can what all lists lack.
   const byList: Needs = Object.fromEntries(BY_LIST.flatMap((role) => (unsure[role].length > 0 ? [] : [[role, missing[role]]])));
-  return { needs: { ...needs, ...byList }, unsure: [...new Set([...unsure.models, ...unsure.readers])] };
+  return { needs: { ...needs, ...byList }, unsure: [...new Set([...(typeof home === "string" ? [home] : []), ...unsure.models, ...unsure.readers])] };
 });
 
 /**
  * Looks at all that T3Rabbit needs, asks the user for what is missing, and takes that back once it is there. What may
  * pass by itself is left to the warnings that wait. Returns what each still needs.
  */
-const checkNeeds = Effect.fn(function* (why: string) {
-  const [github, t3] = yield* Effect.all([Effect.flatMap(needsOfGitHub(why), askFor), checkT3()], { concurrency: 2 });
+const checkNeeds = Effect.fn(function* (why: string, runId: string) {
+  const [github, t3] = yield* Effect.all([Effect.flatMap(needsOfGitHub(why), askFor), checkT3(runId)], { concurrency: 2 });
   yield* reportTrouble("setup", CANT_TELL, t3.unsure);
   return { ...github, ...t3.needs } as Needs;
 });
@@ -6133,7 +6194,7 @@ const seeChanges = Effect.fn(function* (prs: ReadonlyArray<Pr>) {
 });
 
 /** Looks at GitHub once: starts the reviews that are due, and sends what earlier ones left for their threads. */
-const look = Effect.fn(function* () {
+const look = Effect.fn(function* (runId: string) {
   const { prs, repos, asking, unseen } = yield* openPrs();
   const now = Date.now();
   yield* noteRepos(prs.filter(({ isOn }) => isOn).map(({ pr }) => pr), now);
@@ -6464,7 +6525,7 @@ const look = Effect.fn(function* () {
             : { ...rest, opened: title, tries: message.tries + 1, notBefore: now + (message.tries < 2 ? 5 : 60) * MINUTE },
         );
         // If the project is why it failed, the next try does without.
-        yield* Effect.matchEffect(openThread(pr, title, forNewThread(message), message.opened === undefined, message.isReport === true), {
+        yield* Effect.matchEffect(openThread(pr, title, forNewThread(message), message.opened === undefined, message.isReport === true, runId), {
           onSuccess: (threadId) =>
             threadId === null
               ? // The next look sees what changed, and deals with the message by that.
@@ -6512,12 +6573,12 @@ const look = Effect.fn(function* () {
  * T3 Code starts this once a minute, so each run looks several times. It stops when another look, as long as the last
  * one, wouldn't be over before the next run. The first run looks once, to say soon after whether all is set up.
  */
-const keepLooking = Effect.fn(function* () {
+const keepLooking = Effect.fn(function* (runId: string) {
   const every = Number(process.env.T3RABBIT_LOOK_EVERY_MS ?? SETTINGS.checkEverySeconds * 1000);
   const end = Date.now() + (Option.isNone(yield* turnedOn.get) ? 0 : 58_000);
   for (let started = 0; ; ) {
     const began = Date.now();
-    started += yield* look();
+    started += yield* look(runId);
     const now = Date.now();
     const next = Math.max(began + every, now);
     if (next + (now - began) > end) return started;
@@ -6532,7 +6593,7 @@ const watch = workflow(
     // Runs that had to wait for a slow one would each make the next wait too. The one after it is due by now.
     const late = yield* step("late?", { returns: Schema.Boolean }, Effect.sync(() => Date.now() - Date.parse(scheduledAt) >= MINUTE));
     if (late) return yield* skip("The next one is due already.");
-    const looked = yield* step.try("look at GitHub", { returns: Schema.Number }, keepLooking());
+    const looked = yield* step.try("look at GitHub", { returns: Schema.Number }, keepLooking(run.id));
     yield* step.try(
       "report trouble",
       { returns: Schema.Void },
@@ -6550,7 +6611,7 @@ const watch = workflow(
         const isNew = Option.isNone(yield* wasReady.get);
         const asked = [...(yield* Effect.filter([...ALL_NEEDS.filter((kind) => !isByList(kind)), "setup"], (kind) => Effect.map(troubleOf(kind).get, Option.isSome))), ...(yield* listsWithoutModel)];
         const why = looked.outcome === "failed" ? looked.reason : "";
-        const needs = isNew || asked.length > 0 || why !== "" ? yield* checkNeeds(why) : {};
+        const needs = isNew || asked.length > 0 || why !== "" ? yield* checkNeeds(why, run.id) : {};
         // The user was just asked for what this needs.
         const isAsked = (["t3", "gh", "sign-in", "company"] as const).some((kind) => needs[kind]?.length);
         yield* reportTrouble(
