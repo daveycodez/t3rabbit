@@ -90,6 +90,8 @@ They are at the top of `t3rabbit.ts`.
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
 
+If you rename a repo on GitHub, turn comments on or off for it, or make one with comments public or private, each of its open PRs that gets reviews by itself gets a new one of its latest commit. The check and the comment on the PR can be out of date until that is done.
+
 ### Asking for a review
 
 You can have any PR on GitHub reviewed that your account can see, whoever opened it and whatever repo it is in. If you gave `gh` a fine-grained token, that has to have access to the repo. There are two ways:
@@ -104,7 +106,7 @@ Only fill in the owner, the repo and the number, and never paste the link itself
 
 **On GitHub.** Comment `t3rabbit review` on the PR. The comment has to say just that. It doesn't count if it was edited, or if it is a quote. What was found goes to the thread that has the PR, or to a new one, or is on the PR if someone else opened it. T3Rabbit's one comment on the PR says how it went, also if nothing was found. On someone else's PR that only gets reviews when you ask, it doesn't show that a comment was resolved until the next review.
 
-- **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `REVIEW` leaves out.
+- **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `REVIEW` leaves out. If that repo gets another name, ask again.
 - **Who can ask:** You can on any PR. People in `full` for a repo in [`ALSO_REVIEW`](#other-peoples-prs) can with a comment, on any PR in that repo, unless `REVIEW` leaves the repo out. The same comment from anyone else does nothing.
 - **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `READ_ONLY_A_DAY` says. T3 Code still asks you before an agent gets what it found. It names the thread, and asks for each one by itself.
 - **What goes on GitHub:** The `POST_ON_…` settings decide that, as for any other PR. Where nothing may be posted, what was found goes to each thread that asked and to the thread that has the PR, or to a new one if there is none.
