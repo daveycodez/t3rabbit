@@ -314,6 +314,11 @@ const drafts = () => edit((s) => { (s.prs[0].reviews ??= []).push({ id: "D", sta
 const endsDraft = (isSubmitted: boolean) => edit((s) => { const p = s.prs[0], is = (one: any) => one.state === "PENDING"; if (!isSubmitted) { p.reviews = p.reviews.filter((one: any) => !is(one)); for (const t of p.threads ?? []) t.comments = t.comments.filter((one: any) => !is(one)); } for (const one of [...p.reviews, ...(p.threads ?? []).flatMap((t: any) => t.comments)].filter(is)) one.state = one.id === "D" ? "COMMENTED" : "SUBMITTED"; });
 const submits = () => endsDraft(true), discards = () => endsDraft(false);
 const WAITS_FOR_MINE = "pending: Waits for you to submit or discard your own unfinished review on this PR. GitHub allows only one at a time.";
+const CANT = "The review can't run just now. It is tried again.";
+/** What GitHub was told of it, but for the first few comments. */
+const givenAway = (from = 0) => [...checks(), ...talked().slice(from)].filter((one) => /your own|unfinished|submit|discard|7 days/i.test(one));
+/** Whether what the first PR says still has to get to GitHub. */
+const isFailed = () => stored("t3rabbit/pr/")[0].status.failed !== undefined;
 /** Waits until a review waits for that at this step. A clock that is moved before that doesn't count for it, and it is only there a moment after it is listed. */
 const waitsForMine = (name: string, nth = "") => Effect.andThen(until(() => sql(`SELECT count(*) AS n FROM workflow_steps WHERE name = '${name}: wait${nth} until you submit or discard your own review' AND ended_at IS NULL`)[0].n === 1), Effect.sleep(500));
 const resolveAll = () => edit((s) => { for (const t of s.prs[0].threads ?? []) t.resolved = true; });
@@ -1225,9 +1230,9 @@ const scenarios: any[] = [
     drafts(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* waitsForMine("post"); opensPr(8, { by: "octocat" }); yield* tick2(w, wf); let back = later(3 * 60_000); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); back(); const during = [runsOf().length, runsOf()[1]?.status, runsOf()[0].status]; submits(); back = later(9 * 60_000); yield* until(over); back();
     return eq("during", during, [2, "completed", "running"]);
   }), both(TEAM, setting("reviewsAtOnce", '1'))),
-  test("an unfinished review of the user's own is in the way for 7 days: the review ends and says why", {}, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
-    drafts(); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* waitsForMine("post"); const back = later(7 * DAY + 60_000); yield* until(over); yield* go(w, wf, 2); back(); const why = "Your own review was unfinished for 7 days, so this one wasn't posted.";
-    return [...eq("check", checks(sha).at(-1), `error: ${why}`), ...eq("comment", talk()[0]?.split("\n")[2], `${short(sha)}: ${why}`), ...eq("comments", comments().length, 0), ...eq("mine", posted(), ["my notes"])];
+  test("an unfinished review of the user's own is in the way for 7 days: the review ends, and only T3 Code says why", {}, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    drafts(); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* waitsForMine("post"); const back = later(7 * DAY + 60_000); yield* until(over); yield* go(w, wf, 2); back(); const why = "The review failed.";
+    return [...eq("check", checks(sha).at(-1), `error: ${why}`), ...eq("comment", talk()[0]?.split("\n")[2], `${short(sha)}: ${why}`), ...eq("comments", comments().length, 0), ...eq("mine", posted(), ["my notes"]), ...has("T3 Code", runsOf()[0].detail, "Your own review was unfinished for 7 days, so this one wasn't posted.")];
   })),
   test("an unfinished review of the user's own is in the way, and the PR closes: the review ends within minutes", {}, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
     drafts(); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* waitsForMine("post"); edit((s) => { s.prs[0].state = "CLOSED"; }); const back = later(5 * 60_000); yield* until(over); yield* go(w, wf, 2); back();
@@ -1241,11 +1246,18 @@ const scenarios: any[] = [
     const sha = yield* pushes(w, wf); yield* tick2(w, wf); yield* waitsForMine("answer"); const during = [checks(sha).at(-1), talk()[0]?.split("\n")[2], comments()[0].replies]; submits(); const back = later(5 * 60_000); yield* until(over); yield* go(w, wf); back();
     return [...eq("during", during, [WAITS_FOR_MINE, `${short(sha)}: ${WAITS_FOR_MINE.replace("pending: ", "")}`, ["Why?"]]), ...eq("then", comments()[0].replies, ["Why?", "Because of x."]), ...eq("check", checks(sha).at(-1), "success: 1 finding")];
   })),
-  ...([["public", {}], ["someone else's PR in a private repo", { by: "octocat" }]] as const).map(([what, its]) => test(`an unfinished review of the user's own is in the way, ${what === "public" ? "in a public repo" : `on ${what}`}: only T3 Code says so, and nothing on GitHub gives it away`, { pr: { private: what !== "public", ...its }, can: { octocat: "write" } }, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+  ...([["in a public repo", { private: false }], ["on someone else's PR in a private repo", { by: "octocat" }], ["on a bot's PR in a private repo", { by: "dependabot[bot]" }]] as const).map(([where, pr]) => test(`an unfinished review of the user's own is in the way, ${where}: only T3 Code says so, and GitHub says what it does for any other trouble`, { pr, can: { octocat: "write" } }, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     drafts(); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); let back = later(61_000); yield* tick2(w, wf); yield* waitsForMine("post"); yield* tick2(w, wf); yield* warnsOf(1); const early = [checks(sha).at(-1), warnings()]; back();
-    back = later(35 * 60_000); yield* tick2(w, wf); const long = [checks(sha).at(-1), talk()[0]?.split("\n")[2]]; back(); back = later(7 * DAY + 60_000); yield* until(over); yield* go(w, wf, 2); back(); const says = "The review can't run just now. It is tried again.", why = "The review couldn't be posted for 7 days, so it ended.";
-    return [...eq("early", early, ["pending: Reviewing", [`waiting: me/app#7: ${WAITS_FOR_MINE.replace("pending: ", "")}`]]), ...eq("long", long, [`error: ${says}`, `${short(sha)}: ${says}`]), ...eq("then", [checks(sha).at(-1), talk()[0]?.split("\n")[2]], [`error: ${why}`, `${short(sha)}: ${why}`]), ...eq("given away", [...checks(), ...talked()].filter((one) => /your own|unfinished|submit|discard/i.test(one)), [])];
-  }), TEAM)),
+    // GitHub takes no check just when it is to say more.
+    edit((s) => { s.noStatus = true; }); back = later(35 * 60_000); yield* until(() => isFailed()); yield* Effect.sleep(500); back(); const down = checks(sha).at(-1); edit((s) => { s.noStatus = false; }); back = later(40 * 60_000); yield* until(() => !isFailed()); yield* Effect.sleep(500); back();
+    const long = [checks(sha).at(-1), talk()[0]?.split("\n")[2]]; back = later(7 * DAY + 60_000); yield* until(over); yield* go(w, wf, 2); back(); const run = runsOf()[0];
+    return [...eq("early", early, ["pending: Reviewing", [`waiting: me/app#7: ${WAITS_FOR_MINE.replace("pending: ", "")}`]]), ...eq("while GitHub is down", down, "pending: Reviewing"), ...eq("long", long, [`error: ${CANT}`, `${short(sha)}: ${CANT}`]), ...eq("then", [checks(sha).at(-1), talk()[0]?.split("\n")[2]], ["error: The review failed.", `${short(sha)}: The review failed.`]), ...has("T3 Code says why", run.detail, "Your own review was unfinished for 7 days"), ...eq("given away", givenAway(), [])];
+  }), also('{ "me/*": { full: ["team", "dependabot[bot]"] } }'))),
+  test("an unfinished review of the user's own is in the way, and the repo becomes public before GitHub takes the check: from then on nothing there says so", {}, () => ({ review: () => { edit((s) => { s.noStatus = true; }); return rev2([A]); }, tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    drafts(); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* waitsForMine("post"); const before = talk()[0]?.split("\n")[2]; edit((s) => { s.prs[0].private = false; s.noStatus = false; }); const wrote = talked().length;
+    let back = later(4 * 60_000); yield* until(() => !isFailed()); yield* Effect.sleep(500); back(); const then = [checks(sha).at(-1), talk()[0]?.split("\n")[2]]; back = later(7 * DAY + 60_000); yield* until(over); back();
+    return [...has("before", before ?? "", "Waits for you to submit"), ...eq("then", then, ["pending: Reviewing", `Reviewing ${short(sha)}…`]), ...eq("at the end", [checks(sha).at(-1), talk()[0]?.split("\n")[2]], ["error: The review failed.", `${short(sha)}: The review failed.`]), ...eq("given away", givenAway(wrote), [])];
+  })),
   test("two PRs with an unfinished review of the user's own: each has its warning, which goes with its wait", {}, () => ({ review: rev2([A]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     const waiting = () => sql("SELECT count(*) AS n FROM workflow_steps WHERE name LIKE 'post: wait%' AND ended_at IS NULL")[0].n, says = (n: number, is = "waiting") => `${is}: me/app#${n}: ${WAITS_FOR_MINE.replace("pending: ", "")}`;
     drafts(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* waitsForMine("post"); yield* tick2(w, wf); yield* warnsOf(1); const one = warnings();
