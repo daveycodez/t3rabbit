@@ -2305,17 +2305,17 @@ const t3Origin = Effect.flatMap(ownServer, (server) =>
   ),
 );
 /**
- * The same, for what deletes something: this fails if there is any doubt that the folder is that of the T3 Code that this
+ * The same, for what changes something: this fails if there is any doubt that the folder is that of the T3 Code that this
  * runs in. `runId` is the run that asks, which only the database in use has as one that still goes on.
  */
-const surelyOwnOrigin = Effect.fn(function* (runId: string) {
+const surelyOwnOrigin = Effect.fn(function* (runId: string, name: "t3rabbit-cleanup" | "t3rabbit-watch") {
   const server = yield* ownServer;
   const [own] = yield* rowsOf(
-    "SELECT run.run_id FROM workflow_runs AS run WHERE run.run_id = $runId AND run.workflow = 't3rabbit-cleanup' AND run.ended_at IS NULL",
-    { runId },
+    "SELECT run.run_id FROM workflow_runs AS run WHERE run.run_id = $runId AND run.workflow = $name AND run.ended_at IS NULL",
+    { runId, name },
   );
   if (server?.pid !== process.pid || own === undefined) {
-    return yield* Effect.fail(new Error("T3Rabbit can't tell whether the folder that it found is that of this T3 Code, so it deletes nothing."));
+    return yield* Effect.fail(new Error("T3Rabbit can't tell whether the folder that it found is that of this T3 Code, so it changes nothing there."));
   }
   return yield* originOf(server.origin, true);
 });
@@ -5402,25 +5402,37 @@ const isWhole = (key: string, { url, sha }: Pr) => key.startsWith(`${url}@${sha}
 const reviewOf = (url: string) =>
   Effect.map(runs({ workflow: review, keyPrefix: `${url}@`, limit: 10 }), (all: ReadonlyArray<Listed>) => all.find(({ endedAt }) => endedAt === null));
 
-/** The reviews that were running at the last look, and whether each was told to go on since. */
-const running = new Map<string, boolean>();
+/**
+ * The reviews that T3 Code has put aside although nothing in them waits. One that is at a step isn't put aside, however long
+ * that takes, and one that waits or is paused has another status.
+ */
+const asideNow = Effect.map(
+  rowsOf(
+    `SELECT run.run_id AS id FROM workflow_runs AS run
+     JOIN cluster_messages AS message ON message.entity_id = run.run_id AND message.entity_type = 'Workflow/' || run.engine_tag
+     WHERE run.workflow = 't3rabbit' AND run.status = 'running' AND run.ended_at IS NULL AND message.tag = 'run' AND message.processed = 1`,
+    {},
+  ),
+  (rows): ReadonlyArray<string> => rows.map(({ id }) => id),
+);
+/** Those of the last look. T3 Code can be about to go on with one, but not for a whole minute. */
+let aside: ReadonlyArray<string> = [];
 /**
  * Has reviews go on that T3 Code lost. When one reviewer's turn ends just as a step of another is about to start, T3 Code can
- * take that step for one that waits, and then nothing starts it any more. The review still counts as running, which it
- * otherwise only does for short. One that really is at a step doesn't notice this.
+ * take that step for one that waits, and then nothing starts it any more.
  */
-const wakeLost = Effect.fn(function* () {
-  const now = (yield* runs({ workflow: review, status: "running" })).map(({ id }) => id);
-  const lost = now.filter((id) => running.get(id) === false);
-  for (const id of running.keys()) if (!now.includes(id)) running.delete(id);
-  for (const id of now) if (!running.has(id)) running.set(id, false);
+const wakeLost = Effect.fn(function* (runId: string) {
+  const before = aside;
+  aside = yield* asideNow;
+  const lost = aside.filter((id) => before.includes(id));
   if (lost.length === 0) return;
-  const origin = yield* t3Origin;
+  const origin = yield* surelyOwnOrigin(runId, "t3rabbit-watch");
   const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "t3rabbit reviews"]);
   yield* Effect.gen(function* () {
     for (const id of lost) {
-      yield* askApp(origin, token, "workflows.resume", { runId: id });
-      running.set(id, true);
+      if ((yield* surelyOwnOrigin(runId, "t3rabbit-watch")) !== origin) return;
+      // T3 Code would also resume one that is paused by now, which isn't for this to decide.
+      if ((yield* asideNow).includes(id)) yield* askApp(origin, token, "workflows.resume", { runId: id });
     }
   }).pipe(Effect.ensuring(signOut(sessionId)));
 });
@@ -6490,7 +6502,7 @@ const keepLooking = Effect.fn(function* () {
 const watch = workflow(
   "t3rabbit-watch",
   { version: 1, payload: Tick, triggers: [every("1 minute")], concurrency: 1 },
-  Effect.fn(function* ({ scheduledAt }) {
+  Effect.fn(function* ({ scheduledAt }, run) {
     // Runs that had to wait for a slow one would each make the next wait too. The one after it is due by now.
     const late = yield* step("late?", { returns: Schema.Boolean }, Effect.sync(() => Date.now() - Date.parse(scheduledAt) >= MINUTE));
     if (late) return yield* skip("The next one is due already.");
@@ -6500,7 +6512,7 @@ const watch = workflow(
       { returns: Schema.Void },
       Effect.gen(function* () {
         // The next look tries again.
-        yield* Effect.ignore(wakeLost());
+        yield* Effect.ignore(wakeLost(run.id));
         yield* reportTrouble(
           "setting",
           '"*" does nothing in a `full` list of ALSO_REVIEW, so T3Rabbit ignores it.',
@@ -6674,7 +6686,7 @@ const isSurelyOld = Effect.fn(function* (threadId: string, origin: string) {
 
 /** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
 const deleteOldRepos = Effect.fn(function* (runId: string) {
-  yield* surelyOwnOrigin(runId);
+  yield* surelyOwnOrigin(runId, "t3rabbit-cleanup");
   const folder = join(CHECKOUTS, "repos");
   for (const name of (yield* listing(folder)) ?? []) {
     // Every review fetches first.
@@ -6708,7 +6720,7 @@ const cleanup = workflow(
       "delete old review threads",
       { returns: Schema.Number },
       Effect.gen(function* () {
-        const origin = yield* surelyOwnOrigin(run.id);
+        const origin = yield* surelyOwnOrigin(run.id, "t3rabbit-cleanup");
         if (!(yield* knowsAll(origin))) {
           return yield* Effect.fail(new Error("T3 Code keeps its threads in a way that T3Rabbit doesn't know, so it deletes none."));
         }
@@ -6727,7 +6739,7 @@ const cleanup = workflow(
             if (Date.now() > end) break;
             // Much can change while others are deleted, and while T3 Code is asked.
             if (!(yield* isSurelyOld(threadId, origin))) continue;
-            if ((yield* surelyOwnOrigin(run.id)) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed, so T3Rabbit deletes no more."));
+            if ((yield* surelyOwnOrigin(run.id, "t3rabbit-cleanup")) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed, so T3Rabbit deletes no more."));
             if (Date.now() > end) break;
             yield* deleteThread(origin, token, threadId);
             count++;
