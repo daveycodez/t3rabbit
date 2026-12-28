@@ -5173,7 +5173,7 @@ const tellThread = workflow(
         // It can have moved since, and has it there too then.
         before.arrived && before.threadId === to.threadId && before.environment === to.environment ? Effect.succeed(true) : hasMessage(to, message, told.since),
       );
-      if (looked.outcome === "failed") return yield* later(looked.reason, before);
+      if (looked.outcome === "failed") return yield* later(looked.reason, { ...to, arrived: false });
       arrived = looked.value;
     }
     if (arrived && told.isReport) return yield* skip("Told.");
@@ -5266,13 +5266,15 @@ const permission = workflow(
       pr: Schema.String, url: Schema.String, repo: Schema.String, number: Schema.Number, about: Schema.String, message: Schema.String, to: Schema.NullOr(Schema.String),
       /** The computer that thread is on, if that is another one. */
       environment: Schema.optional(Schema.String),
+      /** How often the user was asked about the message before. */
+      asked: Schema.Number,
       /** Whether that thread asked for the review, and which one a report is for. */
       isAsker: Schema.optional(Schema.Boolean), reportTo: Schema.optional(Schema.String),
       /** What the user knows that thread by. */
       name: Schema.optional(Schema.String),
     }),
   },
-  Effect.fn(function* ({ pr, url, repo, number, about, message, to, environment, isAsker, reportTo, name }) {
+  Effect.fn(function* ({ pr, url, repo, number, about, message, to, environment, asked, isAsker, reportTo, name }) {
     const isNew = to === null;
     const which = isAsker ? "the thread that asked for it" : "the thread that has the PR";
     yield* title(`${repo}#${number}: may an agent get this?`);
@@ -5296,7 +5298,7 @@ const permission = workflow(
       Effect.asVoid(
         untoldOf(pr, { to: reportTo }).update((last) =>
           // A newer review may have left another one, which the user hasn't seen.
-          Option.isNone(last) || last.value.about !== about ? Option.getOrUndefined(last) : isAllowed ? { ...last.value, refused: undefined, allowed: { to, ...(environment === undefined ? {} : { environment }) }, notBefore: 0 } : undefined,
+          Option.isNone(last) || last.value.about !== about ? Option.getOrUndefined(last) : isAllowed ? { ...last.value, refused: undefined, asked: Math.max(last.value.asked ?? 0, asked + 1), allowed: { to, ...(environment === undefined ? {} : { environment }) }, notBefore: 0 } : undefined,
         ),
       ),
     );
@@ -6477,7 +6479,7 @@ const look = Effect.fn(function* () {
       const says = author === null ? forNewThread(message) : message.message;
       yield* start(
         permission,
-        { pr: id, url: pr.url, repo: pr.repo, number: pr.number, about, message: says, to, ...(author === null ? {} : { name: all.nameOf(author) }), ...(author?.environment === undefined ? {} : { environment: author.environment }), ...(asker === null ? {} : { isAsker: true }), ...(message.to === undefined ? {} : { reportTo: message.to }) },
+        { pr: id, url: pr.url, repo: pr.repo, number: pr.number, about, message: says, to, asked, ...(author === null ? {} : { name: all.nameOf(author) }), ...(author?.environment === undefined ? {} : { environment: author.environment }), ...(asker === null ? {} : { isAsker: true }), ...(message.to === undefined ? {} : { reportTo: message.to }) },
         { key: `${id}@${about}/${asked}${suffixOf(message)}`, subject: pr.url },
       );
       yield* untoldOf(id, message).update((last) =>
