@@ -3964,14 +3964,16 @@ const review = workflow(
         yield* disk(() => rm(privateFolder(end.id), { recursive: true, force: true }));
         yield* Effect.ignore(git(repoFolder(pr.repo), ["worktree", "prune"]));
         const isDone = end.outcome === "completed" || end.reason === LATER;
+        // If T3 Code gets to this so late that `reviewOf` didn't wait for it, how the PR stands is up to the newer review.
+        const isLast = Effect.map(runs({ workflow: "t3rabbit", keyPrefix: `${pr.id}@`, limit: 1 }), ([last]) => last === undefined || last.id === end.id);
         // It never got to say how it went. One of a commit that is replaced says so on that one.
         // One that only reads what a thread said has no check, and the commit may have one of a review before it.
-        if (!isDone && (pr.shows || pr.of !== "replies")) yield* showEnd(pr, whyEnded(end), end.id);
+        if (!isDone && (pr.shows || pr.of !== "replies") && (yield* isLast)) yield* showEnd(pr, whyEnded(end), end.id);
         // After that, as who asked on the PR isn't told again what its comment says.
         yield* endAsks(pr, end);
         // GitHub could tell all along.
         if (end.outcome === "completed" && pr.reviewer === "full") yield* note(pr.id, ({ unsure: _, ...state }) => state);
-        if (isDone) return;
+        if (isDone || !(yield* isLast)) return;
         // The PR may come back to this commit, or be opened again. If something changed, the next look starts another one.
         // A security review whose result is noted already doesn't come back by itself, so the commit gets a whole one then.
         if ([REPLACED, CLOSED, MOVED, CHANGED, NOT_TRUSTED].includes(end.reason ?? "")) {
@@ -5332,15 +5334,16 @@ const seatsOf = (key: string, repo: string) => {
 const isWhole = (key: string, { id, sha }: Pr) => key.startsWith(`${id}@${sha}#`) && ![IN_THREAD, ONLY_SECURITY, "#replies "].some((one) => key.includes(one));
 /**
  * The review of a PR that isn't over. There is one at a time. One that was cancelled still has to note how it ended, which
- * T3 Code can get to late, and that must not come after what a newer one notes. If it never does, nothing waits after a day.
+ * T3 Code can get to late, and that must not come after what a newer one notes. Any other one is only over once it has. If
+ * that takes more than an hour, or nobody can tell for as long, nothing waits for it any more.
  */
 const reviewOf = Effect.fn(function* (id: string) {
   const all: ReadonlyArray<Listed> = yield* runs({ workflow: review, keyPrefix: `${id}@`, limit: 10 });
   const going = all.find(({ endedAt }) => endedAt === null);
   const last = all[0];
-  if (going !== undefined || last?.status !== "cancelled" || Date.now() - Date.parse(last.endedAt!) > DAY) return going;
+  if (going !== undefined || last?.status !== "cancelled" || Date.now() - Date.parse(last.endedAt!) > 60 * MINUTE) return going;
   const ended = yield* Effect.option(rowsOf("SELECT 1 FROM workflow_steps WHERE run_id = $run AND name = 'onEnd' AND status = 'completed'", { run: last.id }));
-  return Option.isSome(ended) && ended.value.length === 0 ? last : undefined;
+  return Option.isSome(ended) && ended.value.length > 0 ? undefined : last;
 });
 
 /**
@@ -5728,11 +5731,10 @@ const countLeftAlone = Effect.fn(function* (prs: Effect.Success<ReturnType<typeo
   return left.length;
 });
 
-/** What a run is telling a thread, or null if it did so already and only reminds it, or if that can't be read. */
+/** What a run is telling a thread, or null if it did so already and only reminds it. Fails if that can't be read. */
 const messageOf = (run: { readonly id: string }) =>
-  Effect.orElseSucceed(
-    Effect.flatMap(rowsOf("SELECT input_json AS input FROM workflow_runs JOIN workflow_steps AS step USING (run_id) WHERE run_id = $run AND step.name = 'tell' AND step.status = 'running'", { run: run.id }), ([row]) => Schema.decodeUnknownEffect(Schema.fromJsonString(Untold))(row?.input)),
-    () => null,
+  Effect.flatMap(rowsOf("SELECT input_json AS input FROM workflow_runs JOIN workflow_steps AS step USING (run_id) WHERE run_id = $run AND step.name = 'tell' AND step.status = 'running'", { run: run.id }), ([row]) =>
+    row === undefined ? Effect.succeed(null) : Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.toCodecJson(Untold)))(row.input),
   );
 /** Ends the review of a PR. One that is done and only has to tell those who asked still does. */
 const stopReview = Effect.fn(function* (id: string, why: string) {
@@ -5744,17 +5746,22 @@ const stopReview = Effect.fn(function* (id: string, why: string) {
  * Takes back what still waits in the queue of a thread for a PR that is closed or has another address now. Each look does
  * this, as a device can be out of reach for a while, and then nobody can tell whether an agent is at it already.
  */
-const takeBack = Effect.fn(function* () {
-  for (const message of yield* runs({ workflow: MESSAGE, status: "waiting" })) {
+const takeBack = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
+  const waiting: Array<Listed> = [];
+  for (let page: ReadonlyArray<Listed> | undefined; page === undefined || page.length === 500; waiting.push(...page)) {
+    page = yield* runs({ workflow: MESSAGE, status: "waiting", limit: 500, before: page?.at(-1)?.id });
+  }
+  for (const message of waiting) {
     if (threadIn(message.key) !== "") continue;
-    const state = Option.getOrUndefined(yield* stateOf(message.key.split("@")[0]!).get);
+    const id = message.key.split("@")[0]!;
+    const state = Option.getOrUndefined(yield* stateOf(id).get);
     const isOpen = state !== undefined && state.closed === undefined;
-    // Its title starts with the repo that its links go to.
-    if ((isOpen && message.title.startsWith(`${repoOf(state.url)}#`)) || !(yield* isQueued(message))) continue;
-    const told = yield* messageOf(message);
-    if (told?.isReport) continue;
+    // Its title starts with the repo that its links go to. The state can still have the address from before.
+    if ((isOpen && message.title.startsWith(`${open.get(id)?.repo ?? repoOf(state.url)}#`)) || !(yield* isQueued(message))) continue;
+    const told = yield* Effect.option(messageOf(message));
+    if (Option.isNone(told) || told.value?.isReport) continue;
     yield* cancel(message.id, isOpen ? MOVED : CLOSED);
-    if (told !== null) yield* reportClosed(told);
+    if (told.value !== null) yield* reportClosed(told.value);
   }
 });
 /** Ends the review of a PR, and drops the message that is left for its thread. `takeBack` has those that are on their way. */
@@ -6105,7 +6112,7 @@ const look = Effect.fn(function* () {
     } else if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* forgetPr(id);
   }
 
-  yield* takeBack();
+  yield* takeBack(open);
 
   /** Also while a review notes something of its own. */
   const change = (id: string, to: Partial<State>) => note(id, (last) => ({ ...last, ...to }));
