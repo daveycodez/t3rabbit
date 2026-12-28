@@ -61,7 +61,7 @@ T3 Code may go on with the old code until every review that it started is over. 
 
 To end the wait, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
 
-If the old code still runs and T3 Code says nothing, it read the folder while that was being replaced. Change anything in `t3rabbit.ts`, such as adding an empty line, and save it.
+If the old code still runs and T3 Code says nothing, it read the folder while that was being replaced, or a busy Mac never told it of the change. Change anything in `t3rabbit.ts`, such as adding an empty line, and save it.
 
 ### Remove
 
