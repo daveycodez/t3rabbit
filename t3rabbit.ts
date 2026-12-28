@@ -4040,6 +4040,11 @@ const review = workflow(
       } as Went;
     });
 
+    /** By the clock, so that it is over too once the computer wakes up. */
+    const aMinute = Effect.suspend(() => {
+      const end = Date.now() + MINUTE;
+      return Effect.whileLoop({ while: () => Date.now() < end, body: () => Effect.sleep("1 second"), step: () => {} });
+    });
     /** Shows on GitHub that the review waits for usage, or that it goes on. */
     const showWait = Effect.fn(function* (waits: string | undefined) {
       let isIts = false;
@@ -4085,7 +4090,8 @@ const review = workflow(
             let at: number | null = begins.nth;
             for (let minute = 1; at !== null; minute++) {
               const its = `${begins.nth === tries + 1 ? "" : ` ${begins.nth}`}${minute === 1 ? "" : `, minute ${minute}`}`;
-              yield* sleep(`${name}${again}: is one back?${its}`, "1 minute");
+              // The end of a sleep has T3 Code start over any step that runs then, and the whole review by one that can only read is one.
+              yield* onlyReads ? step(`${name}${again}: is one back?${its}`, { returns: Schema.Void }, aMinute) : sleep(`${name}${again}: is one back?${its}`, "1 minute");
               const before: number = at;
               at = yield* step(
                 `${name}${again}: one is back${its}`,
@@ -5086,6 +5092,29 @@ const seatsOf = (key: string, repo: string) => {
 const reviewOf = (url: string) =>
   Effect.map(runs({ workflow: review, keyPrefix: `${url}@`, limit: 10 }), (all: ReadonlyArray<Listed>) => all.find(({ endedAt }) => endedAt === null));
 
+/** The reviews that were running at the last look, and whether each was told to go on since. */
+const running = new Map<string, boolean>();
+/**
+ * Has reviews go on that T3 Code lost. When one reviewer's turn ends just as a step of another is about to start, T3 Code can
+ * take that step for one that waits, and then nothing starts it any more. The review still counts as running, which it
+ * otherwise only does for short. One that really is at a step doesn't notice this.
+ */
+const wakeLost = Effect.fn(function* () {
+  const now = (yield* runs({ workflow: review, status: "running" })).map(({ id }) => id);
+  const lost = now.filter((id) => running.get(id) === false);
+  for (const id of running.keys()) if (!now.includes(id)) running.delete(id);
+  for (const id of now) if (!running.has(id)) running.set(id, false);
+  if (lost.length === 0) return;
+  const origin = yield* t3Origin;
+  const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "t3rabbit reviews"]);
+  yield* Effect.gen(function* () {
+    for (const id of lost) {
+      yield* askApp(origin, token, "workflows.resume", { runId: id });
+      running.set(id, true);
+    }
+  }).pipe(Effect.ensuring(signOut(sessionId)));
+});
+
 /**
  * Tells the user about reviews that can't go on, here and on the PR. They are tried again until they can. One that only
  * waits for usage has said so on the PR itself, and isn't stuck.
@@ -5820,6 +5849,8 @@ const watch = workflow(
       "report trouble",
       { returns: Schema.Void },
       Effect.gen(function* () {
+        // The next look tries again.
+        yield* Effect.ignore(wakeLost());
         yield* reportTrouble(
           "setting",
           '"*" does nothing in a `full` list of ALSO_REVIEW, so T3Rabbit ignores it.',

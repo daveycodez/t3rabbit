@@ -18,6 +18,8 @@ const link = path.join(code, "link");
 fs.appendFileSync(log, JSON.stringify({ name, a, brief, env: Object.keys(process.env).sort(), folder: fs.readdirSync(".").sort(), isGit: fs.existsSync(path.join(code, ".git")), isLink: fs.existsSync(link) || null, link: fs.existsSync(link) && fs.lstatSync(link).isSymbolicLink(), shape: JSON.parse(own ? fs.readFileSync(of("--output-schema"), "utf8") : of("--json-schema")), home: own ? fs.readdirSync(own).sort() : process.env.CLAUDE_CONFIG_DIR ?? null, signIn: own ? fs.readlinkSync(path.join(own, "auth.json")) : null }) + "\n");
 const all = [s.reads?.[name] ?? { fails: "not signed in" }].flat(), one = all[Math.min(nth, all.length - 1)];
 const say = (what) => console.log(JSON.stringify(what));
+// It goes on for as long as the test has `hold`.
+if (one.held) while (fs.existsSync(S) && JSON.parse(fs.readFileSync(S, "utf8")).hold) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
 /** Fills in what a review has to have, unless the test does. */
 const output = one.points === undefined ? one : { needsSecurityReview: false, securityReason: "no", ...one, points: one.points.map((p) => ({ isSecurity: false, severity: "minor", title: "T", ...p })) };
 if (name === "claude") {

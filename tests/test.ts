@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Workflow from "effect/workflow/Workflow";
+import * as WorkflowEngine from "effect/workflow/WorkflowEngine";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { execFileSync, spawn } from "node:child_process";
@@ -176,6 +178,8 @@ const settings = () => {
   const own = Object.fromEntries([...providers, ...refreshed].map((one: any) => [one.providerInstanceId, { driver: one.driverKind, enabled: true }]));
   return { defaultModelSelection: defaultModel === null ? null : { instanceId: on, model: defaultModel }, fallbackModelSelection: fallbackModel, providerInstances: { ...own, ...instances }, projectSettingsOverrides: Object.fromEntries(all) };
 };
+/** T3 Code's workflows in this test, and the runs that T3Rabbit had it resume. */
+let engine: any; const resumed: string[] = [];
 const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise(async () => {
   const calls: any[] = [];
   const server = http.createServer((q, r) => { let b = ""; q.on("data", (d) => b += d).on("end", async () => {
@@ -210,7 +214,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   }); });
   // The app's own connection, which refuses the sign-in for the tools.
   const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed && !read().appDrops });
-  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
+  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
   return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); } };
@@ -305,7 +309,7 @@ const going = () => sql(`SELECT r.run_id AS id, r.workflow, r.status, r.detail F
   return `its ${workflow} is ${status}${detail ? `: ${detail}` : ""}, after ${steps.join("; ")}`.replace(/\s+/g, " ").slice(0, 15_000);
 });
 const test = (name: string, setup: any, answers: () => Record<string, any>, check: any, change?: (source: string) => string) => {
-  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(check(w, wf), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
+  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(Effect.suspend(() => { engine = wf; resumed.length = 0; return check(w, wf); }), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
 };
 const MOVED = path.join(F, "data/Acme T3");
 /** Has T3 Code keep its data in `folder`, started with this T3CODE_HOME and these arguments. Nothing answers in the old ~/.t3. */
@@ -965,6 +969,10 @@ const scenarios: any[] = [
   })),
   test("out of usage, all that can only read: the check says when it runs, and it does", () => ({ ...STRANGER, usage: allOut() }), () => ({}), Effect.fn(function* (w: any, wf: any) {
     const says = RUNS(read().usage.codex[0].resetsAt); yield* on(w, wf); push(); yield* tick2(w, wf); const back = later(6 * 60_000); yield* tick2(w, wf); yield* napsAre(1); back(); return [...eq("check", checks().at(-1), `pending: ${says}`), ...eq("comment", talk()[0]?.split("\n")[2]?.endsWith(says), true), ...eq("news", news(w), [])];
+  }), READS),
+  test("one that can only read has usage again and takes longer than a minute: it isn't started over", () => ({ ...STRANGER, providers: [CLAUDE], usage: allOut(20, 20), reads: { claude: [{ fails: "usage limit" }, { points: [A], held: true }] }, hold: true }), () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); const sha = yield* settled(w, wf, 6, 1); yield* napsAre(1); let back = later(27.5 * 60_000); yield* until(() => tools2().length === 2); back(); const waits = checks(sha).at(-1); back = later(29 * 60_000); yield* until(() => checks(sha).at(-1) === "pending: Reviewing"); for (let i = 0; i < 2; i++) yield* tick2(w, wf); yield* Effect.sleep(1500); const shown = checks(sha).at(-1), tried = tools2().length, isWoken = resumed.includes(runsOf()[0].id); edit((s) => { s.hold = false; }); yield* until(over); back();
+    return [...eq("waits", waits!.includes("The review runs"), true), ...eq("shown", shown, "pending: Reviewing"), ...eq("had it go on, as if it were lost", isWoken, true), ...eq("tried", [tried, tools2().length], [2, 2]), ...eq("then", checks(sha).at(-1), "success: 1 finding")];
   }), READS),
   ...[true, false].map((isPrivate) => test(`always, and the security reviewers are out of usage in a ${isPrivate ? "private" : "public"} repo: the rest is posted, all say when it runs, and it runs then`, () => ({ threads: [SONNET], pr: { private: isPrivate }, usage: allOut() }), () => ({ review: rev2([]), security: () => read().works ? { output: { points: [] } } : LIMIT }), Effect.fn(function* (w: any, wf: any) {
     const at = timeSaid(read().usage.antigravity[0].resetsAt), runs = `The security review runs ${at}`, named = `${runs}, when ${NEON} is back`, says = isPrivate ? named : runs, count = isPrivate ? "othing left to fix" : "o open comments"; const sha = yield* pushes(w, wf); const first1 = [checks(sha).at(-1), talk()[0]?.split("\n")[2]], message = said(w)[0] ?? "";
@@ -1981,6 +1989,13 @@ const scenarios: any[] = [
   test("one of two reviewers fails: the next one that isn't at it takes its place", { threads: [SONNET] }, () => ({ review: (t: any) => limited(/astra/, rev2([/neon/.test(t.model.model) ? A : B]))(t), tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w).sort(), ["review 2: gemini-4-neon", "review 3: claude-opus-5-6", "review: gpt-6.3-astra"]), ...eq("signed", signers().sort(), ["Claude Opus 5.6", NEON])];
   }), listed('"astra", "neon", "opus"', 2)),
+  // T3 Code can take a step for one that waits, if another turn ends just before it starts. Here it always does so, the first time.
+  test("T3 Code loses the first step of the one that takes over: the review goes on at the next look", () => { let isLost = false; Object.assign(globalThis, { losesOnce: (does: any) => Effect.suspend(() => isLost ? does : (isLost = true, Effect.flatMap(WorkflowEngine.WorkflowInstance, Workflow.suspend))) }); return { threads: [SONNET] }; }, () => { let isDone = false; return { review: (t: any) => /astra/.test(t.model.model) ? { ...LIMIT, held: () => !isDone } : (isDone ||= /neon/.test(t.model.model), rev2([/neon/.test(t.model.model) ? A : B])), tell: FIXES }; }, Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => sql("SELECT status FROM workflow_steps WHERE name = 'review 3: still so?'")[0]?.status === "running"); yield* Effect.sleep(500); const id = runsOf()[0].id, before = [models(w).length, runsOf()[0].status, [...resumed]];
+    for (let i = 0; i < 2; i++) yield* tick2(w, wf); yield* until(over); yield* go(w, wf);
+    const log = fs.readFileSync(path.join(F, "auth.log"), "utf8").trim().split("\n"), at = log.findIndex((l) => l.includes("orchestration:operate"));
+    return [...eq("before", before, [2, "running", []]), ...eq("resumed", resumed, [id]), ...eq("signed in for it and out again", [log.filter((l) => l.includes("orchestration:operate")).length, log.some((l, i) => i > at && l.includes("session revoke") && l.endsWith(` sess-${at + 1}`))], [1, true]), ...eq("models", models(w).sort(), ["review 2: gemini-4-neon", "review 3: claude-opus-5-6", "review: gpt-6.3-astra"]), ...eq("signed", signers().sort(), ["Claude Opus 5.6", NEON])];
+  }), both(listed('"astra", "neon", "opus"', 2), (s) => s.replace("{ returns: Schema.String }, stillSo(pr));\n        if (gone !== \"\" && !(goesOn", "{ returns: Schema.String }, nth === 3 ? (globalThis as any).losesOnce(stillSo(pr)) : stillSo(pr));\n        if (gone !== \"\" && !(goesOn"))),
   test("both reviewers fail at the same time with one left: only one of them gets it", { threads: [SONNET] }, () => { const all = meet(2); return { review: (t: any) => /opus/.test(t.model.model) ? rev2([A]) : all(t, LIMIT), tell: FIXES }; }, Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w).sort(), ["review 2: gemini-4-neon", "review 3: claude-opus-5-6", "review: gpt-6.3-astra"]), ...eq("comments", comments().length, 1)];
   }), listed('"astra", "neon", "opus"', 2)),
@@ -2200,7 +2215,7 @@ const scenarios: any[] = [
     return [...eq("of", talk().length, 1), ...eq("last", talk()[0]?.split("\n").slice(2), [`Reviewed ${short(two)}: nothing left to fix.`])];
   })),
   test("one comment: a review that can't run says so there too, and then how it went", {}, () => ({ review: () => read().works ? rev2([]) : LIMIT }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* sleeps("review"); const back = later(31 * 60_000); yield* tick2(w, wf); yield* until(() => /stuck/.test(runsOf("t3rabbit-warning")[0]?.title ?? "")); yield* tick2(w, wf); const stuck = talk()[0]?.split("\n").slice(2); edit((s) => { s.works = true; }); back(); const b2 = later(100 * 60_000); yield* go(w, wf, 3); b2();
+    yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* sleeps("review"); const back = later(31 * 60_000); yield* tick2(w, wf); yield* until(() => /stuck/.test(runsOf("t3rabbit-warning")[0]?.title ?? "")); yield* tick2(w, wf); const stuck = talk()[0]?.split("\n").slice(2); yield* sleeps("review 2"); edit((s) => { s.works = true; }); back(); const b2 = later(100 * 60_000); yield* go(w, wf, 3); b2();
     return [...eq("stuck", stuck, [`${short(sha)}: The review can't run just now. It is tried again.`]), ...eq("then", talk()[0]?.split("\n").slice(2), [`Reviewed ${short(sha)}: nothing left to fix.`])];
   })),
   test("one comment: a finding that got no comment of its own links to the review, and stays when another is resolved", {}, () => ({ review: rev2([{ ...C, title: "Use [x] in Array<T>, not `y[0]`" }]), tell: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
