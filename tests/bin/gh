@@ -3,8 +3,8 @@
 const fs = require("fs"), cp = require("child_process"), path = require("path");
 const a = process.argv.slice(2), F = process.env.FAKE, S = path.join(F, "state.json"), L = path.join(F, "lock");
 /** GitHub's id for a PR, which stays when its repo is renamed. */
-const idOf = (p) => p.id ?? `PR ${s.prs.indexOf(p)}`;
-const idAt = (url) => { const p = s.prs.find((p) => p.url === url); return p ? idOf(p) : "PR gone"; };
+const idOf = (p) => p.id ?? `PR_${s.prs.indexOf(p)}`;
+const idAt = (url) => { const p = s.prs.find((p) => p.url === url); return p ? idOf(p) : "PR_gone"; };
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 for (let i = 0; i < 2000; i++) { try { fs.mkdirSync(L); break; } catch { nap(5); } }
 const s = JSON.parse(fs.readFileSync(S, "utf8"));
@@ -37,14 +37,14 @@ if (a.join(" ") === "api -i user") {
   fs.appendFileSync(path.join(F, "pr.log"), "pr now\n");
   // Someone pushes right after the last look.
   if (s.movesOn) { s.prs[0].sha = "f".repeat(40); delete s.movesOn; save(); }
-  const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a Repository");
+  const p = s.prs.find((p) => v.id ? idOf(p) === v.id : [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die(v.id ? "Could not resolve to a node" : "Could not resolve to a Repository");
   // An account whose company wants another sign-in.
   if (p.refused) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   // GitHub can't be reached. With a number, only after it told so many times more what a PR is.
   // Something changes right before this answer, after so many others.
   if (s.viewThen) { if (--s.viewThen.left < 0) { Object.assign(p, s.viewThen.pr); delete s.viewThen; } save(); }
   if (typeof s.viewDown === "number" && s.viewDown > 0) { s.viewDown--; if (s.viewDown === 0) s.viewDown = true; save(); } else if (s.viewDown) die("could not connect");
-  say({ repository: { pullRequest: { id: idOf(p), state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
+  const its = { id: idOf(p), url: `https://github.com/${p.movedTo ?? p.repo}/pull/${p.number}`, state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } }; say(v.id ? { node: its } : { repository: { pullRequest: its } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect"); if (s.locked) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("on IssueComment {") ? "one comment" : q.includes("issueComments") ? "own comments" : q.includes("user-review-requested") ? "requests" : q.includes("{ state url number") ? "one pr" : q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("before: $before") ? "older" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
@@ -66,9 +66,9 @@ if (a.join(" ") === "api -i user") {
     // The newest first, two to a page, as GitHub does it by when they changed.
     const all = (s.comments ?? []).filter((c) => c.by === undefined).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)), from = v.after ? +v.after : 0;
     say({ repository: { id: `R ${v.owner}/${v.name}` }, viewer: { id: s.account ?? "U1", login: "me", issueComments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map((c) => ({ id: c.id, body: c.body, createdAt: c.createdAt, updatedAt: c.updatedAt, lastEditedAt: c.edited ? c.updatedAt : null, pullRequest: c.isIssue ? null : { id: c.pr ?? idAt(c.url), url: c.url } })) } } });
-  } else if (q.includes("user-review-requested")) say({ viewer: { login: "me" }, search: { nodes: open.filter((p) => p.requests?.length && !p.isFar).map((p) => ({ url: p.url, timelineItems: { nodes: p.requests.map(({ id, at = "2026-01-01T00:00:00Z", of = "me" }) => ({ id, createdAt: at, requestedReviewer: { login: of } })) } })) } });
+  } else if (q.includes("user-review-requested")) say({ viewer: { login: "me" }, search: { nodes: open.filter((p) => p.requests?.length && !p.isFar).map((p) => ({ id: idOf(p), url: p.url, timelineItems: { nodes: p.requests.map(({ id, at = "2026-01-01T00:00:00Z", of = "me" }) => ({ id, createdAt: at, requestedReviewer: { login: of } })) } })) } });
   else if (q.includes("{ state url number")) {
-    const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a PullRequest"); if (s.viewDown) die("could not connect"); say({ repository: { pullRequest: { state: p.state, ...nodeOf(p) } } });
+    const p = s.prs.find((p) => idOf(p) === v.id); if (!p || p.gone) die("Could not resolve to a node"); if (s.viewDown) die("could not connect"); say({ node: { state: p.state, ...nodeOf(p) } });
   } else if (q === "{ viewer { login } }") say({ viewer: { login: "me" } });
   else if (q.includes("viewer { pullRequests")) say({ viewer: { pullRequests: list(open.filter(isMine)) } });
   else if (q.includes("repositories(privacy: PRIVATE")) say({ viewer: { repositories: { totalCount: s.privateRepos ?? 0 } } });
@@ -89,18 +89,18 @@ if (a.join(" ") === "api -i user") {
   } else if (q.includes("before: $before")) { say({ repository: { pullRequest: { reviewThreads: older(mine, +v.before) } } });
   } else if (q.includes("comments(first: 100, after")) {
     const from = v.after ? +v.after : 0, all = mine.talk ?? [];
-    say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: idOf(mine), comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) } } } });
+    say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, nameWithOwner: mine.movedTo ?? mine.repo, viewerPermission: mine.perm ?? "ADMIN", isPrivate: mine.private ?? true, pullRequest: { id: idOf(mine), comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) } } } });
   } else if (q.includes("addComment(")) {
     if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const p = s.prs.find((p) => idOf(p) === v.subject), c = id("IC"); (p.talk ??= []).push({ id: c, body: v.body, by: "me" }); (s.talked ??= []).push(v.body); save(); if (!after) say({ addComment: { commentEdge: { node: { id: c } } } });
   } else if (q.includes("updateIssueComment(")) {
     if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const c = s.prs.flatMap((p) => p.talk ?? []).find((c) => c.id === v.id); if (!c || (c.by ?? "me") !== "me") die("Could not resolve to a node with the global id"); c.body = v.body; c.edited = "me"; (s.talked ??= []).push(v.body); save(); if (!after) say({ updateIssueComment: { issueComment: { id: v.id } } });
   } else if (q.includes("drafts:")) {
-    const all = mine.reviews ?? []; say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: mine.url, reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, reviewThreads: { nodes: (mine.threads ?? []).slice(-100).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map(written) } })) } } } });
+    const all = mine.reviews ?? []; say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: idOf(mine), reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, reviewThreads: { nodes: (mine.threads ?? []).slice(-100).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map(written) } })) } } } });
   } else if (q.includes("reviewThreads(")) {
     const from = v.after ? +v.after : 0, all = mine.threads ?? [];
     say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) }, reviewThreads: { pageInfo: { hasNextPage: from + 3 < all.length, endCursor: String(from + 3) }, nodes: all.slice(from, from + 3).map((t) => ({ id: t.id, isResolved: t.resolved, viewerCanResolve: isMine(mine) || ["ADMIN", "MAINTAIN", "WRITE"].includes(mine.perm ?? "ADMIN"), path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map((c, i) => ({ id: `C ${t.id} ${i}`, ...written(c) })) } })) } } } });
   } else if (q.includes("addPullRequestReview(")) {
-    const p = s.prs.find((p) => p.url === v.pr); if (s.forbidden) refuse("Resource not accessible", "FORBIDDEN"); if (s.draftNow) { delete s.draftNow; (p.reviews ??= []).push({ id: "D", state: "PENDING", body: "my notes", url: "d" }); save(); } if (p.reviews?.some((r) => r.state === "PENDING")) refuse("User can only have one pending review per pull request");
+    const p = s.prs.find((p) => idOf(p) === v.pr); if (s.forbidden) refuse("Resource not accessible", "FORBIDDEN"); if (s.draftNow) { delete s.draftNow; (p.reviews ??= []).push({ id: "D", state: "PENDING", body: "my notes", url: "d" }); save(); } if (p.reviews?.some((r) => r.state === "PENDING")) refuse("User can only have one pending review per pull request");
     // One that is wrong is enough for none of it to be taken.
     if (v.threads.some((t) => s.noLines || !has(p, t.path, t.line) || (t.startLine !== undefined && (t.startLine >= t.line || !has(p, t.path, t.startLine))))) refuse("Line could not be resolved");
     const r = id("PRR"); (p.reviews ??= []).push({ id: r, state: "COMMENTED", body: v.body, url: `${p.url}#${r}`, commit: v.commit, createdAt: now() });
