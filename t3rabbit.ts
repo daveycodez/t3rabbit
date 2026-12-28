@@ -1932,10 +1932,12 @@ const checkOf = (state: string, says: string, link: string) => `${state}: ${says
 /**
  * Puts a check on a commit, and notes what it says there. All of them go through here. That a review can't run just now is no end yet.
  * Only one that ends something goes up where nothing may be posted any more, and none has a link to an old name, which may not
- * be for everyone. If what it says goes by how the PR was, as `read`, that must still be so.
+ * be for everyone. If what it says goes by how the PR was, as `read`, that must still be so. The same if it goes by what is
+ * known of the PR, as `isStill` tells: a newer review can have changed that while GitHub answered.
  */
-const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", says: string, its?: { readonly link: string; readonly read: PrNow }) {
+const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", says: string, its?: { readonly link: string; readonly read: PrNow }, isStill?: (state: State) => boolean) {
   const now = yield* prNow(pr.id);
+  if (isStill !== undefined && !Option.exists(yield* stateOf(pr.id).get, isStill)) return yield* Effect.fail(new Error("A newer review has said more by now."));
   if (now.repo === "" || (state !== "error" && whyOff(pr, now) !== "") || (its !== undefined && !isAsRead(its.read, now))) return yield* Effect.fail(new Error(NOT_AS_READ));
   const link = its?.link ?? pageOf({ ...pr, repo: now.repo });
   yield* gh(`repos/${now.repo}/statuses/${pr.sha}`, { state, context: NAME, description: says.slice(0, 140), target_url: link });
@@ -1950,8 +1952,8 @@ const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "er
 /** Where a PR is, by the name that its repo has now. */
 const pageOf = ({ repo, number }: Pick<Pr, "repo" | "number">) => `https://github.com/${repo}/pull/${number}`;
 /** Puts one up and returns whether it is there now. Nothing depends on it, so a failure is let go. */
-const showCheck = (pr: Pr, state: Parameters<typeof putCheck>[1], says: string, its?: Parameters<typeof putCheck>[3]) =>
-  pr.checks ? Effect.map(Effect.option(Effect.retry(putCheck(pr, state, says, its), { times: 2 })), Option.isSome) : Effect.succeed(false);
+const showCheck = (...[pr, ...rest]: Parameters<typeof putCheck>) =>
+  pr.checks ? Effect.map(Effect.option(Effect.retry(putCheck(pr, ...rest), { times: 2 })), Option.isSome) : Effect.succeed(false);
 /** When to try something again that GitHub didn't take. */
 const retryAt = (tries: number) => Date.now() + (tries < 3 ? 1 : 60) * MINUTE;
 /** Says on a commit that has no status why its review ended, if its check is pending. What was said first is why. */
@@ -1960,7 +1962,9 @@ const endCheck = Effect.fn(function* (pr: Pr, why: string) {
     note(pr.id, ({ pending = [], ...state }) => ({ ...state, pending: pending.map((one) => (one.sha === pr.sha ? { ...one, ...to(one) } : one)) }));
   const state = Option.getOrUndefined(yield* change((one) => (why === CANT_RUN ? {} : { why: one.why ?? why })));
   const its = state?.pending?.find(({ sha }) => sha === pr.sha);
-  if (its === undefined || (yield* showCheck(pr, "error", its.why ?? why))) return;
+  if (its === undefined) return;
+  const isStill = ({ pending = [] }: State) => pending.some((one) => one.sha === pr.sha && one.why === its.why);
+  if (yield* showCheck(pr, "error", its.why ?? why, undefined, isStill)) return;
   yield* change(({ tries }) => ({ tries: tries + 1, notBefore: retryAt(tries + 1) }));
 });
 
@@ -2144,7 +2148,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       // A review from before can have more in it than may be told now.
       const link = changed ? pageOf({ ...pr, repo: now.repo || pr.repo }) : status.link;
       const last = checkOf(check, says, link);
-      const show = (...[is, says, its]: [typeof check, string, Parameters<typeof putCheck>[3]?]) => showCheck({ ...pr, sha: status.sha }, is, says, its);
+      const show = (...[is, says, its]: [typeof check, string, Parameters<typeof putCheck>[3]?]) => showCheck({ ...pr, sha: status.sha }, is, says, its, ({ status }) => status !== undefined && isSame(status));
       const lacksCheck = Effect.fail(new Error("GitHub didn't take the check."));
       if (!isAllowed) {
         // Nothing is posted there any more. Only a check from before doesn't stay pending, and tells nothing of the review.
@@ -5746,7 +5750,7 @@ const stopReview = Effect.fn(function* (id: string, why: string) {
  * Takes back what still waits in the queue of a thread for a PR that is closed or has another address now. Each look does
  * this, as a device can be out of reach for a while, and then nobody can tell whether an agent is at it already.
  */
-const takeBack = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
+const takeBack = Effect.fn(function* (repoNow: ReadonlyMap<string, string>) {
   const waiting: Array<Listed> = [];
   for (let page: ReadonlyArray<Listed> | undefined; page === undefined || page.length === 500; waiting.push(...page)) {
     page = yield* runs({ workflow: MESSAGE, status: "waiting", limit: 500, before: page?.at(-1)?.id });
@@ -5757,7 +5761,7 @@ const takeBack = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     const state = Option.getOrUndefined(yield* stateOf(id).get);
     const isOpen = state !== undefined && state.closed === undefined;
     // Its title starts with the repo that its links go to. The state can still have the address from before.
-    if ((isOpen && message.title.startsWith(`${open.get(id)?.repo ?? repoOf(state.url)}#`)) || !(yield* isQueued(message))) continue;
+    if ((isOpen && message.title.startsWith(`${repoNow.get(id) ?? repoOf(state.url)}#`)) || !(yield* isQueued(message))) continue;
     const told = yield* Effect.option(messageOf(message));
     if (Option.isNone(told) || told.value?.isReport) continue;
     yield* cancel(message.id, isOpen ? MOVED : CLOSED);
@@ -5798,9 +5802,10 @@ const close = Effect.fn(function* (id: string, url: string, lost: boolean) {
   });
   if ((is === "open" || is === "unknown") && !lost) return is;
   // Someone may have asked since the watcher listed the open PRs. The next look then finds it by its id.
-  if ((is === "open" || is === "moved") && Option.exists(yield* stateOf(id).get, isAwaited)) return "open" as const;
+  const isWanted = (is === "open" || is === "moved") && Option.exists(yield* stateOf(id).get, isAwaited);
+  if (is === "open" && isWanted) return is;
   yield* end(id, why || CLOSED);
-  yield* refuseRest(id, why || NOT_FOUND);
+  if (!isWanted) yield* refuseRest(id, why || NOT_FOUND);
   return is;
 });
 /**
@@ -6090,6 +6095,8 @@ const look = Effect.fn(function* () {
 
   const states = new Map((yield* store.entries(PRS, State)).map(({ key, value }) => [key.slice(PRS.length), value]));
   const open = new Map(prs.map(({ pr }) => [pr.id, pr]));
+  /** The repo that each PR is in, as far as this look knows. One that isn't listed and has another name now has none here. */
+  const repoNow = new Map(prs.map(({ pr }) => [pr.id, pr.repo]));
   for (const [id, state] of states) {
     if (open.has(id)) {
       if (state.closed !== undefined) yield* note(id, ({ closed: _, ...rest }) => rest);
@@ -6104,6 +6111,7 @@ const look = Effect.fn(function* () {
       const isLost = state.isOthers === true && state.onlyAsked === undefined && !repos.has(repoOf(state.url));
       const isOver = isLost && !state.pending?.length;
       const is = yield* close(id, state.url, isOver);
+      if (is === "moved") repoNow.set(id, "");
       if (is === "gone" ? isLost : is === "open" && isOver) yield* forgetPr(id);
       // It can be open again by now, and someone have asked. The next look sees that, so nobody is left on one noted as closed.
       // If GitHub can't tell, what is known of it is kept for a while.
@@ -6112,7 +6120,7 @@ const look = Effect.fn(function* () {
     } else if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* forgetPr(id);
   }
 
-  yield* takeBack(open);
+  yield* takeBack(repoNow);
 
   /** Also while a review notes something of its own. */
   const change = (id: string, to: Partial<State>) => note(id, (last) => ({ ...last, ...to }));
