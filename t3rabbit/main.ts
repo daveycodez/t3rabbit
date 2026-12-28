@@ -3710,7 +3710,7 @@ const fitted = (parts: ReadonlyArray<string>, room: number) =>
   parts.join("").length <= room ? parts : parts.map((part) => cutTo(part, Math.max(0, Math.floor(room / parts.length) - CUT.length)));
 const fit = (parts: ReadonlyArray<string>, room: number) => fitted(parts, room).join("");
 /** Where a finding is, if its comment couldn't go there and so starts with that. It can be more than one line. */
-const ITS_PLACE = /^\*\*((?:(?!\n\n)[^])+)\*\*\n\n(?=\*\*(?:Major|Minor)(?: · Security)?: )/;
+const ITS_PLACE = /^\*\*((?:(?!\r?\n\r?\n)[^])+)\*\*\r?\n\r?\n(?=\*\*(?:Major|Minor)(?: · Security)?: )/;
 /**
  * An open comment in a list for its agent, with all it takes to fix it, reply to it and resolve it. `name` is what a
  * reminder says for it: only its place, title and link. That has nothing that was cut off here, as the user may have said
@@ -3720,15 +3720,17 @@ const forMessage = (comment: Comment, room: number) => {
   const replies = comment.replies.map(({ by, says }) => `\n\n  ${by === "reviewer" ? NAME : "You or the user"} replied: ${says.split(LINE).join("\n").replace(/\n(?=.)/g, "\n  ")}`);
   const link = `\n\n  [Its comment](${comment.url}), thread \`${comment.id}\`\n\n`;
   const parts = fitted([itemOf(comment), ...replies], room - link.length);
-  const shown = parts[0]!;
-  const start = itemOf({ where: comment.where, problem: "" });
-  let name = `- [Its comment](${comment.url})`;
-  if (shown.startsWith(start)) {
-    const says = shown.slice(start.length).replaceAll("\n  ", "\n").split(LINE).join("\n");
-    const [all = "", where = comment.where] = ITS_PLACE.exec(says) ?? [];
-    const title = titleOf(says.slice(all.length));
-    name = itemOf({ where, problem: title === "" || title === CUT ? `[Its comment](${comment.url})` : linked({ title, url: comment.url }) });
-  }
+  /** How much of the finding is shown, without the note that it is cut. */
+  const seen = parts[0] === itemOf(comment) ? parts[0].length : parts[0]!.length - CUT.length;
+  /** Where the first so many characters of the comment end in the list. */
+  const endOf = (length: number) => itemOf({ where: comment.where, problem: comment.problem.slice(0, length) }).length;
+  const [before = "", where] = ITS_PLACE.exec(comment.problem) ?? [];
+  const title = titleOf(comment.problem.slice(before.length));
+  const end = endOf(comment.problem.indexOf(title, before.length) + title.length);
+  const left = title.slice(0, Math.max(0, title.length - Math.max(0, end - seen)));
+  const named = left.trim() === "" ? `[Its comment](${comment.url})` : linked({ title: left === title ? title : `${left}${CUT}`, url: comment.url });
+  const isPlaceShown = seen >= endOf(where === undefined ? 0 : where.length + 2);
+  const name = isPlaceShown ? itemOf({ where: where ?? comment.where, problem: named }) : `- ${named}`;
   return { id: comment.id, item: `${parts.join("")}${link.trimEnd()}`, name };
 };
 /** Counts comments by how bad they are, with a link on the count if there is one. */
