@@ -4334,15 +4334,18 @@ const review = workflow(
         const since = before?.isOwn ? before.since : Date.now();
         yield* stuckOf(run.id).set({ since, why: `${label}: ${OWN_REVIEW}`, paused: false, isOwn: true });
         const isLong = Date.now() - since >= TROUBLE_WAIT;
-        let isNew = false;
         // Replies on a comment of long ago, with nothing known of any review since, have none.
-        const state = yield* setStatus(pr.id, (last) => {
-          isNew = pr.shows && last?.run === run.id && (last.why !== OWN_REVIEW || last.isLong !== isLong);
-          return isNew ? { ...last!, sha: pr.sha, is: "reviewing", why: OWN_REVIEW, isLong, endedBy: undefined } : last;
+        const isIts = (last: Status | undefined): last is Status => pr.shows && last?.run === run.id;
+        yield* setStatus(pr.id, (last) => (isIts(last) && last.why !== OWN_REVIEW ? { ...last, sha: pr.sha, is: "reviewing", why: OWN_REVIEW, isLong, endedBy: undefined } : last));
+        // That often changes nothing that it says, so what GitHub didn't take still waits for its next try.
+        const state = yield* note(pr.id, (state) => {
+          if (!isIts(state.status) || state.status.isLong === isLong) return state;
+          const { seen: _, ...status } = state.status;
+          return { ...state, status: { ...status, isLong } };
         });
-        // GitHub may not have taken it before. How often that was tried is noted with it, so it isn't set again.
-        const failed = Option.getOrUndefined(state)?.status?.failed;
-        if (isNew || (pr.shows && failed !== undefined && failed.notBefore <= Date.now())) yield* showStatus(pr, { isOn: true });
+        const status = Option.getOrUndefined(state)?.status;
+        // Without `seen`, it still has to get there.
+        if (isIts(status) && status.seen === undefined && (status.failed?.notBefore ?? 0) <= Date.now()) yield* showStatus(pr, { isOn: true });
         return null;
       });
       for (let round = 1; ; round++) {
