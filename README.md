@@ -226,7 +226,7 @@ reviewers: {
 
 - If several repos match, the last one counts, and only that. A repo that none matches, or that one with a `"!"` leaves out, as in `"!owner/repo": {}`, gets T3 Code's default model.
 - T3Rabbit takes the first ones that are set up in T3 Code and didn't write the PR. If there are too few, the one that wrote it helps out. `use` is 1 if you leave it out, and `Infinity` is all of them.
-- They all start at the same time, and none sees what the others find. You get one review and one message, with the names of all that took part. If two find the same problem, it is posted once, with both names.
+- They all start at the same time, and none sees what the others find. You get one review and one message, with the names of all that took part. If several find the same problem, it is posted once, with all their names and in the words of one that rates it worst. If they rate it the same, the security reviewer's words go first.
 - If one fails or is at its usage limit, the next one on the list takes its place right away. If none is left, you get what the others found. Only when none of them works does T3Rabbit wait and try again. See [Usage limits](#usage-limits) for when all are out of usage.
 - Models are named without a version: `"opus"` is the newest Opus you have.
 
