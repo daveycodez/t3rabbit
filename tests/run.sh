@@ -4,6 +4,7 @@
 #   tests/run.sh "a new PR"   those with this in their name
 # T3CODE is where the checkout is, by default beside this repo. PARTS is how many run at once,
 # by default half as many as the computer has cores, and 12 at most. Each keeps about one core busy.
+# SHARE=2/5 runs only the second of five shares of the tests, and lists them. GitHub runs each share on its own computer.
 cd "$(dirname "$0")" || exit 1
 T3CODE=$(cd "${T3CODE:-../../t3code}" 2>/dev/null && pwd) || { echo "No T3 Code checkout there. Set T3CODE to its folder."; exit 1; }
 ln -sfn "$T3CODE" .t3code
@@ -28,7 +29,8 @@ wait "$checking"
 if grep '^check' "$types/log"; then failed=1; else echo "types: ok"; fi
 # A part that ended early has not said how many passed, so what it did say is shown.
 for log in "$out"/log-*; do grep -q ' passed; ' "$log" || { failed=1; cat "$log"; }; done
+[ -n "$SHARE" ] && cat "$out"/log-* | grep '^ok '
 # All that is wrong with each, which can be several lines.
 cat "$out"/log-* | awk '/^FAIL/ { more = 1; print; next } more && /^      / { print; next } { more = 0 }'
-cat "$out"/log-* | awk '/ passed; / { passed += $1; ran += $3; all = $5 } END { print passed " of " ran " passed, of " all " in all"; exit !(ran > 0 && passed == ran && (only || ran == all)) }' only=$([ -n "$1" ] && echo 1) || failed=1
+cat "$out"/log-* | awk '/ passed; / { passed += $1; ran += $3; all = $5 } END { print passed " of " ran " passed, of " all " in " (share ? "share " share : "all"); exit !(ran > 0 && passed == ran && (only || ran == all)) }' only=$([ -n "$1" ] && echo 1) share="$SHARE" || failed=1
 exit ${failed:-0}

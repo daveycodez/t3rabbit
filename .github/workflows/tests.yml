@@ -16,33 +16,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
-    name: T3 Code, ${{ matrix.t3code }}
+  # Once for all shares, so that they all test the same T3 Code, also if it gets a commit meanwhile.
+  versions:
+    name: Find the versions of T3 Code
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.find.outputs.release }}
+      main: ${{ steps.find.outputs.main }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh release view --repo pingdotgg/t3code --json tagName --jq .tagName)
+          main=$(gh api repos/pingdotgg/t3code/commits/main --jq .sha)
+          printf '%s\n' "release=$release" "main=$main" | tee -a "$GITHUB_OUTPUT"
+  tests:
+    name: T3 Code, ${{ matrix.t3code }}, ${{ matrix.share }}
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         # What people have, and what they get next.
         t3code: [latest release, main]
+        # Each runs its share of the tests. If a run takes too long again, make it more shares, such as 1/6 to 6/6.
+        share: [1/5, 2/5, 3/5, 4/5, 5/5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: t3rabbit
           persist-credentials: false
-      - name: Find the version of T3 Code
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WHICH: ${{ matrix.t3code }}
-        run: |
-          ref=main
-          if [ "$WHICH" != main ]; then ref=$(gh release view --repo pingdotgg/t3code --json tagName --jq .tagName); fi
-          echo "ref=$ref" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: pingdotgg/t3code
-          ref: ${{ steps.version.outputs.ref }}
+          ref: ${{ matrix.t3code == 'main' && needs.versions.outputs.main || needs.versions.outputs.release }}
           path: t3code
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -55,3 +65,5 @@ jobs:
         working-directory: t3code
         run: pnpm install --frozen-lockfile --ignore-scripts --filter t3... --filter @t3tools/evals...
       - run: t3rabbit/tests/run.sh
+        env:
+          SHARE: ${{ matrix.share }}

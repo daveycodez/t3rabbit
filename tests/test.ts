@@ -3602,7 +3602,9 @@ scenarios.push(
 let first = "";
 
 const [at, of] = SHARD.split("/").map(Number); const CLAIMS = process.env.CLAIMS, TIMES = path.join(D, "times.json"), took: Record<string, number> = fs.existsSync(TIMES) ? JSON.parse(fs.readFileSync(TIMES, "utf8")) : {};
-const mine = CLAIMS ? scenarios.map((s, i) => ({ s, i })).sort((a, b) => (took[b.s.name] ?? 1e9) - (took[a.s.name] ?? 1e9) || a.i - b.i) as any[] : scenarios.filter((s, i) => process.env.ONLY ? s.name.includes(process.env.ONLY) : i % of! === at);
+// Every so many, as tests that take long are often beside each other.
+const [share, shares] = (process.env.SHARE || "1/1").split("/").map(Number), here = scenarios.filter((_, i) => i % shares! === share! - 1);
+const mine = CLAIMS ? here.map((s, i) => ({ s, i })).sort((a, b) => (took[b.s.name] ?? 1e9) - (took[a.s.name] ?? 1e9) || a.i - b.i) as any[] : here.filter((s, i) => process.env.ONLY ? s.name.includes(process.env.ONLY) : i % of! === at);
 const claim = (i: number) => { try { fs.mkdirSync(path.join(CLAIMS!, String(i))); return true; } catch { return false; } }; let ran = 0;
 let bad = 0, changed = 0;
 usual = (await Effect.runPromise(tools({}))).port;
@@ -3617,5 +3619,5 @@ for (const one of mine) {
   if (s.change) fs.rmSync(folder, { recursive: true });
   console.log(problems.length === 0 ? `ok    ${s.name}` : `FAIL  ${problems.join("\n      ")}`);
 }
-console.log(`${ran - bad} of ${ran} passed; ${scenarios.length} in all`);
+console.log(`${ran - bad} of ${ran} passed; ${here.length} in all`);
 process.exit(bad > 0 ? 1 : 0);
