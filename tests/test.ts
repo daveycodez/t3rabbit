@@ -184,6 +184,15 @@ const settings = () => {
   const own = Object.fromEntries([...providers, ...refreshed].map((one: any) => [one.providerInstanceId, { driver: one.driverKind, enabled: true }]));
   return { defaultModelSelection: defaultModel === null ? null : { instanceId: on, model: defaultModel }, fallbackModelSelection: fallbackModel, providerInstances: { ...own, ...instances }, projectSettingsOverrides: Object.fromEntries(all) };
 };
+/** Where T3 Code has "No project" in this test, and whether that and its folder are there. */
+const homeAt = () => path.join(t3Folder, "scratch"), hasHome = (at = homeAt()) => fs.existsSync(at) && (read().projects ?? [HOME_PROJECT, APP]).some((one: any) => one.workspaceRoot === at);
+/** What T3 Code does once someone picks "No project", or why it can't. */
+const makeHome = () => {
+  if (read().pushesMeanwhile) { edit((s) => { delete s.pushesMeanwhile; }); push(); }
+  const { cantMakeHome } = read(); if (cantMakeHome !== undefined) return { _tag: "Failure", cause: [cantMakeHome] };
+  fs.mkdirSync(homeAt(), { recursive: true }); if (!hasHome()) edit((s) => { s.projects = [...(s.projects ?? [APP]), { ...HOME_PROJECT, workspaceRoot: homeAt() }]; });
+  return { _tag: "Success", value: { projectId: HOME_PROJECT.id } };
+};
 /** T3 Code's workflows in this test, and the runs that T3Rabbit had it resume. */
 let engine: any; const resumed: string[] = [];
 const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise(async () => {
@@ -221,7 +230,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   }); });
   // The app's own connection, which refuses the sign-in for the tools.
   const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed && !read().appDrops });
-  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
+  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); if (m.tag === "projects.ensureScratch" && read().homeHangs) return void socket.on("close", () => edit((s) => { s.homeClosed = true; })); if (m.tag === "projects.ensureScratch") return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: makeHome() })); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
   return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); } };
@@ -263,6 +272,7 @@ const reset = (o: any = {}) => {
   const { pr: its, ...rest } = o;
   fs.writeFileSync(S, JSON.stringify({ defaultModel: "claude-sonnet-5-6", threads: [thread()], prs: [{ url, number: 7, title: "Add it", repo: "me/app", sha, state: "OPEN", ...its }], ...rest }));
   answersAt(usual); lastPush = "";
+  if (!rest.isFresh) fs.mkdirSync(homeAt(), { recursive: true });
   fs.mkdirSync(path.join(process.env.HOME!, ".codex")); fs.writeFileSync(path.join(process.env.HOME!, ".codex/auth.json"), "made up");
   // Where T3 Code has its database. What T3Rabbit looks up there are the steps of the engine under test.
   fs.symlinkSync(process.env.STEPS_DB!, path.join(t3Folder, "userdata/statev2.sqlite"));
@@ -330,7 +340,7 @@ const going = () => sql(`SELECT r.run_id AS id, r.workflow, r.status, r.detail F
   return `its ${workflow} is ${status}${detail ? `: ${detail}` : ""}, after ${steps.join("; ")}`.replace(/\s+/g, " ").slice(0, 15_000);
 });
 const test = (name: string, setup: any, answers: () => Record<string, any>, check: any, change?: (source: string) => string) => {
-  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => stepOf(t) === "tell" ? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(Effect.suspend(() => { engine = wf; resumed.length = 0; return check(w, wf); }), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
+  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => t.thread === undefined && !hasHome(t.project) ? `No project is registered at ${t.project}.` : stepOf(t) === "tell" ? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(Effect.suspend(() => { engine = wf; resumed.length = 0; return check(w, wf); }), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
 };
 const MOVED = path.join(F, "data/Acme T3");
 /** Has T3 Code keep its data in `folder`, started with this T3CODE_HOME and these arguments. Nothing answers in the old ~/.t3. */
@@ -551,6 +561,15 @@ const computers = () => {
     const q = (v: string) => `'${v.replaceAll("'", "''")}'`;
     sql(`DELETE FROM workflow_store; ${(kept[name] ?? []).map((r) => `INSERT INTO workflow_store (key, value_json, updated_at) VALUES (${q(r.key)}, ${q(r.v)}, ${q(r.at)});`).join(" ")}`); now = name;
   };
+};
+/** T3 Code as it is before anyone has used it, but for the thread that has the PR. */
+const FRESH = { isFresh: true, projects: [] }, NO_HOME = "T3 Code has no \"No project\", which reviewers run in.";
+/** T3 Code gets only a second to make "No project". */
+const SOON = (code: string) => code.replace(/(const lacksHome = [\s\S]*?)"30 seconds"/, '$1"1 second"');
+/** How often T3Rabbit signed in to have "No project" made, and how often it signed out of such a one. */
+const homeSignIns = () => {
+  const log = fs.existsSync(path.join(F, "auth.log")) ? fs.readFileSync(path.join(F, "auth.log"), "utf8").trim().split("\n") : [], ids = log.flatMap((line, i) => (line.includes("t3rabbit setup") ? [`sess-${i + 1}`] : []));
+  return [ids.length, ids.filter((id) => log.some((line) => line.includes("revoke") && line.endsWith(id))).length];
 };
 const warnings = () => runsOf("t3rabbit-warning").map((r: any) => `${r.status}: ${r.title}`);
 /** Looks until nothing but warnings is left. */
@@ -2076,6 +2095,43 @@ const scenarios: any[] = [
   ...[{ gone: ["gh"] }, { gh: "signed out" }].map((lacks) => test(`setup: ${"gone" in lacks ? "gh isn't installed" : "gh isn't signed in"}: it says what signing in allows, and how to allow less`, lacks, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return [...has("allows", details(), "Signing in with the browser lets `gh`, and every agent that uses it, read and change all your private repos."), ...has("less", details(), "To allow less, make a fine-grained token at https://github.com/settings/personal-access-tokens")];
   }), GONE)),
+  // ---- A T3 Code where nobody has used "No project" yet
+  test("setup: T3 Code is new and its folder is empty: it gets \"No project\", and the first review works", FRESH, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    const before = hasHome(); yield* sees(w, wf); const then = [hasHome(), read().projects.length, warnings(), welcomes().length], signIns = homeSignIns(); push(); yield* go(w, wf, 2);
+    return [...eq("before", before, false), ...eq("then", then, [true, 1, [], 1]), ...eq("signed in and out", signIns, [1, 1]), ...eq("reviewed in", said2(w, "review").map((t: any) => t.project), [homeAt()]), ...eq("comments", comments().length, 1), ...eq("only made once", [read().projects.length, homeSignIns()], [1, [1, 1]])];
+  })),
+  ...([["the project", () => edit((s) => { s.projects = []; })], ["its folder", () => fs.rmSync(homeAt(), { recursive: true })]] as const).map(([what, goes]) => test(`only ${what} of "No project" is there no more, once T3Rabbit is on: the next review has it made again`, {}, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const on2 = [welcomes().length, homeSignIns()]; goes(); const gone = hasHome(); push(); yield* go(w, wf, 2); return [...eq("on", on2, [1, [0, 0]]), ...eq("gone", gone, false), ...eq("there", [hasHome(), warnings()], [true, []]), ...eq("comments", comments().length, 1)];
+  }))),
+  test("\"No project\" is gone when a PR without a thread gets one: it is made again first", { threads: [] }, () => ({ review: () => { edit((s) => { s.projects = [APP].map((one) => ({ ...one, repositoryIdentity: undefined })); }); return rev2([A]); }, remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* opens(w, wf); return [...eq("opened in", opened().map((one) => one.project), [homeAt()]), ...eq("there", hasHome(), true), ...eq("warned", warnings().filter((one) => one.includes(NO_HOME)), [])];
+  })),
+  ...([
+    ["refuses to", { _tag: "Fail", error: { _tag: "OrchestrationDispatchCommandError", message: "Threads without a project are off because the T3 home is inside a Git repository. Then restart T3 Code." } }, "T3 Code can't make it: Threads without a project are off because the T3 home is inside a Git repository. Then restart T3 Code."],
+    ["doesn't know how to", { _tag: "Die", defect: "Unknown request tag: projects.ensureScratch" }, "In T3 Code, start a new thread and choose \"No project\" for it."],
+  ] as const).map(([what, cantMakeHome, says]) => test(`setup: T3 Code ${what} make "No project": it asks for that before any review fails, and is on once it is there`, { ...FRESH, cantMakeHome }, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const first1 = [warnings(), welcomes().length, runsOf().length], text = details(); yield* sees(w, wf); const second = warnings();
+    // Someone sees to it in T3 Code.
+    edit((s) => { delete s.cantMakeHome; }); makeHome(); const signIns = homeSignIns(); yield* sees(w, wf); const then = [warnings(), welcomes().length, homeSignIns()]; push(); yield* go(w, wf, 2);
+    return [...eq("at first", first1, [[`waiting: ${NO_HOME}`], 0, 0]), ...has("what to do", text, says), ...eq("asked once", second, [`waiting: ${NO_HOME}`]), ...eq("then", then, [[`cancelled: ${NO_HOME}`], 1, signIns]), ...eq("signed out", signIns[0], signIns[1]), ...eq("comments", comments().length, 1)];
+  }))),
+  test("a review can't have \"No project\" made: nobody is asked to review, GitHub gets no path, and it goes on once that works", { cantMakeHome: { _tag: "Fail", error: { message: "It can't be made in /Users/me/.t3." } } }, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); edit((s) => { s.projects = [APP]; }); push(); yield* tick2(w, wf); yield* sleeps("review"); const first1 = [turns(w), warnings()], text = details(), onGitHub = JSON.stringify([read().statuses, pr().comments]);
+    edit((s) => { delete s.cantMakeHome; }); const back = later(6 * 60_000); yield* until(() => comments().length > 0); back(); yield* sees(w, wf);
+    return [...eq("at first", first1, [[], [`waiting: ${NO_HOME}`]]), ...has("why", text, "T3 Code can't make it: It can't be made in /Users/me/.t3."), ...eq("path on GitHub", onGitHub.includes("/Users/"), false), ...eq("comments", comments().length, 1), ...eq("then", warnings(), [`cancelled: ${NO_HOME}`])];
+  })),
+  test("a push comes while \"No project\" is made for a new thread: no thread is opened for the commit before", { threads: [] }, () => ({ review: [() => { edit((s) => { s.projects = [{ ...APP, repositoryIdentity: undefined }]; s.pushesMeanwhile = true; }); return rev2([A]); }, rev2([], E1("fixed"))], remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* opens(w, wf); return [...eq("pushed", [hasHome(), read().pushesMeanwhile, said2(w, "review").length], [true, undefined, 2]), ...eq("told of the old commit", opened().filter(({ text }) => text.includes("Wrong value")).length, 0)];
+  })),
+  test("setup: T3 Code never answers that \"No project\" is made: it closes the connection, signs out and asks for it", { ...FRESH, homeHangs: true }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const text = details(); yield* until(() => read().homeClosed); return [...eq("warned", warnings(), [`waiting: ${NO_HOME}`]), ...has("why", text, "T3Rabbit couldn't make it: It took too long to answer."), ...eq("closed", read().homeClosed, true), ...eq("signed in and out", homeSignIns(), [1, 1])];
+  }), SOON),
+  ...["it still counts, and ends after", "T3 Code has another address by then: nothing is sent there, and it ends", "the run is cancelled meanwhile: it ends too"].map((how) => test(`setup: the sign-in to have "No project" made takes longer than T3 Code gets to answer: ${how}`, FRESH, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    const hold = path.join(F, "hold-sign-in"); fs.writeFileSync(hold, ""); const { runId } = yield* wf.start("t3rabbit-watch", { scheduledAt: new Date(Date.now()).toISOString() }, { idempotencyKey: `t${++k}` });
+    yield* until(() => homeSignIns()[0] === 1); if (how.includes("address")) answersAt(usual, t3Folder, process.pid, { origin: "http://127.0.0.1:1" }); const cancels = how.includes("cancelled") ? yield* Effect.forkChild(wf.cancel(runId)) : undefined;
+    yield* Effect.sleep(1500); const during = homeSignIns(); fs.rmSync(hold); yield* w.reaches(wf, runId, ...ENDS); yield* until(() => homeSignIns()[1] === 1 && (cancels === undefined || cancels.pollUnsafe() !== undefined));
+    return [...eq("during", during, [1, 0]), ...eq("signed in and out", homeSignIns(), [1, 1]), ...eq("made", hasHome(), how.includes("counts"))];
+  }), SOON)),
   test("setup: several things are missing: the first run asks for each", { gone: ["gh"], defaultModel: null }, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* sees(w, wf); return eq("warned", warnings().sort(), [`waiting: ${NEED_DEFAULT}`, `waiting: ${NEED_GH}`]); }), GONE),
   test("setup: PRs for the reviewer that can only read are left alone and counted too", { ...THEIRS, can: { octocat: "read" } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return eq("on", welcomes(), [["waiting", read().prs.length]]);
@@ -3273,7 +3329,7 @@ const scenarios: any[] = [
   // ---- What T3Rabbit uses of T3 Code's inside, once that is another. Nothing is deleted if there is any doubt.
   world("T3 Code still has all that T3Rabbit uses of its inside", none, Effect.fn(function* () {
     yield* Effect.void; const state = Effect.runSync(makePersistedServerRuntimeState({ config: {} as any, port: 1 })), source = fs.readFileSync(CODE, "utf8");
-    return [...eq("server-runtime.json", [state.version, state.pid, state.origin], [1, process.pid, "http://127.0.0.1:1"]), ...has("connection", source, `const T3_PROTOCOL = ${ORCHESTRATION_PROTOCOL_VERSION};`), ...eq("settings", WS_METHODS.serverGetSettings, "server.getSettings"),
+    return [...eq("server-runtime.json", [state.version, state.pid, state.origin], [1, process.pid, "http://127.0.0.1:1"]), ...has("connection", source, `const T3_PROTOCOL = ${ORCHESTRATION_PROTOCOL_VERSION};`), ...eq("settings", WS_METHODS.serverGetSettings, "server.getSettings"), ...eq("No project", WS_METHODS.projectsEnsureScratch, "projects.ensureScratch"),
       ...eq("a thread", ["threadId", "status", "pendingRequestCount", "pendingBackgroundTasks", "updatedAt"].filter((one) => !(one in OrchestratorMcpThreadDetail.fields)), []), ...eq("this computer", "environmentId" in OrchestratorMcpEnvironmentLinksResult.fields, true)];
   })),
   // With each state that T3 Code has for these. Those that aren't over keep the thread.

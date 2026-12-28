@@ -49,6 +49,8 @@ If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3
 
 Within two minutes, T3 Code asks you for whatever is missing and says what to do, under **Needs you** in Workflows. Each of these questions goes away by itself once that is fixed. When all is there, it says once that T3Rabbit is on, and how many open PRs it leaves alone. If GitHub is just down, you only hear of it after 30 minutes.
 
+Reviewers run in T3 Code's "No project". If you never used that, T3Rabbit has T3 Code make it. T3 Code can't if its folder is inside a Git repo, and then you are told what to do.
+
 ### Update
 
 Replace the `t3rabbit` folder, and leave `t3rabbit.ts` as it is. Your settings stay, and T3 Code loads the new code without a restart. A new setting has its default until you set it.
@@ -318,7 +320,7 @@ GitHub runs them on every PR, and once a day against T3 Code's latest release an
 
 T3 Code has no way yet for a workflow to delete the threads it made, or to take back a message that still waits. For those two, T3Rabbit [uses parts of T3 Code](https://github.com/daveycodez/t3rabbit/issues/12) that can change with any update. If they aren't as it knows them, it leaves old threads and messages where they are, and that stops no review.
 
-Reviews themselves use one such part: T3Rabbit reads T3 Code's settings the way its app does, to see which models are off and which is the default. If an update changes that, reviews wait until it works again, and T3 Code shows a warning.
+Reviews themselves use one such part: T3Rabbit reads T3 Code's settings the way its app does, to see which models are off and which is the default. If an update changes that, reviews wait until it works again, and T3 Code shows a warning. T3Rabbit has "No project" made in the same way. If that no longer works, T3 Code asks you to pick "No project" for a new thread, which makes it too.
 
 ## License
 
