@@ -188,6 +188,7 @@ const settings = () => {
 const homeAt = () => path.join(t3Folder, "scratch"), hasHome = (at = homeAt()) => fs.existsSync(at) && (read().projects ?? [HOME_PROJECT, APP]).some((one: any) => one.workspaceRoot === at);
 /** What T3 Code does once someone picks "No project", or why it can't. */
 const makeHome = () => {
+  if (read().pushesMeanwhile) { edit((s) => { delete s.pushesMeanwhile; }); push(); }
   const { cantMakeHome } = read(); if (cantMakeHome !== undefined) return { _tag: "Failure", cause: [cantMakeHome] };
   fs.mkdirSync(homeAt(), { recursive: true }); if (!hasHome()) edit((s) => { s.projects = [...(s.projects ?? [APP]), { ...HOME_PROJECT, workspaceRoot: homeAt() }]; });
   return { _tag: "Success", value: { projectId: HOME_PROJECT.id } };
@@ -229,7 +230,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   }); });
   // The app's own connection, which refuses the sign-in for the tools.
   const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed && !read().appDrops });
-  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); if (m.tag === "projects.ensureScratch") return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: makeHome() })); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
+  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); if (m.tag === "projects.ensureScratch" && read().homeHangs) return void socket.on("close", () => edit((s) => { s.homeClosed = true; })); if (m.tag === "projects.ensureScratch") return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: makeHome() })); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
   return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); } };
@@ -548,6 +549,8 @@ const computers = () => {
 };
 /** T3 Code as it is before anyone has used it, but for the thread that has the PR. */
 const FRESH = { isFresh: true, projects: [] }, NO_HOME = "T3 Code has no \"No project\", which reviewers run in.";
+/** T3 Code gets only a second to make "No project". */
+const SOON = (code: string) => code.replace(/(const lacksHome = [\s\S]*?)"30 seconds"/, '$1"1 second"');
 /** How often T3Rabbit signed in to have "No project" made, and how often it signed out of such a one. */
 const homeSignIns = () => {
   const log = fs.existsSync(path.join(F, "auth.log")) ? fs.readFileSync(path.join(F, "auth.log"), "utf8").trim().split("\n") : [], ids = log.flatMap((line, i) => (line.includes("t3rabbit setup") ? [`sess-${i + 1}`] : []));
@@ -2035,6 +2038,18 @@ const scenarios: any[] = [
     edit((s) => { delete s.cantMakeHome; }); const back = later(6 * 60_000); yield* until(() => comments().length > 0); back(); yield* sees(w, wf);
     return [...eq("at first", first1, [[], [`waiting: ${NO_HOME}`]]), ...has("why", text, "T3 Code can't make it: It can't be made in /Users/me/.t3."), ...eq("path on GitHub", onGitHub.includes("/Users/"), false), ...eq("comments", comments().length, 1), ...eq("then", warnings(), [`cancelled: ${NO_HOME}`])];
   })),
+  test("a push comes while \"No project\" is made for a new thread: no thread is opened for the commit before", { threads: [] }, () => ({ review: [() => { edit((s) => { s.projects = [{ ...APP, repositoryIdentity: undefined }]; s.pushesMeanwhile = true; }); return rev2([A]); }, rev2([], E1("fixed"))], remind: { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
+    yield* opens(w, wf); return [...eq("pushed", [hasHome(), read().pushesMeanwhile, said2(w, "review").length], [true, undefined, 2]), ...eq("told of the old commit", opened().filter(({ text }) => text.includes("Wrong value")).length, 0)];
+  })),
+  test("setup: T3 Code never answers that \"No project\" is made: it closes the connection, signs out and asks for it", { ...FRESH, homeHangs: true }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* sees(w, wf); const text = details(); yield* until(() => read().homeClosed); return [...eq("warned", warnings(), [`waiting: ${NO_HOME}`]), ...has("why", text, "T3Rabbit couldn't make it: It took too long to answer."), ...eq("closed", read().homeClosed, true), ...eq("signed in and out", homeSignIns(), [1, 1])];
+  }), SOON),
+  ...["it still counts, and ends after", "T3 Code has another address by then: nothing is sent there, and it ends", "the run is cancelled meanwhile: it ends too"].map((how) => test(`setup: the sign-in to have "No project" made takes longer than T3 Code gets to answer: ${how}`, FRESH, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    const hold = path.join(F, "hold-sign-in"); fs.writeFileSync(hold, ""); const { runId } = yield* wf.start("t3rabbit-watch", { scheduledAt: new Date(Date.now()).toISOString() }, { idempotencyKey: `t${++k}` });
+    yield* until(() => homeSignIns()[0] === 1); if (how.includes("address")) answersAt(usual, t3Folder, process.pid, { origin: "http://127.0.0.1:1" }); const cancels = how.includes("cancelled") ? yield* Effect.forkChild(wf.cancel(runId)) : undefined;
+    yield* Effect.sleep(1500); const during = homeSignIns(); fs.rmSync(hold); yield* w.reaches(wf, runId, ...ENDS); yield* until(() => homeSignIns()[1] === 1 && (cancels === undefined || cancels.pollUnsafe() !== undefined));
+    return [...eq("during", during, [1, 0]), ...eq("signed in and out", homeSignIns(), [1, 1]), ...eq("made", hasHome(), how.includes("counts"))];
+  }), SOON)),
   test("setup: several things are missing: the first run asks for each", { gone: ["gh"], defaultModel: null }, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* sees(w, wf); return eq("warned", warnings().sort(), [`waiting: ${NEED_DEFAULT}`, `waiting: ${NEED_GH}`]); }), GONE),
   test("setup: PRs for the reviewer that can only read are left alone and counted too", { ...THEIRS, can: { octocat: "read" } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* sees(w, wf); return eq("on", welcomes(), [["waiting", read().prs.length]]);

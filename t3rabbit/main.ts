@@ -630,7 +630,7 @@ const sh = (command: string, args: ReadonlyArray<string>, minutes = 1, input = "
   });
 const shJson = (command: string, args: ReadonlyArray<string>, minutes?: number, input?: string) =>
   Effect.map(sh(command, args, minutes, input), (out) => JSON.parse(out));
-const disk = <A>(work: () => Promise<A>) =>
+const disk = <A>(work: (signal: AbortSignal) => Promise<A>) =>
   Effect.tryPromise({ try: work, catch: (error) => error as Error });
 /** Asks a database one thing, in a thread of its own. T3 Code would stand still until the answer otherwise. */
 const READER = `
@@ -2340,10 +2340,10 @@ const withTools = Effect.fn(function* <A>(use: (call: Tools) => Promise<A>, at?:
 });
 
 const NOT_LET_IN = "T3 Code refused the connection.";
-/** Asks T3 Code something over the connection that its app uses, for what its tools don't have. */
+/** Asks T3 Code something over the connection that its app uses, for what its tools don't have. Once nobody waits for the answer, it closes that. */
 const askApp = (origin: string, token: string, tag: string, payload: object) =>
   disk(
-    () =>
+    (signal) =>
       new Promise<any>((resolve, reject) => {
         const socket = new (WebSocket as any)(
           `${origin.replace(/^http/, "ws")}/ws?orchestrationProtocol=${T3_PROTOCOL}`,
@@ -2351,16 +2351,19 @@ const askApp = (origin: string, token: string, tag: string, payload: object) =>
         );
         const end = (error: Error | null, value?: unknown) => {
           clearTimeout(timer);
+          // One that isn't open yet would still send what it was opened for.
+          socket.onopen = socket.onerror = socket.onclose = socket.onmessage = null;
           socket.close();
           if (error) reject(error);
           else resolve(value);
         };
         const timer = setTimeout(() => end(new Error("T3 Code didn't answer.")), 2 * MINUTE);
+        signal.addEventListener("abort", () => end(new Error("stopped")));
         socket.onopen = () => socket.send(JSON.stringify({ _tag: "Request", id: "0", tag, payload, headers: [] }));
         socket.onerror = () => {
           // That doesn't say why, so this asks whether it is the sign-in.
           socket.onclose = null;
-          fetch(`${origin}/api/auth/session`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20_000) })
+          fetch(`${origin}/api/auth/session`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) })
             .then((response) => response.json())
             .then(
               ({ authenticated }: any) => end(new Error(authenticated === false ? NOT_LET_IN : "T3 Code dropped the connection.")),
@@ -2639,9 +2642,10 @@ const openThread = Effect.fn(function* (pr: Pick<Pr, "id" | "url" | "repo" | "sh
   // By itself, T3 Code takes another model for one that is hidden or at its limit, which can be on a provider that is off.
   const [model] = isFree ? [] : defaultsOf(project ?? home);
   const named = model === undefined ? [] : ["--provider", model.instanceId, "--model", model.model, ...model.options.flatMap(({ id, value }) => ["--option", `${id}=${value}`])];
+  // This can take a while, so the PR is looked at after it.
+  if (project === undefined) yield* needHome(runId, "t3rabbit-watch");
   const now = yield* prNow(pr.id);
   if (!isReport && (!now.open || now.sha !== pr.sha || now.repo !== pr.repo)) return null;
-  if (project === undefined) yield* needHome(runId, "t3rabbit-watch");
   const where = project === undefined ? ["--local"] : ["--worktree", `origin/${now.base}`];
   const { threadId } = yield* shJson("t3", [
     "thread", "start", "--json", "--base-dir", T3_HOME, "--title", title, ...named, ...where, project?.id ?? homeAt, message,
@@ -2930,10 +2934,17 @@ const lacksHome = Effect.fn(function* (runId: string, name: "t3rabbit" | "t3rabb
   if (home !== undefined && (yield* Effect.orElseSucceed(disk(async () => (await stat(home.workspaceRoot)).isDirectory()), () => false))) return [];
   const make = Effect.gen(function* () {
     const origin = yield* surelyOwnOrigin(runId, name);
-    const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "t3rabbit setup"]);
-    yield* Effect.ensuring(askApp(origin, token, "projects.ensureScratch", {}), signOut(sessionId));
+    // This sign-in may change things, so it ends however this does, also if this is stopped while T3 Code still makes it.
+    return yield* Effect.acquireUseRelease(
+      signIn("1m", ["--scope", "orchestration:operate", "--label", "t3rabbit setup"]),
+      Effect.fn(function* ({ token }) {
+        if ((yield* surelyOwnOrigin(runId, name)) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed."));
+        return yield* Effect.timeoutOption(askApp(origin, token, "projects.ensureScratch", {}), "30 seconds");
+      }),
+      ({ sessionId }) => signOut(sessionId),
+    );
   });
-  const why = yield* Effect.match(Effect.timeoutOption(make, "30 seconds"), {
+  const why = yield* Effect.match(make, {
     onSuccess: (made) => (Option.isSome(made) ? null : TOO_SLOW),
     onFailure: ({ message }) => message,
   });
