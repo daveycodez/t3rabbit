@@ -3964,16 +3964,14 @@ const review = workflow(
         yield* disk(() => rm(privateFolder(end.id), { recursive: true, force: true }));
         yield* Effect.ignore(git(repoFolder(pr.repo), ["worktree", "prune"]));
         const isDone = end.outcome === "completed" || end.reason === LATER;
-        // T3 Code can get to this only after the next review has started, and then how the PR stands is up to that one.
-        const isLast = Effect.map(runs({ workflow: "t3rabbit", keyPrefix: `${pr.id}@`, limit: 1 }), ([last]) => last === undefined || last.id === end.id);
         // It never got to say how it went. One of a commit that is replaced says so on that one.
         // One that only reads what a thread said has no check, and the commit may have one of a review before it.
-        if (!isDone && (pr.shows || pr.of !== "replies") && (yield* isLast)) yield* showEnd(pr, whyEnded(end), end.id);
+        if (!isDone && (pr.shows || pr.of !== "replies")) yield* showEnd(pr, whyEnded(end), end.id);
         // After that, as who asked on the PR isn't told again what its comment says.
         yield* endAsks(pr, end);
         // GitHub could tell all along.
         if (end.outcome === "completed" && pr.reviewer === "full") yield* note(pr.id, ({ unsure: _, ...state }) => state);
-        if (isDone || !(yield* isLast)) return;
+        if (isDone) return;
         // The PR may come back to this commit, or be opened again. If something changed, the next look starts another one.
         // A security review whose result is noted already doesn't come back by itself, so the commit gets a whole one then.
         if ([REPLACED, CLOSED, MOVED, CHANGED, NOT_TRUSTED].includes(end.reason ?? "")) {
@@ -5052,12 +5050,14 @@ const tellThread = workflow(
      */
     const isStill = (name: string) =>
       step(name, { returns: Schema.Boolean }, Effect.map(prNow(id), ({ open, sha, repo }) => open && sha === told.sha && repo === told.repo));
-    if (!told.isReport && !(yield* isStill("still so?"))) {
+    const hasMovedOn = Effect.fn(function* (name: string) {
+      if (told.isReport || (yield* isStill(name))) return false;
       if (told.ifClosed !== undefined) {
-        yield* step("report it if it is closed", { returns: Schema.Void }, Effect.flatMap(prNow(id), ({ open, repo }) => (open && repo === told.repo ? Effect.void : reportClosed(told))));
+        yield* step(`${name} Report it if it is closed`, { returns: Schema.Void }, Effect.flatMap(prNow(id), ({ open, repo }) => (open && repo === told.repo ? Effect.void : reportClosed(told))));
       }
-      return yield* skip("The PR has moved on.");
-    }
+      return true;
+    });
+    if (yield* hasMovedOn("still so?")) return yield* skip("The PR has moved on.");
     yield* step(
       "take back older ones",
       { returns: Schema.Void },
@@ -5115,6 +5115,8 @@ const tellThread = workflow(
       if (read.value === null) return yield* skip("You stopped the agent.");
       says = read.value;
     } else {
+      // What came before this can take a while, as a device may be slow to answer.
+      if (yield* hasMovedOn("still so by now?")) return yield* skip("The PR has moved on.");
       const sent = yield* agent.try("tell", { thread: to, brief: message });
       if (told.isNews) return yield* skip("Told.");
       if (sent.outcome === "failed") {
@@ -5161,6 +5163,7 @@ const tellThread = workflow(
       Effect.map(commentsOn(told), (comments) => comments.filter((comment) => needsAgent(comment) && items.has(comment.id))),
     );
     if (missed.length === 0) return yield* skip("Told.");
+    if (!(yield* isStill("still so before the reminder?"))) return yield* skip("Told, and the PR has moved on.");
     yield* agent.try("remind", {
       thread: to,
       brief: cutTo(
@@ -5327,9 +5330,18 @@ const seatsOf = (key: string, repo: string) => {
 };
 /** Whether a run reviews all of a PR at its commit, so that whoever asks for that now can have its result. */
 const isWhole = (key: string, { id, sha }: Pr) => key.startsWith(`${id}@${sha}#`) && ![IN_THREAD, ONLY_SECURITY, "#replies "].some((one) => key.includes(one));
-/** The review of a PR that isn't over. There is one at a time. */
-const reviewOf = (id: string) =>
-  Effect.map(runs({ workflow: review, keyPrefix: `${id}@`, limit: 10 }), (all: ReadonlyArray<Listed>) => all.find(({ endedAt }) => endedAt === null));
+/**
+ * The review of a PR that isn't over. There is one at a time. One that was cancelled still has to note how it ended, which
+ * T3 Code can get to late, and that must not come after what a newer one notes. If it never does, nothing waits after a day.
+ */
+const reviewOf = Effect.fn(function* (id: string) {
+  const all: ReadonlyArray<Listed> = yield* runs({ workflow: review, keyPrefix: `${id}@`, limit: 10 });
+  const going = all.find(({ endedAt }) => endedAt === null);
+  const last = all[0];
+  if (going !== undefined || last?.status !== "cancelled" || Date.now() - Date.parse(last.endedAt!) > DAY) return going;
+  const ended = yield* Effect.option(rowsOf("SELECT 1 FROM workflow_steps WHERE run_id = $run AND name = 'onEnd' AND status = 'completed'", { run: last.id }));
+  return Option.isSome(ended) && ended.value.length === 0 ? last : undefined;
+});
 
 /**
  * The reviews that T3 Code has put aside although nothing in them waits. One that is at a step isn't put aside, however long
@@ -5728,20 +5740,33 @@ const stopReview = Effect.fn(function* (id: string, why: string) {
   const isTelling = Option.match(yield* stateOf(id).get, { onNone: () => false, onSome: ({ asks = [] }) => asks.some((ask) => ask.isTold === true && ask.run === run?.id) });
   if (run && !isTelling) yield* cancel(run.id, why);
 });
-/** Ends what is going on for a PR. */
-const end = Effect.fn(function* (id: string, why: string) {
-  yield* stopReview(id, why);
-  for (const message of yield* runs({ workflow: MESSAGE, keyPrefix: `${id}@`, status: "waiting" })) {
-    if (threadIn(message.key) !== "" || !(yield* isQueued(message))) continue;
+/**
+ * Takes back what still waits in the queue of a thread for a PR that is closed or has another address now. Each look does
+ * this, as a device can be out of reach for a while, and then nobody can tell whether an agent is at it already.
+ */
+const takeBack = Effect.fn(function* () {
+  for (const message of yield* runs({ workflow: MESSAGE, status: "waiting" })) {
+    if (threadIn(message.key) !== "") continue;
+    const state = Option.getOrUndefined(yield* stateOf(message.key.split("@")[0]!).get);
+    const isOpen = state !== undefined && state.closed === undefined;
+    // Its title starts with the repo that its links go to.
+    if ((isOpen && message.title.startsWith(`${repoOf(state.url)}#`)) || !(yield* isQueued(message))) continue;
     const told = yield* messageOf(message);
-    yield* cancel(message.id, why);
+    if (told?.isReport) continue;
+    yield* cancel(message.id, isOpen ? MOVED : CLOSED);
     if (told !== null) yield* reportClosed(told);
   }
-  // What a thread asked for it still gets.
+});
+/** Ends the review of a PR, and drops the message that is left for its thread. `takeBack` has those that are on their way. */
+const end = Effect.fn(function* (id: string, why: string) {
+  yield* stopReview(id, why);
   const left = yield* untoldOf(id).get;
-  if (Option.isSome(left)) yield* reportClosed(left.value);
+  // A report tells nobody to change anything, and there may be no other.
+  if (Option.isNone(left) || left.value.isReport) return;
+  // What a thread asked for it still gets.
+  yield* reportClosed(left.value);
   // A review can leave one right now, which the watcher then finds.
-  yield* untoldOf(id).update((last) => (Option.isSome(last) && Option.isSome(left) && last.value.about === left.value.about && last.value.tries === left.value.tries ? undefined : Option.getOrUndefined(last)));
+  yield* untoldOf(id).update((last) => (Option.isSome(last) && last.value.about === left.value.about && last.value.tries === left.value.tries ? undefined : Option.getOrUndefined(last)));
 });
 /** Whether someone asked for a review of a PR and heard nothing yet. */
 const isAwaited = ({ asks = [] }: State) => asks.some(({ isTold }) => !isTold);
@@ -5803,7 +5828,9 @@ const addAsk = Effect.fn(function* (which: ReturnType<typeof prNow>, ask: Pick<A
   if (!now.open) return CLOSED;
   const { isUser } = now.opener;
   yield* stateOf(now.id).update((last) => {
-    const { closed: _, ...state }: State = Option.getOrElse(last, () => ({ url: now.url, sha: "", ...(isUser ? {} : { isOthers: true, onlyAsked: Date.now() }) }));
+    const { closed: _, ...before }: State = Option.getOrElse(last, () => ({ url: now.url, sha: "", ...(isUser ? {} : { onlyAsked: Date.now() }) }));
+    // One that was only listed so far doesn't have this.
+    const state: State = isUser ? before : { ...before, isOthers: true };
     // Anyone can have GitHub ask as often as they like, so one of those is enough for each review.
     const isSame = (one: Ask) => one.id === ask.id || (ask.from === "request" && one.from === "request" && (one.run === undefined || one.sha === now.sha));
     if (state.asks?.some(isSame)) {
@@ -6077,6 +6104,8 @@ const look = Effect.fn(function* () {
       else if (isIdle) yield* note(id, (last) => ({ ...last, onlyAsked: now }));
     } else if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* forgetPr(id);
   }
+
+  yield* takeBack();
 
   /** Also while a review notes something of its own. */
   const change = (id: string, to: Partial<State>) => note(id, (last) => ({ ...last, ...to }));
