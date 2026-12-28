@@ -1932,12 +1932,10 @@ const checkOf = (state: string, says: string, link: string) => `${state}: ${says
 /**
  * Puts a check on a commit, and notes what it says there. All of them go through here. That a review can't run just now is no end yet.
  * Only one that ends something goes up where nothing may be posted any more, and none has a link to an old name, which may not
- * be for everyone. If what it says goes by how the PR was, as `read`, that must still be so. The same if it goes by what is
- * known of the PR, as `isStill` tells: a newer review can have changed that while GitHub answered.
+ * be for everyone. If what it says goes by how the PR was, as `read`, that must still be so.
  */
-const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", says: string, its?: { readonly link: string; readonly read: PrNow }, isStill?: (state: State) => boolean) {
+const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", says: string, its?: { readonly link: string; readonly read: PrNow }) {
   const now = yield* prNow(pr.id);
-  if (isStill !== undefined && !Option.exists(yield* stateOf(pr.id).get, isStill)) return yield* Effect.fail(new Error("A newer review has said more by now."));
   if (now.repo === "" || (state !== "error" && whyOff(pr, now) !== "") || (its !== undefined && !isAsRead(its.read, now))) return yield* Effect.fail(new Error(NOT_AS_READ));
   const link = its?.link ?? pageOf({ ...pr, repo: now.repo });
   yield* gh(`repos/${now.repo}/statuses/${pr.sha}`, { state, context: NAME, description: says.slice(0, 140), target_url: link });
@@ -1962,9 +1960,7 @@ const endCheck = Effect.fn(function* (pr: Pr, why: string) {
     note(pr.id, ({ pending = [], ...state }) => ({ ...state, pending: pending.map((one) => (one.sha === pr.sha ? { ...one, ...to(one) } : one)) }));
   const state = Option.getOrUndefined(yield* change((one) => (why === CANT_RUN ? {} : { why: one.why ?? why })));
   const its = state?.pending?.find(({ sha }) => sha === pr.sha);
-  if (its === undefined) return;
-  const isStill = ({ pending = [] }: State) => pending.some((one) => one.sha === pr.sha && one.why === its.why);
-  if (yield* showCheck(pr, "error", its.why ?? why, undefined, isStill)) return;
+  if (its === undefined || (yield* showCheck(pr, "error", its.why ?? why))) return;
   yield* change(({ tries }) => ({ tries: tries + 1, notBefore: retryAt(tries + 1) }));
 });
 
@@ -2148,7 +2144,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       // A review from before can have more in it than may be told now.
       const link = changed ? pageOf({ ...pr, repo: now.repo || pr.repo }) : status.link;
       const last = checkOf(check, says, link);
-      const show = (...[is, says, its]: [typeof check, string, Parameters<typeof putCheck>[3]?]) => showCheck({ ...pr, sha: status.sha }, is, says, its, ({ status }) => status !== undefined && isSame(status));
+      const show = (...[is, says, its]: [typeof check, string, Parameters<typeof putCheck>[3]?]) => showCheck({ ...pr, sha: status.sha }, is, says, its);
       const lacksCheck = Effect.fail(new Error("GitHub didn't take the check."));
       if (!isAllowed) {
         // Nothing is posted there any more. Only a check from before doesn't stay pending, and tells nothing of the review.
@@ -3941,6 +3937,19 @@ const tellNews = Effect.fn(function* (pr: Pr, runId: string, what: "waits" | "ba
   }
 });
 
+/** The PRs that get a review started right now, or whose review notes how it ended. */
+const inUse = new Set<string>();
+/**
+ * Starts a review of a PR, or has one note how it ended, and never both at once. T3 Code can get to the second late, and it
+ * asks GitHub things, so it could otherwise write over what the next review says by then.
+ */
+const alone = <A, E, R>(id: string, work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.suspend(() =>
+    inUse.has(id)
+      ? Effect.andThen(Effect.sleep(50), alone(id, work))
+      : Effect.acquireUseRelease(Effect.sync(() => inUse.add(id)), () => work, () => Effect.sync(() => inUse.delete(id))),
+  );
+
 const review = workflow(
   "t3rabbit",
   {
@@ -3961,7 +3970,7 @@ const review = workflow(
     // Something can stay down for days, so keep trying for 7.
     resumeAfter: ["5 minutes", "20 minutes", ...Array.from({ length: 7 * 24 }, () => "1 hour" as const)],
     onEnd: (pr, end) =>
-      Effect.gen(function* () {
+      alone(pr.id, Effect.gen(function* () {
         yield* stuckOf(end.id).delete;
         yield* turnsOf(end.id).delete;
         yield* disk(() => rm(runFolder(end.id), { recursive: true, force: true }));
@@ -3969,15 +3978,15 @@ const review = workflow(
         yield* Effect.ignore(git(repoFolder(pr.repo), ["worktree", "prune"]));
         const isDone = end.outcome === "completed" || end.reason === LATER;
         // If T3 Code gets to this so late that `reviewOf` didn't wait for it, how the PR stands is up to the newer review.
-        const isLast = Effect.map(runs({ workflow: "t3rabbit", keyPrefix: `${pr.id}@`, limit: 1 }), ([last]) => last === undefined || last.id === end.id);
+        const isLast = yield* Effect.map(runs({ workflow: "t3rabbit", keyPrefix: `${pr.id}@`, limit: 1 }), ([last]) => last === undefined || last.id === end.id);
         // It never got to say how it went. One of a commit that is replaced says so on that one.
         // One that only reads what a thread said has no check, and the commit may have one of a review before it.
-        if (!isDone && (pr.shows || pr.of !== "replies") && (yield* isLast)) yield* showEnd(pr, whyEnded(end), end.id);
+        if (!isDone && (pr.shows || pr.of !== "replies") && isLast) yield* showEnd(pr, whyEnded(end), end.id);
         // After that, as who asked on the PR isn't told again what its comment says.
         yield* endAsks(pr, end);
         // GitHub could tell all along.
         if (end.outcome === "completed" && pr.reviewer === "full") yield* note(pr.id, ({ unsure: _, ...state }) => state);
-        if (isDone || !(yield* isLast)) return;
+        if (isDone || !isLast) return;
         // The PR may come back to this commit, or be opened again. If something changed, the next look starts another one.
         // A security review whose result is noted already doesn't come back by itself, so the commit gets a whole one then.
         if ([REPLACED, CLOSED, MOVED, CHANGED, NOT_TRUSTED].includes(end.reason ?? "")) {
@@ -3990,7 +3999,7 @@ const review = workflow(
           // The user ended it. One that breaks off is only paused, and still owed.
           yield* note(pr.id, ({ owed: _, ...state }) => state);
         }
-      }),
+      })),
   },
   Effect.fn(function* (pr, run) {
     const label = `${pr.repo}#${pr.number}`;
@@ -5345,6 +5354,7 @@ const reviewOf = Effect.fn(function* (id: string) {
   const all: ReadonlyArray<Listed> = yield* runs({ workflow: review, keyPrefix: `${id}@`, limit: 10 });
   const going = all.find(({ endedAt }) => endedAt === null);
   const last = all[0];
+  if (going === undefined && inUse.has(id)) return last;
   if (going !== undefined || last?.status !== "cancelled" || Date.now() - Date.parse(last.endedAt!) > 60 * MINUTE) return going;
   const ended = yield* Effect.option(rowsOf("SELECT 1 FROM workflow_steps WHERE run_id = $run AND name = 'onEnd' AND status = 'completed'", { run: last.id }));
   return Option.isSome(ended) && ended.value.length > 0 ? undefined : last;
@@ -6291,17 +6301,14 @@ const look = Effect.fn(function* () {
       if (replies.length > 0 && now - Date.parse(replies.at(-1)!) < REPLY_WAIT) continue;
       const isRead = pr.posts || state.latest === latest || (yield* lookForOthers(pr));
       if (replies.length > 0 || state.unread !== undefined) {
-        yield* start(
-          review,
-          { ...pr, reviewer, checks: pr.checks && replies.length > 0, shows: pr.posts && replies.length > 0, author: state.author ?? null, of: "replies" },
-          { key: `${pr.id}@${pr.sha}${replies.length > 0 ? "#replies " : IN_THREAD}${replies.at(-1) ?? ""} ${state.unread ?? ""} ${state.again ?? ""}`, subject: pr.url },
-        );
+        const key = `${pr.id}@${pr.sha}${replies.length > 0 ? "#replies " : IN_THREAD}${replies.at(-1) ?? ""} ${state.unread ?? ""} ${state.again ?? ""}`;
+        yield* alone(pr.id, start(review, { ...pr, reviewer, checks: pr.checks && replies.length > 0, shows: pr.posts && replies.length > 0, author: state.author ?? null, of: "replies" }, { key, subject: pr.url }));
         yield* noteStart({ ...pr, reviewer });
         started++;
         going++;
       } else if (owed !== undefined) {
         const key = `${pr.id}@${pr.sha}${ONLY_SECURITY}${owed.since}/${owed.tries} ${state.again ?? ""}`;
-        yield* start(review, { ...pr, reviewer, shows: pr.posts, author: state.author ?? null, of: "security" }, { key, subject: pr.url });
+        yield* alone(pr.id, start(review, { ...pr, reviewer, shows: pr.posts, author: state.author ?? null, of: "security" }, { key, subject: pr.url }));
         yield* noteStart({ ...pr, reviewer });
         started++;
         going += seatsOf(key, pr.repo);
@@ -6328,7 +6335,7 @@ const look = Effect.fn(function* () {
     // The one that made it may still have to be linked.
     if (!pr.isAsked && author === null && now - since < LINK_WAIT) continue;
     const key = pr.isAsked ? `${pr.id}@${pr.sha}${ASKED}${asks[0]!.id} ${states.get(pr.id)?.again ?? ""}` : `${pr.id}@${pr.sha}#${since}`;
-    const { runId: id } = yield* start(review, { ...pr, shows: pr.posts, author, of: "push" }, { key, subject: pr.url });
+    const { runId: id } = yield* alone(pr.id, start(review, { ...pr, shows: pr.posts, author, of: "push" }, { key, subject: pr.url }));
     yield* noteStart(pr);
     // Without a check, nothing else shows that one is going on.
     if (!pr.isAsked && pr.by === undefined && !pr.checks && author !== null && !all.isOff(author)) {
