@@ -23,7 +23,7 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 - **Any other PR:** It gets one review each time you [ask for it](#asking-for-a-review).
 - **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
 - **Security:** A PR gets a security review too if a reviewer says it needs one, or [always](#security-reviews) if you want. On a public repo, security problems only go to your thread, and neither the check nor any comment counts them. So there it says "no open comments" instead of "nothing left to fix". Word of a security review that failed only goes to your thread too.
-- **What others write:** Only comments by you and whoever opened the PR count, without what they quote from others. The message to your agent has all it needs, and tells it not to go by the comments on the PR.
+- **What others write:** Only comments by you and whoever opened the PR count, without what they quote from others. The messages to your agent have all it needs, and tell it not to go by the comments on the PR. A thread gets each finding in full once. While it stays open, later messages there only have its place, title and link, and what was said to it since.
 - **Paths:** No path of anyone's computer goes on GitHub or to your threads. A file in the PR has its path in the repo, and of any other file only the name stays. What the PR's own code has can stay, if it isn't in someone's home folder.
 
 ## What it needs
