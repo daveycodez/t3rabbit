@@ -484,7 +484,10 @@ const reportClosed = (url: string, { ifClosed, sha, number, careful, about, sinc
   ifClosed === undefined || sent?.arrived
     ? Effect.void
     : Effect.asVoid(
-        untoldOf(url, ifClosed).update((last) => Option.getOrElse(last, () => ({ ...ifClosed, sha, number, careful, about, since, asks: false, isReport: true, tries: 0, notBefore: 0 }))),
+        untoldOf(url, ifClosed).update((last) =>
+          // One of an older review can still wait for another try.
+          Option.isSome(last) && (last.value.about === about || last.value.since > since) ? last.value : { ...ifClosed, sha, number, careful, about, since, asks: false, isReport: true, tries: 0, notBefore: 0 },
+        ),
       );
 const suffixOf = ({ to }: Pick<Untold, "to">) => (to === undefined ? "" : ` ${to}`);
 const stuckOf = (runId: string) => store.entry(`${STUCK}${runId}`, Stuck);
@@ -5474,16 +5477,18 @@ const countLeftAlone = Effect.fn(function* (prs: Effect.Success<ReturnType<typeo
   return left.length;
 });
 
-/** What a run was to tell a thread, or null if that can't be read. */
+/** What a run is telling a thread, or null if it did so already and only reminds it, or if that can't be read. */
 const messageOf = (run: { readonly id: string }) =>
   Effect.orElseSucceed(
-    Effect.flatMap(rowsOf("SELECT input_json AS input FROM workflow_runs WHERE run_id = $run", { run: run.id }), ([row]) => Schema.decodeUnknownEffect(Schema.fromJsonString(Untold))(row?.input)),
+    Effect.flatMap(rowsOf("SELECT input_json AS input FROM workflow_runs JOIN workflow_steps AS step USING (run_id) WHERE run_id = $run AND step.name = 'tell' AND step.status = 'running'", { run: run.id }), ([row]) => Schema.decodeUnknownEffect(Schema.fromJsonString(Untold))(row?.input)),
     () => null,
   );
 /** Ends what is going on for a PR. */
 const end = Effect.fn(function* (url: string) {
   const run = yield* reviewOf(url);
-  if (run) yield* cancel(run.id, CLOSED);
+  // One that is done and only has to tell those who asked still does.
+  const isTelling = Option.match(yield* stateOf(url).get, { onNone: () => false, onSome: ({ asks = [] }) => asks.some((ask) => ask.isTold === true && ask.run === run?.id) });
+  if (run && !isTelling) yield* cancel(run.id, CLOSED);
   for (const message of yield* runs({ workflow: MESSAGE, keyPrefix: `${url}@`, status: "waiting" })) {
     if (threadIn(message.key) !== "" || !(yield* isQueued(message))) continue;
     const told = yield* messageOf(message);
