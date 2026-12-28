@@ -86,9 +86,9 @@ if (a.join(" ") === "api -i user") {
   } else if (q.includes("before: $before")) { say({ repository: { pullRequest: { reviewThreads: older(mine, +v.before) } } });
   } else if (q.includes("comments(first: 100, after")) {
     const from = v.after ? +v.after : 0, all = mine.talk ?? [];
-    say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: mine.url, comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) } } } });
+    say({ viewer: { id: s.account ?? "U1" }, repository: { id: `R ${mine.repo}`, pullRequest: { id: idOf(mine), comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) } } } });
   } else if (q.includes("addComment(")) {
-    if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const p = s.prs.find((p) => p.url === v.subject), c = id("IC"); (p.talk ??= []).push({ id: c, body: v.body, by: "me" }); (s.talked ??= []).push(v.body); save(); if (!after) say({ addComment: { commentEdge: { node: { id: c } } } });
+    if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const p = s.prs.find((p) => idOf(p) === v.subject), c = id("IC"); (p.talk ??= []).push({ id: c, body: v.body, by: "me" }); (s.talked ??= []).push(v.body); save(); if (!after) say({ addComment: { commentEdge: { node: { id: c } } } });
   } else if (q.includes("updateIssueComment(")) {
     if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const c = s.prs.flatMap((p) => p.talk ?? []).find((c) => c.id === v.id); if (!c || (c.by ?? "me") !== "me") die("Could not resolve to a node with the global id"); c.body = v.body; c.edited = "me"; (s.talked ??= []).push(v.body); save(); if (!after) say({ updateIssueComment: { issueComment: { id: v.id } } });
   } else if (q.includes("drafts:")) {
