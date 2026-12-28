@@ -1,7 +1,7 @@
 .DS_Store
 tests/.t3code
 tests/node_modules
-tests/check.ts
+tests/check
 tests/fake-*
-tests/*-changed-*.ts
+tests/*-changed-*
 tests/gitconfig

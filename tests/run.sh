@@ -9,9 +9,9 @@ T3CODE=$(cd "${T3CODE:-../../t3code}" 2>/dev/null && pwd) || { echo "No T3 Code 
 ln -sfn "$T3CODE" .t3code
 ln -sfn "$T3CODE/evals/node_modules" node_modules
 types=$(mktemp -d) && out=$(mktemp -d) || exit 1
-trap 'rm -rf "$types" "$out" fake-*-run ./*-run-changed-*.ts check.ts' EXIT
+trap 'rm -rf "$types" "$out" fake-*-run ./*-run-changed-* check' EXIT
 
-cp ../t3rabbit.ts check.ts
+rm -rf check && mkdir check && cp -R ../t3rabbit.ts ../t3rabbit check
 # T3 Code's own files can have type errors under these settings, so only those of the workflow count.
 tsc=("$T3CODE"/node_modules/.pnpm/typescript@*/node_modules/typescript/lib/tsc.js)
 [ -f "${tsc[0]}" ] || { echo "No TypeScript in that checkout. Install its packages."; exit 1; }

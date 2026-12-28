@@ -8,7 +8,7 @@
 //
 // One comment on the PR shows how it stands. It is edited each time that changes, and so is the check on the commit.
 //
-// The PRs of those in ALSO_REVIEW get the same. A person who opened one deals with the comments, and a thread only hears
+// The PRs of those in `alsoReview` get the same. A person who opened one deals with the comments, and a thread only hears
 // of what can't be on GitHub. A bot doesn't, so its PRs go to a thread like the user's own.
 //
 // Any other PR gets one review each time someone asks for it. The user asks in a thread or with a comment, and those in
@@ -17,8 +17,12 @@
 // Where someone who isn't trusted opened a PR or pushed to it, the reviewer can only read the files of the PR. See "A
 // reviewer that can only read". No agent gets what it found until the user says so.
 //
-// T3 Code reloads it on save. Raise a workflow's `version` when you change its steps: T3 Code then goes on with the
-// whole old file until no run of the old version is left.
+// `t3rabbit.ts`, in the folder above, has the user's settings and calls `t3rabbit` at the end of this file with them. An
+// update replaces this folder and leaves that file as it is. All the code is in one file, so that T3 Code never loads part of
+// an update together with part of what was there before.
+//
+// T3 Code reloads both when one of them changes. Raise a workflow's `version` when you change its steps: T3 Code then goes on
+// with the whole old code and settings until no run of the old version is left.
 import { execFile, spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
@@ -35,79 +39,94 @@ const { every, Tick, store, start, runs, cancel } = T3;
 
 // ---- Settings ----------------------------------------------------------------------------------
 
-// In each list "*" is all, "owner/*" is an account, "owner/repo" is one repo, and "!" leaves out what follows it.
-// The last one that matches counts.
+/** In a list of repos "*" is all, "owner/*" is an account, "owner/repo" is one repo, and "!" leaves out what follows it. The last one that matches counts. */
+type Repos = ReadonlyArray<string>;
+/** What can be set in `t3rabbit.ts`. The README has more on each: https://github.com/daveycodez/t3rabbit#settings */
+export interface Settings {
+  /** Repos whose PRs get reviewed. With T3Rabbit on several computers, have each repo on only one of them. */
+  review: Repos;
 
-/** Repos whose PRs get reviewed. With T3Rabbit on several computers, have each repo on only one of them. */
-const REVIEW = ["*"];
+  /**
+   * Whose PRs get reviewed besides your own, and by which reviewer. In a list of people, "team" is everyone who can push to
+   * the repo, "octocat" is a person, "dependabot[bot]" is a bot, and "*" and "!" work as for repos. For instance:
+   *
+   *   "my-company/*": { full: ["team"], readOnly: ["dependabot[bot]"] },
+   *
+   * `full` can run commands on this computer while it reads what is in the PR, so only name who you trust. "*" does nothing
+   * there. `readOnly` can only read the files of the PR. Any PR gets that one once someone who isn't in `full` pushed to it,
+   * also your own. People get their reviews as comments, so one of the lists below has to have the repo.
+   */
+  alsoReview: Readonly<Record<string, { readonly full?: ReadonlyArray<string>; readonly readOnly?: ReadonlyArray<string> }>>;
 
-/**
- * Whose PRs get reviewed besides your own, and by which reviewer. In a list of people, "team" is everyone who can push to
- * the repo, "octocat" is a person, "dependabot[bot]" is a bot, and "*" and "!" work as above. For instance:
- *
- *   "my-company/*": { full: ["team"], readOnly: ["dependabot[bot]"] },
- *
- * `full` can run commands on this computer while it reads what is in the PR, so only name who you trust. "*" does nothing
- * there. `readOnly` can only read the files of the PR. Any PR gets that one once someone who isn't in `full` pushed to it,
- * also your own. People get their reviews as comments, so one of the lists below has to have the repo.
- */
-const ALSO_REVIEW: Record<string, { readonly full?: ReadonlyArray<string>; readonly readOnly?: ReadonlyArray<string> }> = {};
+  /**
+   * Repos where the comment "t3rabbit review" on a PR gets it one review, whoever opened it. It counts from you, and from
+   * those in `full` for the repo. With T3Rabbit on several computers, have each repo on only one of them.
+   */
+  reviewOnComment: Repos;
 
-/**
- * Repos where the comment "t3rabbit review" on a PR gets it one review, whoever opened it. It counts from you, and from
- * those in `full` for the repo. With T3Rabbit on several computers, have each repo on only one of them.
- */
-const REVIEW_ON_COMMENT = ["*"];
+  /**
+   * Repos where a PR gets one review when someone asks you on GitHub to review it. A busy project can send many. A commit
+   * that was reviewed already doesn't get another one this way, whatever its base branch is by then.
+   */
+  reviewOnRequest: Repos;
 
-/**
- * Repos where a PR gets one review when someone asks you on GitHub to review it. A busy project can send many. A commit
- * that was reviewed already doesn't get another one this way, whatever its base branch is by then.
- */
-const REVIEW_ON_REQUEST: Array<string> = [];
+  /** How often a PR with the `readOnly` reviewer gets a review or an answer in 24 hours, as strangers can push and reply all day. */
+  readOnlyADay: number;
 
-/** How often a PR with the `readOnly` reviewer gets a review or an answer in 24 hours, as strangers can push and reply all day. */
-const READ_ONLY_A_DAY = 10;
+  /** Repos you're an admin of that get the review posted on GitHub. For any that doesn't, it goes to the thread. */
+  postOnMyRepos: Repos;
 
-/** Repos you're an admin of that get the review posted on GitHub. For any that doesn't, it goes to the thread. */
-const POST_ON_MY_REPOS = ["*"];
+  /** The same for repos you can push to, but are no admin of. */
+  postOnTeamRepos: Repos;
 
-/** The same for repos you can push to, but are no admin of. */
-const POST_ON_TEAM_REPOS: Array<string> = [];
+  /** The same for all other repos. */
+  postOnOtherRepos: Repos;
 
-/** The same for all other repos. */
-const POST_ON_OTHER_REPOS: Array<string> = [];
+  /** How often to check for new PRs, commits and replies, in seconds. Below 5 can use up GitHub's hourly limit. */
+  checkEverySeconds: number;
 
-/** How often to check for new PRs, commits and replies, in seconds. Below 5 can use up GitHub's hourly limit. */
-const CHECK_EVERY_SECONDS = 15;
+  /** How many reviewers can run at once, such as 2. Infinity is no limit. */
+  reviewsAtOnce: number;
 
-/** How many reviewers can run at once, such as 2. Infinity is no limit. */
-const REVIEWS_AT_ONCE = Infinity;
+  /**
+   * The models that review a PR, best first, and how many of them to `use`, for each repo. If several repos match, the last
+   * one counts, and only that. A repo that none matches gets T3 Code's default model. For instance:
+   *
+   *   "my-company/*": { use: 2, from: ["astra", "opus:medium", "neon"] },
+   *
+   * "opus" is the newest Opus there is. The first ones that are set up in T3 Code and didn't write the PR review it, all at the
+   * same time. If one fails, the next one takes its place. Each model runs on Codex, Claude or Antigravity, whichever makes it,
+   * or on the provider after an "@", as in "opus@claude-work". How hard it thinks can follow, as in "opus@claude-work:medium".
+   * "default" is T3 Code's default model, for when none of the others is set up, or T3 Code can't tell for 10 minutes.
+   */
+  reviewers: Readonly<Record<string, { readonly use?: number; readonly from: ReadonlyArray<string> }>>;
 
-/**
- * The models that review a PR, best first, and how many of them to `use`, for each repo. If several repos match, the last
- * one counts, and only that. A repo that none matches gets T3 Code's default model. For instance:
- *
- *   "my-company/*": { use: 2, from: ["astra", "opus:medium", "neon"] },
- *
- * "opus" is the newest Opus there is. The first ones that are set up in T3 Code and didn't write the PR review it, all at the
- * same time. If one fails, the next one takes its place. Each model runs on Codex, Claude or Antigravity, whichever makes it,
- * or on the provider after an "@", as in "opus@claude-work". How hard it thinks can follow, as in "opus@claude-work:medium".
- * "default" is T3 Code's default model, for when none of the others is set up, or T3 Code can't tell for 10 minutes.
- */
-const REVIEWERS: Record<string, { readonly use?: number; readonly from: ReadonlyArray<string> }> = {
-  "*": { use: 1, from: ["astra", "opus", "neon", "default"] },
+  /**
+   * The same for security reviews. A model that does the normal review only does this one too if there is no other. A PR gets
+   * one if a reviewer asks for it, and with `always: true` on every push.
+   */
+  securityReviewers: Readonly<Record<string, { readonly use?: number; readonly from: ReadonlyArray<string>; readonly always?: boolean }>>;
+
+  /** How hard reviewers think, where their name doesn't say it. "default" is what each model does by itself. */
+  defaultEffort: string;
+}
+
+/** The settings in use. These are the defaults, until `t3rabbit` puts in what `t3rabbit.ts` has. Nothing may read them before that. */
+const SETTINGS: Settings = {
+  review: ["*"],
+  alsoReview: {},
+  reviewOnComment: ["*"],
+  reviewOnRequest: [],
+  readOnlyADay: 10,
+  postOnMyRepos: ["*"],
+  postOnTeamRepos: [],
+  postOnOtherRepos: [],
+  checkEverySeconds: 15,
+  reviewsAtOnce: Infinity,
+  reviewers: { "*": { use: 1, from: ["astra", "opus", "neon", "default"] } },
+  securityReviewers: { "*": { use: 1, from: ["neon", "astra", "opus", "default"] } },
+  defaultEffort: "high",
 };
-
-/**
- * The same for security reviews. A model that does the normal review only does this one too if there is no other. A PR gets
- * one if a reviewer asks for it, and with `always: true` on every push.
- */
-const SECURITY_REVIEWERS: Record<string, { readonly use?: number; readonly from: ReadonlyArray<string>; readonly always?: boolean }> = {
-  "*": { use: 1, from: ["neon", "astra", "opus", "default"] },
-};
-
-/** How hard reviewers think, where their name doesn't say it. "default" is what each model does by itself. */
-const DEFAULT_EFFORT = "high";
 
 const ASK_IF_SECURITY =
   "First only say whether this PR needs a security review, and why. Read its changes for that. Don't change anything, and don't review it yet: you are asked for that next.";
@@ -332,7 +351,7 @@ const State = Schema.Struct({
   asks: Schema.optional(Schema.Array(Ask)),
   /** When someone last asked for a review, on a PR that is only known for that. Nobody looks at it in between. */
   onlyAsked: Schema.optional(Schema.Number),
-  /** The repo it was in when the user asked for a review of it, if it is their own and REVIEW leaves that repo out. It gets all reviews there. */
+  /** The repo it was in when the user asked for a review of it, if it is their own and `review` leaves that repo out. It gets all reviews there. */
   followed: Schema.optional(Schema.String),
   /** A newer commit that waits for its review. Until its check is on GitHub, how often that was tried, and when to try again. */
   next: Schema.optional(
@@ -535,7 +554,7 @@ const turnsOf = (runId: string) => store.entry(`t3rabbit/turns/${runId}`, Schema
 const turnedOn = store.entry("t3rabbit/turned-on", Schema.Number);
 /** Up to when comments were read for whether they ask for a review, and which of the last ones were dealt with. */
 const heardEntry = store.entry("t3rabbit/comments", Schema.Struct({ upTo: Schema.Number, done: Schema.Record(Schema.String, Schema.Number) }));
-/** Since when requests for the user's own review count in the repos of REVIEW_ON_REQUEST, and which ones were dealt with. */
+/** Since when requests for the user's own review count in the repos of `reviewOnRequest`, and which ones were dealt with. */
 const requestsEntry = store.entry("t3rabbit/requests", Schema.Struct({ repos: Schema.String, since: Schema.Number, done: Schema.Record(Schema.String, Schema.Number) }));
 /** When all that it needs was there for the first time. */
 const wasReady = store.entry("t3rabbit/was-ready", Schema.Number);
@@ -937,11 +956,11 @@ const graphql = (query: string, variables: Record<string, unknown> = {}, own?: R
 
 /** Whether someone with this permission can push, in the words of either of GitHub's APIs. */
 const isPusher = (permission: string | null | undefined) => ["ADMIN", "MAINTAIN", "WRITE"].includes(permission?.toUpperCase() ?? "");
-const POSTING = { POST_ON_MY_REPOS, POST_ON_TEAM_REPOS, POST_ON_OTHER_REPOS };
+const POSTING = ["postOnMyRepos", "postOnTeamRepos", "postOnOtherRepos"] as const;
 /** Which of the posting lists a repo goes by, from what the user may do there. */
-const postingFor = (permission: string) => (permission === "ADMIN" ? "POST_ON_MY_REPOS" : isPusher(permission) ? "POST_ON_TEAM_REPOS" : "POST_ON_OTHER_REPOS");
+const postingFor = (permission: string) => (permission === "ADMIN" ? "postOnMyRepos" : isPusher(permission) ? "postOnTeamRepos" : "postOnOtherRepos");
 /** Whether reviews of a repo go on GitHub. */
-const postsOn = (permission: string, repo: string) => has(POSTING[postingFor(permission)], repo);
+const postsOn = (permission: string, repo: string) => has(SETTINGS[postingFor(permission)], repo);
 /** What may be posted on a PR. A public repo doesn't get all of it. */
 const allowedOn = ({ posts, isPrivate }: Pick<Pr, "posts" | "isPrivate">) => (!posts ? "nothing" : isPrivate ? "all" : "what is public");
 
@@ -1036,14 +1055,14 @@ type Head = { readonly repo: string; readonly branch: string } | null;
 const headOf = ({ headRepository, headRefName }: any): Head => (headRepository === null ? null : { repo: headRepository.nameWithOwner, branch: headRefName });
 /** Any stranger could get commands to run here if these counted in `full`. */
 const isTooOpen = (entry: string) => entry.includes("*") && !entry.startsWith("!");
-/** Who gets reviews in a repo besides the user, by reviewer. Nobody else is trusted, or can ask, in one that REVIEW leaves out. */
+/** Who gets reviews in a repo besides the user, by reviewer. Nobody else is trusted, or can ask, in one that `review` leaves out. */
 const listsFor = (repo: string): Record<Reviewer, ReadonlyArray<string>> => {
-  const entry = has(REVIEW, repo) ? entryFor(Object.keys(ALSO_REVIEW), repo) : undefined;
-  const { full = [], readOnly = [] } = entry === undefined ? {} : ALSO_REVIEW[entry]!;
+  const entry = has(SETTINGS.review, repo) ? entryFor(Object.keys(SETTINGS.alsoReview), repo) : undefined;
+  const { full = [], readOnly = [] } = entry === undefined ? {} : SETTINGS.alsoReview[entry]!;
   return { full: full.filter((one) => !isTooOpen(one)), readOnly };
 };
 /** Whether anyone but the user can ask for a review with a comment there. */
-const canOthersAsk = (repo: string) => has(REVIEW_ON_COMMENT, repo) && listsFor(repo).full.some((entry) => !entry.startsWith("!"));
+const canOthersAsk = (repo: string) => has(SETTINGS.reviewOnComment, repo) && listsFor(repo).full.some((entry) => !entry.startsWith("!"));
 /** The same in one list. */
 const allFor = (repo: string) => Object.values(listsFor(repo)).flat();
 const isTeam = (entry: string) => /^!?team$/i.test(entry);
@@ -1090,8 +1109,8 @@ type BySettings = { readonly gets: Reviewer | "none" | null; readonly trusted: b
  */
 const reviewerBySettings = Effect.fn(function* (who: Opener, repo: string, permission: string, isFresh = false) {
   const as = (gets: BySettings["gets"], trusted: boolean | null): BySettings => ({ gets, trusted });
-  if (who.isUser) return as(has(REVIEW, repo) ? "full" : "none", true);
-  if (!has(REVIEW, repo) || (!who.isBot && !postsOn(permission, repo))) return as("none", null);
+  if (who.isUser) return as(has(SETTINGS.review, repo) ? "full" : "none", true);
+  if (!has(SETTINGS.review, repo) || (!who.isBot && !postsOn(permission, repo))) return as("none", null);
   const trusted = yield* isTrusted(who, repo, permission, isFresh);
   if (trusted) return as("full", true);
   const isRead = yield* isIn(listsFor(repo).readOnly, who, isPusher(permission) ? canPush(repo, who.name, isFresh) : Effect.succeed(false));
@@ -1199,11 +1218,11 @@ const othersPrs = Effect.fn(function* (states: ReadonlyMap<string, State>) {
   const now = Date.now();
   const known = new Map([...states].filter(([, { onlyAsked }]) => onlyAsked === undefined));
     const followed = new Set([...known.values()].flatMap(({ url, isOthers, closed }) => (isOthers && closed === undefined ? [repoOf(url)] : [])));
-  const isUsed = Object.keys(ALSO_REVIEW).length > 0 || followed.size > 0;
+  const isUsed = Object.keys(SETTINGS.alsoReview).length > 0 || followed.size > 0;
   if (isUsed && (myRepos === null || now - myRepos.at >= ASK_ACCESS_EVERY)) {
     const listed = (yield* listAll(MY_REPOS, ({ viewer }) => viewer.repositories)).nodes;
     // One that isn't theirs can be on the list by its full name, and one with a PR that got a review may not be theirs any more.
-    for (const name of [...Object.keys(ALSO_REVIEW).filter((name) => /^[^!*/]+\/[^*/]+$/.test(name)), ...followed]) {
+    for (const name of [...Object.keys(SETTINGS.alsoReview).filter((name) => /^[^!*/]+\/[^*/]+$/.test(name)), ...followed]) {
       if (listed.some(({ nameWithOwner }) => matches(name, nameWithOwner))) continue;
       const found = yield* Effect.catch(graphql(REPO, { owner: name.split("/")[0]!, name: name.split("/")[1]! }), (error) =>
         // Only then is it gone. Whatever else went wrong, the next look tries again.
@@ -1229,7 +1248,7 @@ const othersPrs = Effect.fn(function* (states: ReadonlyMap<string, State>) {
   const repos = all.filter(({ nameWithOwner }) => hasPrs(nameWithOwner));
 
   // One that was opened before its author got on the list is only noted, like the user's own when this was turned on.
-  const settings = JSON.stringify([ALSO_REVIEW, REVIEW, POSTING]);
+  const settings = JSON.stringify([SETTINGS.alsoReview, SETTINGS.review, POSTING.map((list) => SETTINGS[list])]);
   const listed = isUsed ? myRepos!.at : now;
   const noted = yield* alsoEntry.get;
   const before = Option.getOrElse(noted, (): typeof Also.Type => ({ settings, listed, repos: {} }));
@@ -1329,7 +1348,7 @@ const openPrs = Effect.fn(function* () {
         latest,
         isOthers: false,
         /** Whether it gets reviewed. If not, its next push counts once it does. */
-        isOn: has(REVIEW, pr.repo) || known.get(pr.id)?.followed === pr.repo,
+        isOn: has(SETTINGS.review, pr.repo) || known.get(pr.id)?.followed === pr.repo,
         /** The reviewer it gets by the settings, or null if that can't be told for now. */
         bySettings: Effect.succeed({ gets: "full", trusted: true } as BySettings),
       })),
@@ -1580,7 +1599,7 @@ const noticeOthers = Effect.fn(function* (repo: string, own: string, written: Re
     warning,
     {
       problem: `Another computer reviews the PRs of ${repo} too.`,
-      details: ["Both go on, so each push gets two reviews. Leave this repo out of `REVIEW` in `t3rabbit.ts` on one of the two."],
+      details: ["Both go on, so each push gets two reviews. Leave this repo out of `review` in `t3rabbit.ts` on one of the two."],
       once: true,
     },
     { key: `computers/${repo}/${reviewed.since}` },
@@ -2004,7 +2023,7 @@ const looseOf = (pr: Pick<Pr, "isPrivate">, last: Status | undefined) => (last =
 const whyNone = ({ owed, secured, reviewed }: State, { sha, is, why, isOnce }: Omit<Status, "run">, repo: string) =>
   is === "ended" ? why
   : is === "reviewing" ? undefined
-  : owed?.sha !== sha && reviewersFor(SECURITY_REVIEWERS, repo).always && secured?.sha !== sha ? (isOnce ? NOT_SECURED_ONCE : NOT_SECURED)
+  : owed?.sha !== sha && reviewersFor(SETTINGS.securityReviewers, repo).always && secured?.sha !== sha ? (isOnce ? NOT_SECURED_ONCE : NOT_SECURED)
   : reviewed?.sha !== sha ? NOT_REVIEWED
   : undefined;
 /**
@@ -2740,7 +2759,7 @@ const entryOf = (entry: string) => {
   // Before the "@" it is part of the name, as in "qwen4:35b@opencode".
   const typo = colon === -1 || level !== undefined || last.includes("@") ? undefined : last;
   const [name = "", from] = (level === undefined && typo === undefined ? entry : entry.slice(0, colon)).split("@").map((part) => part.trim());
-  return { name, from, level: level ?? levelOf(DEFAULT_EFFORT) ?? "high", typo, full: typo !== undefined && from === undefined ? entry.trim() : undefined };
+  return { name, from, level: level ?? levelOf(SETTINGS.defaultEffort)!, typo, full: typo !== undefined && from === undefined ? entry.trim() : undefined };
 };
 type Entry = ReturnType<typeof entryOf>;
 /** What T3 Code says of each provider and its models. */
@@ -2760,10 +2779,10 @@ const capabilitiesOf = (call: Tools): Capabilities => async (input) =>
   (await call("orchestrator_capabilities", input, 4 * MINUTE)).providers;
 
 /** Who reviews in a repo, by one of the two settings. */
-const reviewersFor = (all: typeof SECURITY_REVIEWERS, repo: string) => {
+const reviewersFor = (all: Settings["securityReviewers"], repo: string) => {
   const entry = entryFor(Object.keys(all), repo);
   const { use = 1, from, always = false } = entry === undefined ? { from: ["default"] } : all[entry]!;
-  return { use: use >= 1 ? Math.floor(use) : 1, from, always };
+  return { use, from, always };
 };
 
 const wordsIn = (model: string) => model.toLowerCase().replace(/^.*\//, "").split(/[^a-z0-9]+/).filter(Boolean);
@@ -3149,25 +3168,25 @@ const hasAnyone = (list: ReadonlyArray<string>) =>
   });
 /**
  * The lists of reviewers that are in use, by the repos that go by each. Repos that none matches have only the default model.
- * With `readers`, only those of repos where `ALSO_REVIEW` has someone in `readOnly`. If it takes too long to find out which
+ * With `readers`, only those of repos where `alsoReview` has someone in `readOnly`. If it takes too long to find out which
  * those are, it is every list that could be: asking for a model too many is better than saying that all is there.
  */
 const reviewerLists = (role: "models" | "readers" = "models") => {
-  const keys = Object.keys(REVIEWERS);
-  const isRead = (also: string | undefined) => hasAnyone(ALSO_REVIEW[also ?? ""]?.readOnly ?? []);
+  const keys = Object.keys(SETTINGS.reviewers);
+  const isRead = (also: string | undefined) => hasAnyone(SETTINGS.alsoReview[also ?? ""]?.readOnly ?? []);
   const ways =
-    role === "models" ? waysToMatch([REVIEW, keys], [0])
-    : waysToMatch([REVIEW, keys, Object.keys(ALSO_REVIEW).some(isRead) ? Object.keys(ALSO_REVIEW) : []], [0, 2])?.filter(([, , also]) => isRead(also));
+    role === "models" ? waysToMatch([SETTINGS.review, keys], [0])
+    : waysToMatch([SETTINGS.review, keys, Object.keys(SETTINGS.alsoReview).some(isRead) ? Object.keys(SETTINGS.alsoReview) : []], [0, 2])?.filter(([, , also]) => isRead(also));
   const used = ways && new Set(ways.map(([, list]) => (list?.startsWith("!") ? undefined : list)));
   /** Whether all repos of an entry surely have a list. */
   const isCovered = (entry: string) => keys.some((key, at) => !key.startsWith("!") && matches(key, entry) && !keys.slice(at).some((later) => later.startsWith("!")));
-  const hasOthers = used ? used.has(undefined) : REVIEW.some((entry) => !entry.startsWith("!") && !isCovered(entry));
+  const hasOthers = used ? used.has(undefined) : SETTINGS.review.some((entry) => !entry.startsWith("!") && !isCovered(entry));
   return [
-    ...Object.entries(REVIEWERS).flatMap(([repos, { from }]) => ((used ? used.has(repos) : !repos.startsWith("!")) ? [{ repos, from }] : [])),
+    ...Object.entries(SETTINGS.reviewers).flatMap(([repos, { from }]) => ((used ? used.has(repos) : !repos.startsWith("!")) ? [{ repos, from }] : [])),
     ...(hasOthers ? [{ repos: OTHERS, from: ["default"] }] : []),
   ];
 };
-const listOfRepo = (repo: string) => entryFor(Object.keys(REVIEWERS), repo) ?? OTHERS;
+const listOfRepo = (repo: string) => entryFor(Object.keys(SETTINGS.reviewers), repo) ?? OTHERS;
 /** Says that a list has no model that can review, or none that can be kept to only reading, or takes that back. Each list has its own message, as T3 Code may not be able to tell about another. */
 const reportNoModel = Effect.fn(function* (role: "models" | "readers", repos: string, details: ReadonlyArray<string>, lists = reviewerLists()) {
   if (details.length === 0) yield* modelWanted(role, repos).delete;
@@ -4145,7 +4164,7 @@ const review = workflow(
         // is asked for once and right here, and whoever takes over keeps it.
         within(
           "t3rabbit-reviewers",
-          { limit: Math.min(REVIEWS_AT_ONCE, Number.MAX_SAFE_INTEGER) },
+          { limit: Math.min(SETTINGS.reviewsAtOnce, Number.MAX_SAFE_INTEGER) },
           Effect.map(Effect.all([Effect.gen(function* () {
             const failed: Array<string> = [];
             const outs: Array<Out | null> = [];
@@ -4188,7 +4207,7 @@ const review = workflow(
         isMissing,
         details:
           which.length > 0
-            ? [...which, "Turn one on in T3 Code (Settings → Providers, with the project selected), or add another model to `REVIEWERS`. Then push again to get a review."]
+            ? [...which, "Turn one on in T3 Code (Settings → Providers, with the project selected), or add another model to `reviewers`. Then push again to get a review."]
             : onlyReads ? ["Someone you didn't list in `full` opened this PR or pushed to it. Only Claude can review it then, or Codex on a Mac. Set one of them up in T3 Code with a model that is on the list, and push again to get a review."]
             : [
                 `${setUpOneOf(list)} Then push again to get a review.`,
@@ -4281,7 +4300,7 @@ const review = workflow(
             why === ALL_OFF
               ? reportTrouble(`off/${pr.repo}`, `T3Rabbit can't review ${pr.repo}, as the models that could are turned off for its project.`, details, 0)
               : Effect.andThen(
-                  // Setup asks for a model for every list that REVIEW needs anyway.
+                  // Setup asks for a model for every list that `review` needs anyway.
                   onlyReads || !reviewerLists().some(({ repos }) => repos === listOfRepo(pr.repo)) ? modelWanted(onlyReads ? "readers" : "models", listOfRepo(pr.repo)).set(Date.now()) : Effect.void,
                   reportNoModel(onlyReads ? "readers" : "models", listOfRepo(pr.repo), details),
                 ),
@@ -4330,7 +4349,7 @@ const review = workflow(
         }
       }
     });
-    const rule = reviewersFor(REVIEWERS, pr.repo);
+    const rule = reviewersFor(SETTINGS.reviewers, pr.repo);
     /** Has the first of the repo's reviewers that can do something do it. */
     const askOne = Effect.fn(function* (name: string, brief: string, returns: any) {
       const { did, failed } = yield* reviewing({ name, list: rule.from, use: 1, last: writers, ask: () => ({ brief, returns }) }, FOREVER);
@@ -4624,7 +4643,7 @@ const review = workflow(
       ? []
       : [`These earlier comments were resolved. Check that what was fixed really is, and don't raise the others again:\n\n${over.join("\n\n")}`];
     const about = [...where, ...remembered];
-    const security = reviewersFor(SECURITY_REVIEWERS, pr.repo);
+    const security = reviewersFor(SETTINGS.securityReviewers, pr.repo);
     /** Why a security review is needed: what a reviewer says, or nothing where every push gets one. Null as long as nobody asked. */
     let reason: string | null = isLate || security.always ? "" : (before.state.unsecured ?? null);
     const asksSecurity = reason === null;
@@ -5344,9 +5363,9 @@ const ONLY_SECURITY = "#security ";
 /** How many reviewers a run has at once. */
 const seatsOf = (key: string, repo: string) => {
   const seats = ({ use, from }: { readonly use: number; readonly from: ReadonlyArray<string> }) => Math.max(1, Math.min(use, from.length));
-  const security = reviewersFor(SECURITY_REVIEWERS, repo);
+  const security = reviewersFor(SETTINGS.securityReviewers, repo);
   if (key.includes(ONLY_SECURITY)) return seats(security);
-  return key.includes(IN_THREAD) || key.includes("#replies ") ? 1 : seats(reviewersFor(REVIEWERS, repo)) + (security.always ? seats(security) : 0);
+  return key.includes(IN_THREAD) || key.includes("#replies ") ? 1 : seats(reviewersFor(SETTINGS.reviewers, repo)) + (security.always ? seats(security) : 0);
 };
 /** Whether a run reviews all of a PR at its commit, so that whoever asks for that now can have its result. */
 const isWhole = (key: string, { id, sha }: Pr) => key.startsWith(`${id}@${sha}#`) && ![IN_THREAD, ONLY_SECURITY, "#replies "].some((one) => key.includes(one));
@@ -5541,7 +5560,7 @@ let typos: { readonly at: number; readonly all: ReadonlyArray<string> } = { at: 
 const reportEfforts = Effect.fn(function* () {
   const now = Date.now();
   if (now - typos.at >= ASK_DEVICES_EVERY) {
-    const list = [...new Set([REVIEWERS, SECURITY_REVIEWERS].flatMap((all) => Object.values(all).flatMap(({ from }) => from)))].filter((entry) => !isDefault(entry));
+    const list = [...new Set([SETTINGS.reviewers, SETTINGS.securityReviewers].flatMap((all) => Object.values(all).flatMap(({ from }) => from)))].filter((entry) => !isDefault(entry));
     const found = list.filter((entry) => entryOf(entry).typo !== undefined);
     const all: Array<string> = [];
     for (const entry of found) {
@@ -5552,15 +5571,13 @@ const reportEfforts = Effect.fn(function* () {
     }
     typos = { at: now, all };
   }
-  const runs = levelOf(DEFAULT_EFFORT) ?? "high";
   yield* reportTrouble(
     "effort",
     "T3Rabbit's settings have a level that no model has.",
-    [
-      ...(levelOf(DEFAULT_EFFORT) === undefined ? [`\`DEFAULT_EFFORT\` is "${DEFAULT_EFFORT}", so "high" is used.`] : []),
-      ...typos.all.map((entry) => `"${entry}" runs at "${runs}".`),
+    typos.all.length === 0 ? [] : [
+      ...typos.all.map((entry) => `"${entry}" runs at "${levelOf(SETTINGS.defaultEffort)}".`),
       `Levels are ${LEVELS.join(", ")}, and default.`,
-    ].slice(0, levelOf(DEFAULT_EFFORT) !== undefined && typos.all.length === 0 ? 0 : undefined),
+    ],
     0,
   );
 });
@@ -5611,7 +5628,7 @@ const needsOfGitHub = Effect.fn(function* (why: string) {
     own !== undefined
       ? `If you want reviews there, authorize the token in \`${own}\` for the organization, at https://github.com/settings/tokens. Or put one there that has nothing to do with it, and restart T3 Code.`
       : "If you want reviews there, run `gh auth login`, sign in with the browser, and authorize the organization.",
-    "Then `gh`, and every agent that uses it, can read and change its repos, and the models in `REVIEWERS` and `SECURITY_REVIEWERS` get to see the code of PRs there. To keep them from that, first add \"!its-name/*\" to `REVIEW`.",
+    "Then `gh`, and every agent that uses it, can read and change its repos, and the models in `reviewers` and `securityReviewers` get to see the code of PRs there. To keep them from that, first add \"!its-name/*\" to `review`.",
   ];
   return {
     gh: [],
@@ -5665,10 +5682,10 @@ const checkT3 = Effect.fn(function* () {
   const wanted = yield* Effect.filter(lists, ({ repos }) => Effect.map(modelWanted("readers", repos).get, Option.isSome));
   const forReaders = new Set([...reviewerLists("readers"), ...wanted].map(({ repos }) => repos));
   const toCheck = BY_LIST.flatMap((role) => lists.filter(({ repos }) => role === "models" || forReaders.has(repos)).map((list) => ({ ...list, role })));
-  // Someone can also ask for a review in a repo that REVIEW leaves out, and that can go by another list.
+  // Someone can also ask for a review in a repo that `review` leaves out, and that can go by another list.
   const others = yield* Effect.filter(
     told.flatMap(({ role, repos }) => {
-      const from = repos === OTHERS ? ["default"] : repos.startsWith("!") ? undefined : REVIEWERS[repos]?.from;
+      const from = repos === OTHERS ? ["default"] : repos.startsWith("!") ? undefined : SETTINGS.reviewers[repos]?.from;
       return from === undefined || lists.some((one) => one.repos === repos) ? [] : [{ role, repos, from }];
     }),
     ({ role, repos }) => Effect.map(modelWanted(role, repos).get, Option.isSome),
@@ -5831,10 +5848,10 @@ const close = Effect.fn(function* (id: string, url: string, lost: boolean) {
 const noteRepos = Effect.fn(function* (prs: ReadonlyArray<Pr>, now: number) {
   const known = new Set((yield* store.entries(REVIEWED, ReviewedRepo)).map(({ key }) => key.slice(REVIEWED.length)));
   for (const repo of new Set(prs.map(({ repo }) => repo))) {
-    if (has(REVIEW, repo) && !known.has(repo)) yield* reviewedRepoOf(repo).set({ since: now });
+    if (has(SETTINGS.review, repo) && !known.has(repo)) yield* reviewedRepoOf(repo).set({ since: now });
   }
   for (const repo of known) {
-    if (has(REVIEW, repo)) continue;
+    if (has(SETTINGS.review, repo)) continue;
     yield* reviewedRepoOf(repo).delete;
     for (const run of yield* runs({ workflow: warning, status: "waiting", keyPrefix: `computers/${repo}/` })) {
       yield* cancel(run.id, "This computer doesn't review it any more.");
@@ -5848,7 +5865,7 @@ const PR_LINK = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+)\/pul
 const ASKS = /^\s*t3rabbit[^\S\n]+review\s*$/i;
 /**
  * Notes that someone wants a review of a PR, which the watcher then starts. Returns why it can't get one, if so. A PR of
- * the user gets all later reviews too, as usual, also in a repo that REVIEW leaves out. Any other gets just this one.
+ * the user gets all later reviews too, as usual, also in a repo that `review` leaves out. Any other gets just this one.
  */
 const addAsk = Effect.fn(function* (which: ReturnType<typeof prNow>, ask: Pick<Ask, "id" | "from" | "to">) {
   const now = yield* Effect.catch(which, (error) => (error.message.includes("Could not resolve") ? Effect.succeed(null) : Effect.fail(error)));
@@ -5868,7 +5885,7 @@ const addAsk = Effect.fn(function* (which: ReturnType<typeof prNow>, ask: Pick<A
     return {
       ...state,
       ...(state.onlyAsked === undefined ? {} : { onlyAsked: Date.now() }),
-      ...(isUser && !has(REVIEW, now.repo) ? { followed: now.repo } : {}),
+      ...(isUser && !has(SETTINGS.review, now.repo) ? { followed: now.repo } : {}),
       asks: [...(state.asks ?? []), { ...ask, at: Date.now(), sha: now.sha }],
     };
   });
@@ -5889,7 +5906,7 @@ const heardIn = new Map<string, { readonly at: number; readonly changed: number 
  */
 const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: string; readonly permission: string; readonly changed: number }>, began: number) {
   const trouble: Array<string> = [];
-  if (REVIEW_ON_COMMENT.length === 0) return trouble;
+  if (SETTINGS.reviewOnComment.length === 0) return trouble;
   const now = Date.now();
   const last = Option.getOrElse(yield* heardEntry.get, () => ({ upTo: began, done: {} as Record<string, number> }));
   const from = Math.max(began, last.upTo - HEAR_AGAIN, now - GIVE_UP);
@@ -5908,7 +5925,7 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
         myName = viewer.login;
         const { nodes, pageInfo } = viewer.issueComments;
         for (const { id, body, createdAt, lastEditedAt, pullRequest } of nodes) {
-          if (pullRequest !== null && lastEditedAt === null && isNew(body, Date.parse(createdAt)) && has(REVIEW_ON_COMMENT, repoOf(pullRequest.url))) found.push({ id, pr: pullRequest.id, url: pullRequest.url, at: Date.parse(createdAt) });
+          if (pullRequest !== null && lastEditedAt === null && isNew(body, Date.parse(createdAt)) && has(SETTINGS.reviewOnComment, repoOf(pullRequest.url))) found.push({ id, pr: pullRequest.id, url: pullRequest.url, at: Date.parse(createdAt) });
         }
         if (!pageInfo.hasNextPage || Date.parse(nodes.at(-1)?.updatedAt ?? 0) < from) break;
         after = pageInfo.endCursor;
@@ -5938,7 +5955,7 @@ const readAsks = Effect.fn(function* (asking: ReadonlyArray<{ readonly repo: str
           for (let page = 1; page <= 20; page++) {
             const all: ReadonlyArray<any> = yield* gh(`repos/${repo}/issues/comments?since=${new Date(from).toISOString()}&per_page=100&page=${page}`);
             for (const { node_id: id, body, user, html_url: link, created_at: createdAt, updated_at: updatedAt } of all) {
-              if (user === null || last.done[id] !== undefined || createdAt !== updatedAt || !isNew(body ?? "", Date.parse(createdAt)) || !PR_LINK.test(link) || !has(REVIEW_ON_COMMENT, repoOf(link))) continue;
+              if (user === null || last.done[id] !== undefined || createdAt !== updatedAt || !isNew(body ?? "", Date.parse(createdAt)) || !PR_LINK.test(link) || !has(SETTINGS.reviewOnComment, repoOf(link))) continue;
               // The user's own isn't over with this, as the list of those can still be without it.
               if (user.login.toLowerCase() === myName?.toLowerCase() || !(yield* canCount(user))) continue;
               // Those times only have seconds, so they miss an edit right after. Someone else can have made that.
@@ -5987,12 +6004,12 @@ const REQUESTS = `query { viewer { login } search(type: ISSUE, first: 100, query
 /** Reads which PRs others ask the user on GitHub to review, if the settings have those reviewed. Returns what went wrong. */
 const readRequests = Effect.fn(function* () {
   const last = yield* requestsEntry.get;
-  if (REVIEW_ON_REQUEST.length === 0) {
+  if (SETTINGS.reviewOnRequest.length === 0) {
     if (Option.isSome(last)) yield* requestsEntry.delete;
     return [];
   }
   const now = Date.now();
-  const repos = JSON.stringify(REVIEW_ON_REQUEST);
+  const repos = JSON.stringify(SETTINGS.reviewOnRequest);
   // Only those from after the setting got to be as it is count. The list has the PRs that changed last, so older ones can turn up any time.
   const before = Option.match(last, { onNone: () => undefined, onSome: (one) => (one.repos === repos ? one : undefined) });
   const { since, done } = before ?? { since: now, done: {} as Record<string, number> };
@@ -6003,7 +6020,7 @@ const readRequests = Effect.fn(function* () {
   for (const { id: pr, url, timelineItems } of typeof found === "string" ? [] : found.search.nodes) {
     const event = timelineItems.nodes.findLast(({ requestedReviewer }: any) => requestedReviewer?.login === found.viewer.login);
     const at = Date.parse(event?.createdAt ?? 0);
-    if (at < from || next[event.id] !== undefined || !has(REVIEW_ON_REQUEST, repoOf(url))) continue;
+    if (at < from || next[event.id] !== undefined || !has(SETTINGS.reviewOnRequest, repoOf(url))) continue;
     const why = yield* Effect.catch(addAsk(prNow(pr), { id: event.id, from: "request" }), ({ message }) => {
       trouble.push(message);
       return Effect.succeed(null);
@@ -6150,7 +6167,7 @@ const look = Effect.fn(function* () {
   let going = 0;
   for (const [id, { key, status }] of active) going += status === "paused" ? 0 : seatsOf(key, repoOf(states.get(id)?.url ?? ""));
   /** Those of others only start when there is room, so that none is ahead of the user's own. */
-  const hasRoom = (isOthers: boolean) => !isOthers || going < REVIEWS_AT_ONCE;
+  const hasRoom = (isOthers: boolean) => !isOthers || going < SETTINGS.reviewsAtOnce;
   /** Notes a PR that gets no review as seen, and stops the one it was getting. A message that is left for a thread still goes there. */
   const pass = Effect.fn(function* (pr: Pr, state: State | undefined, seen: Partial<State>) {
     const run = active.get(pr.id);
@@ -6276,7 +6293,7 @@ const look = Effect.fn(function* () {
     // The user and those they trust don't have to wait, but one ask doesn't get a stranger who goes on pushing more reviews.
     // Who had GitHub ask can be anyone.
     const isAtOnce = isAsked && asks.some((ask) => !isPatient(ask));
-    const isSpent = reviewer === "readOnly" && !isAtOnce && startsOf(state).length >= READ_ONLY_A_DAY;
+    const isSpent = reviewer === "readOnly" && !isAtOnce && startsOf(state).length >= SETTINGS.readOnlyADay;
     if (isPushed || isAsked) {
       const run = yield* reviewOf(pr.id);
       const last = state?.next?.sha === pr.sha ? state.next : undefined;
@@ -6289,7 +6306,7 @@ const look = Effect.fn(function* () {
         yield* showCheck(
           pr,
           "pending",
-          run ? "Waits for the review before it" : isSpent ? `Waits, as this PR got ${count(READ_ONLY_A_DAY, "review")} in 24 hours` : reviewer === "readOnly" ? "Waits until nobody has pushed for 5 minutes" : "About to start",
+          run ? "Waits for the review before it" : isSpent ? `Waits, as this PR got ${count(SETTINGS.readOnlyADay, "review")} in 24 hours` : reviewer === "readOnly" ? "Waits until nobody has pushed for 5 minutes" : "About to start",
         );
       }
       if (run || reviewer === null || isSpent || !hasRoom(isOthers)) continue;
@@ -6474,7 +6491,7 @@ const look = Effect.fn(function* () {
  * one, wouldn't be over before the next run. The first run looks once, to say soon after whether all is set up.
  */
 const keepLooking = Effect.fn(function* () {
-  const every = Number(process.env.T3RABBIT_LOOK_EVERY_MS ?? CHECK_EVERY_SECONDS * 1000);
+  const every = Number(process.env.T3RABBIT_LOOK_EVERY_MS ?? SETTINGS.checkEverySeconds * 1000);
   const end = Date.now() + (Option.isNone(yield* turnedOn.get) ? 0 : 58_000);
   for (let started = 0; ; ) {
     const began = Date.now();
@@ -6502,8 +6519,8 @@ const watch = workflow(
         yield* Effect.ignore(wakeLost(run.id));
         yield* reportTrouble(
           "setting",
-          '"*" does nothing in a `full` list of ALSO_REVIEW, so T3Rabbit ignores it.',
-          Object.entries(ALSO_REVIEW).flatMap(([repo, { full = [] }]) =>
+          '"*" does nothing in a `full` list of `alsoReview`, so T3Rabbit ignores it.',
+          Object.entries(SETTINGS.alsoReview).flatMap(([repo, { full = [] }]) =>
             full.filter(isTooOpen).map((entry) => `"${entry}" for "${repo}": any stranger could then get commands to run on your computer. Name who you trust instead, or move it to \`readOnly\`.`),
           ),
           0,
@@ -6535,11 +6552,11 @@ const watch = workflow(
         yield* Effect.ignore(refreshPending(open));
         yield* reportTrouble(
           "posting",
-          "Some people in ALSO_REVIEW get no reviews, as nothing is posted in these repos.",
-          Object.keys(POSTING).flatMap((list) => {
+          "Some people in `alsoReview` get no reviews, as nothing is posted in these repos.",
+          POSTING.flatMap((list) => {
             const all = unposted.filter((one) => one.list === list).map(({ repo }) => repo);
             const more = all.length > 3 ? ` and ${all.length - 3} more` : "";
-            return all.length === 0 ? [] : [`Add ${all.slice(0, 3).join(", ")}${more} to \`${list}\`, or leave people there out of ALSO_REVIEW.`];
+            return all.length === 0 ? [] : [`Add ${all.slice(0, 3).join(", ")}${more} to \`${list}\`, or leave people there out of \`alsoReview\`.`];
           }),
           0,
         );
@@ -6747,4 +6764,83 @@ const cleanup = workflow(
   }),
 );
 
-export default [review, askForReview, noReview, tellThread, permission, watch, cleanup, warning, welcome];
+// ---- Taking the settings -----------------------------------------------------------------------
+
+/** Says what is wrong with a value, if anything is. `at` is where it is, such as `reviewers["*"].use`. */
+type Check = (value: unknown, at: string) => ReadonlyArray<string>;
+
+const shown = (value: unknown) =>
+  value === undefined ? "missing"
+  : typeof value === "string" ? JSON.stringify(value.length > 80 ? `${value.slice(0, 80)}…` : value)
+  : Array.isArray(value) ? "a list"
+  : typeof value === "object" && value !== null ? "an object"
+  : typeof value === "function" ? "a function"
+  : String(value);
+const must = (be: string, isRight: (value: unknown) => boolean): Check => (value, at) =>
+  isRight(value) ? [] : [`\`${at}\` is ${shown(value)}. It has to be ${be}.`];
+
+const wholeFrom = (from: number) => (value: unknown) => typeof value === "number" && value >= from && (value === Infinity || Number.isInteger(value));
+
+/** An entry that could never match anything is wrong too. */
+const listOfThese = (example: string, rule: string, isRight: (entry: string) => boolean): Check => (value, at) =>
+  Array.isArray(value)
+    ? Array.from(value).flatMap((one) => (typeof one === "string" && isRight(one) ? [] : [`\`${at}\` has ${one === undefined ? "an empty place" : shown(one)} in its list. ${rule}`]))
+    : [`\`${at}\` is ${shown(value)}. It has to be a list, such as ${example}.`];
+const isRepo = (entry: string) => /^!?[\w.*-]+(\/[\w.*-]+)?$/.test(entry) && /[*/]/.test(entry);
+const REPO_RULE = 'It can have "owner/repo", "owner/*" for an account and "*" for all, each with "!" before it to leave that out.';
+const repos = listOfThese('["*"]', REPO_RULE, isRepo);
+const people = (everybody: string) =>
+  listOfThese(
+    '["team"]',
+    `It can have "team", usernames on GitHub such as "octocat", ${everybody}bots such as "dependabot[bot]", each with "!" before it to leave that out.`,
+    (entry) => /^!?[\w*-]+(\[bot\])?$/.test(entry),
+  );
+const models = listOfThese(
+  '["astra", "opus"]',
+  'It can have models such as "opus", "opus:medium" and "opus@claude-work", and "default" for T3 Code\'s default model.',
+  (entry) => {
+    const { name, from } = entryOf(entry);
+    return name !== "" && from !== "" && entry.split("@").length <= 2;
+  },
+);
+
+/** An object with only these in it. All but those in `needed` can be left out. */
+const having = (checks: Readonly<Record<string, Check>>, needed: ReadonlyArray<string> = []): Check => (value, at) => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return [`\`${at}\` is ${shown(value)}. It has to be an object, such as { ${Object.keys(checks)[0]}: … }.`];
+  const its = value as Record<string, unknown>;
+  return [
+    ...Object.keys(its).filter((name) => !Object.hasOwn(checks, name)).map((name) => `\`${at}\` has \`${name}\` in it, which is no setting. It can have ${listOf(Object.keys(checks).map((one) => `\`${one}\``))}.`),
+    ...Object.entries(checks).flatMap(([name, check]) => (its[name] === undefined && !needed.includes(name) ? [] : check(its[name], at === CALL ? name : `${at}.${name}`))),
+  ];
+};
+/** An object with this for each repo. */
+const byRepo = (example: string, check: Check): Check => (value, at) =>
+  typeof value !== "object" || value === null || Array.isArray(value)
+    ? [`\`${at}\` is ${shown(value)}. It has to be an object, such as { ${example} }.`]
+    : Object.entries(value).flatMap(([repo, its]) => [...(isRepo(repo) ? [] : [`\`${at}\` has ${shown(repo)} as a repo. ${REPO_RULE}`]), ...check(its, `${at}[${shown(repo)}]`)]);
+
+const use = must("a whole number from 1 up, or Infinity for all, without quotes", wholeFrom(1));
+const CALL = "t3rabbit({ … })";
+const CHECKS: Readonly<Record<keyof Settings, Check>> = {
+  review: repos,
+  alsoReview: byRepo('"owner/*": { full: ["team"] }', having({ full: people(""), readOnly: people('"*" for everybody, ') })),
+  reviewOnComment: repos,
+  reviewOnRequest: repos,
+  readOnlyADay: must("a whole number from 0 up, or Infinity for no limit, without quotes", wholeFrom(0)),
+  postOnMyRepos: repos,
+  postOnTeamRepos: repos,
+  postOnOtherRepos: repos,
+  checkEverySeconds: must("a number above 0, without quotes", (value) => typeof value === "number" && value > 0),
+  reviewsAtOnce: must("a whole number from 1 up, or Infinity for no limit, without quotes", wholeFrom(1)),
+  reviewers: byRepo('"*": { from: ["astra", "opus"] }', having({ use, from: models }, ["from"])),
+  securityReviewers: byRepo('"*": { from: ["neon", "opus"] }', having({ use, from: models, always: must("true or false, without quotes", (value) => typeof value === "boolean") }, ["from"])),
+  defaultEffort: must(`${LEVELS.map((level) => `"${level}"`).join(", ")} or "default"`, (value) => typeof value === "string" && levelOf(value) !== undefined),
+};
+
+/** What `t3rabbit.ts` calls with its settings. If one is wrong, T3 Code shows what this throws and goes on with what it loaded before. */
+export const t3rabbit = (given: Partial<Settings> = {}) => {
+  const problems = having(CHECKS)(given, CALL);
+  if (problems.length > 0) throw new Error(problems.join("\n"));
+  Object.assign(SETTINGS, Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined)));
+  return [review, askForReview, noReview, tellThread, permission, watch, cleanup, warning, welcome];
+};
