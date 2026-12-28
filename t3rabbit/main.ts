@@ -3702,27 +3702,31 @@ const merged = (all: ReadonlyArray<Finding>, same: ReadonlyArray<ReadonlyArray<n
 };
 /** A finding in a list for its agent. A file's name can have line breaks. */
 const itemOf = ({ where, problem }: Point) => `- ${where.split(LINE).join(" ")}: ${problem.replace(/\n(?=.)/g, "\n  ")}`;
-/** Joins these if there is room. Otherwise each is cut, so that there is something of all. */
-const fit = (parts: ReadonlyArray<string>, room: number) => {
-  const all = parts.join("");
-  return all.length <= room ? all : parts.map((part) => cutTo(part, Math.max(0, Math.floor(room / parts.length) - CUT.length))).join("");
-};
-/** An open comment in a list for its agent, with all it takes to fix it, reply to it and resolve it. */
-const commentItem = (comment: Comment, room: number) => {
-  const replies = comment.replies.map(({ by, says }) => `\n\n  ${by === "reviewer" ? NAME : "You or the user"} replied: ${says.split(LINE).join("\n").replace(/\n(?=.)/g, "\n  ")}`);
-  const link = `\n\n  [Its comment](${comment.url}), thread \`${comment.id}\`\n\n`;
-  return `${fit([itemOf(comment), ...replies], room - link.length)}${link.trimEnd()}`;
-};
+/** These as they are if there is room for all. Otherwise each is cut, so that there is something of all. */
+const fitted = (parts: ReadonlyArray<string>, room: number) =>
+  parts.join("").length <= room ? parts : parts.map((part) => cutTo(part, Math.max(0, Math.floor(room / parts.length) - CUT.length)));
+const fit = (parts: ReadonlyArray<string>, room: number) => fitted(parts, room).join("");
+/** Where a finding is, if its comment couldn't go there and so starts with that. It can be more than one line. */
+const ITS_PLACE = /^\*\*((?:(?!\n\n)[^])+)\*\*\n\n(?=\*\*(?:Major|Minor)(?: · Security)?: )/;
 /**
- * What a message has of a comment, and what a reminder says for it: only its title, place and link. These are read from
- * what the message has, as the user may have said yes to that.
+ * An open comment in a list for its agent, with all it takes to fix it, reply to it and resolve it. `name` is what a
+ * reminder says for it: only its place, title and link. That has nothing that was cut off here, as the user may have said
+ * yes to what is shown.
  */
 const forMessage = (comment: Comment, room: number) => {
-  const item = commentItem(comment, room);
-  const says = item.slice(itemOf({ ...comment, problem: "" }).length).replaceAll("\n  ", "\n");
-  // One that couldn't go on its own lines starts with where they are.
-  const where = /^\*\*(.+)\*\*\n\n\*\*(?:Major|Minor)\b/.exec(says)?.[1] ?? comment.where;
-  return { id: comment.id, item, name: itemOf({ where, problem: linked({ title: titleOf(says), url: comment.url }) }) };
+  const replies = comment.replies.map(({ by, says }) => `\n\n  ${by === "reviewer" ? NAME : "You or the user"} replied: ${says.split(LINE).join("\n").replace(/\n(?=.)/g, "\n  ")}`);
+  const link = `\n\n  [Its comment](${comment.url}), thread \`${comment.id}\`\n\n`;
+  const parts = fitted([itemOf(comment), ...replies], room - link.length);
+  const shown = parts[0]!;
+  const start = itemOf({ where: comment.where, problem: "" });
+  let name = `- [Its comment](${comment.url})`;
+  if (shown.startsWith(start)) {
+    const says = shown.slice(start.length).replaceAll("\n  ", "\n").split(LINE).join("\n");
+    const [all = "", where = comment.where] = ITS_PLACE.exec(says) ?? [];
+    const title = titleOf(says.slice(all.length));
+    name = itemOf({ where, problem: title === "" || title === CUT ? `[Its comment](${comment.url})` : linked({ title, url: comment.url }) });
+  }
+  return { id: comment.id, item: `${parts.join("")}${link.trimEnd()}`, name };
 };
 /** Counts comments by how bad they are, with a link on the count if there is one. */
 const rated = (points: ReadonlyArray<Pick<Found, "severity">>, link?: string) => {
