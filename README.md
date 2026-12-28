@@ -36,15 +36,34 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 ## Install
 
-Copy `t3rabbit.ts` into `~/.t3/workflows/`. T3 Code turns it on as soon as the file is there. PRs that are already open get no review until their next push.
+Copy the `t3rabbit` folder and `t3rabbit.ts` into `~/.t3/workflows/`:
 
-If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3`. Copy the file into `workflows` in that folder, and T3Rabbit finds the rest by itself. If you set `T3CODE_WORKFLOWS` to a folder, copy it into that one instead. If you set it to a file, T3 Code only loads that file, so set it to a folder with both files in it.
+| | What it is | Who changes it |
+|---|---|---|
+| `t3rabbit.ts` | Your [settings](#settings) | You |
+| `t3rabbit/` | All the code | Updates |
+
+T3 Code turns it on as soon as both are there. PRs that are already open get no review until their next push.
+
+If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3`. Copy both into `workflows` in that folder, and T3Rabbit finds the rest by itself. If you set `T3CODE_WORKFLOWS` to a folder, copy them into that one instead. If you set it to a file, T3 Code only loads that file, so set it to a folder that has your file and T3Rabbit in it.
 
 Within two minutes, T3 Code asks you for whatever is missing and says what to do, under **Needs you** in Workflows. Each of these questions goes away by itself once that is fixed. When all is there, it says once that T3Rabbit is on, and how many open PRs it leaves alone. If GitHub is just down, you only hear of it after 30 minutes.
 
-To update, replace the file. T3 Code goes on with the old one until every review that it started is over, which can take 7 days if one waits for a model that doesn't work, or longer if it waits for usage. To get the new one sooner, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
+### Update
 
-To stop it, remove the file.
+Replace the `t3rabbit` folder, and leave `t3rabbit.ts` as it is. Your settings stay, and T3 Code loads the new code without a restart. A new setting has its default until you set it.
+
+T3 Code may go on with the old code until every review that it started is over. That can take 7 days if one waits for a model that doesn't work, or longer if it waits for usage. Until then it doesn't take a changed setting either, and says something like this:
+
+> t3rabbit@10 is no longer defined, and 1 of its runs has not ended. …
+
+To end the wait, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
+
+If the old code still runs and T3 Code says nothing, it read the folder while that was being replaced. Change anything in `t3rabbit.ts`, such as adding an empty line, and save it.
+
+### Remove
+
+Delete `t3rabbit.ts`, and then the `t3rabbit` folder.
 
 ## Usage limits
 
@@ -63,30 +82,41 @@ Reviews count toward the usage of your AI subscriptions. So do security reviews,
 These [settings](#settings) and habits help:
 
 - **One reviewer:** Two reviewers for each PR use about twice as much as one. So does a security review on every push.
-- **Less effort:** `DEFAULT_EFFORT = "medium"` uses less, but may miss more.
-- **Fewer at once:** With `REVIEWS_AT_ONCE = 2`, the others wait their turn. Each reviewer counts, also when several are on the same PR. No PR is skipped. This spreads the usage out, but hardly lowers the total.
-- **Fewer repos:** List only some repos in `REVIEW`, such as `["owner/repo"]`. The others get no reviews.
+- **Less effort:** `defaultEffort: "medium"` uses less, but may miss more.
+- **Fewer at once:** With `reviewsAtOnce: 2`, the others wait their turn. Each reviewer counts, also when several are on the same PR. No PR is skipped. This spreads the usage out, but hardly lowers the total.
+- **Fewer repos:** List only some repos in `review`, such as `["owner/repo"]`. The others get no reviews.
 - **Fewer pushes:** Have your agents push once they are done, not after each commit. Commits that are pushed together get one review.
 
 ## Settings
 
-They are at the top of `t3rabbit.ts`.
+They are in `t3rabbit.ts`. You can change it in T3 Code, on the Workflows page under **Definitions**, or in any editor. It counts as soon as you save it, without a restart:
+
+```ts
+export default t3rabbit({
+  review: ["*", "!owner/repo"],
+  reviewsAtOnce: 2,
+});
+```
+
+A setting that you leave out uses its default. A review that is going on uses a changed setting from its next step. The file that comes with T3Rabbit has an example of each setting, with `//` before it. Take that away to use it.
+
+If a name is misspelled or a value is wrong, T3 Code says which one it is and what it can be. The last good settings stay in use until you fix it.
 
 | Setting | What it does | Default |
 |---|---|---|
-| `REVIEW` | Repos whose PRs get reviewed | All |
-| `ALSO_REVIEW` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
-| `REVIEW_ON_COMMENT` | Repos where the comment `t3rabbit review` [asks for a review](#asking-for-a-review) | All |
-| `REVIEW_ON_REQUEST` | Repos where a PR gets a review when someone [asks you on GitHub](#asking-for-a-review) to review it | None |
-| `READ_ONLY_A_DAY` | How many reviews and answers one PR gets in 24 hours from the [`readOnly` reviewer](#the-reviewer-that-can-only-read) | 10 |
-| `POST_ON_MY_REPOS` | Comment on repos you're an admin of | All |
-| `POST_ON_TEAM_REPOS` | Comment on repos you can push to | None |
-| `POST_ON_OTHER_REPOS` | Comment on any other repo | None |
-| `CHECK_EVERY_SECONDS` | How often it checks GitHub | 15 |
-| `REVIEWS_AT_ONCE` | How many reviewers run at once | No limit |
-| `REVIEWERS` | [The models that review](#reviewers), best first, and how many of them | One of Astra, Opus, Neon, your default model |
-| `SECURITY_REVIEWERS` | The same for [security reviews](#security-reviews) | One of Neon, Astra, Opus, your default model |
-| `DEFAULT_EFFORT` | [How hard](#effort) they think | High |
+| `review` | Repos whose PRs get reviewed | All |
+| `alsoReview` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
+| `reviewOnComment` | Repos where the comment `t3rabbit review` [asks for a review](#asking-for-a-review) | All |
+| `reviewOnRequest` | Repos where a PR gets a review when someone [asks you on GitHub](#asking-for-a-review) to review it | None |
+| `readOnlyADay` | How many reviews and answers one PR gets in 24 hours from the [`readOnly` reviewer](#the-reviewer-that-can-only-read) | 10 |
+| `postOnMyRepos` | Comment on repos you're an admin of | All |
+| `postOnTeamRepos` | Comment on repos you can push to | None |
+| `postOnOtherRepos` | Comment on any other repo | None |
+| `checkEverySeconds` | How often it checks GitHub | 15 |
+| `reviewsAtOnce` | How many reviewers run at once | No limit |
+| `reviewers` | [The models that review](#reviewers), best first, and how many of them | One of Astra, Opus, Neon, your default model |
+| `securityReviewers` | The same for [security reviews](#security-reviews) | One of Neon, Astra, Opus, your default model |
+| `defaultEffort` | [How hard](#effort) they think | High |
 
 In a list, `"*"` is all repos, `"owner/*"` is an account, `"owner/repo"` is one repo, and `"!owner/repo"` leaves one out.
 
@@ -106,26 +136,26 @@ Only fill in the owner, the repo and the number, and never paste the link itself
 
 **On GitHub.** Comment `t3rabbit review` on the PR. The comment has to say just that. It doesn't count if it was edited, or if it is a quote. What was found goes to the thread that has the PR, or to a new one, or is on the PR if someone else opened it. T3Rabbit's one comment on the PR says how it went, also if nothing was found. On someone else's PR that only gets reviews when you ask, it doesn't show that a comment was resolved until the next review.
 
-- **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `REVIEW` leaves out. If that repo gets another name, ask again.
-- **Who can ask:** You can on any PR. People in `full` for a repo in [`ALSO_REVIEW`](#other-peoples-prs) can with a comment, on any PR in that repo, unless `REVIEW` leaves the repo out. The same comment from anyone else does nothing.
-- **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `READ_ONLY_A_DAY` says. T3 Code still asks you before an agent gets what it found. It names the thread, and asks for each one by itself.
-- **What goes on GitHub:** The `POST_ON_…` settings decide that, as for any other PR. Where nothing may be posted, what was found goes to each thread that asked and to the thread that has the PR, or to a new one if there is none.
+- **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `review` leaves out. If that repo gets another name, ask again.
+- **Who can ask:** You can on any PR. People in `full` for a repo in [`alsoReview`](#other-peoples-prs) can with a comment, on any PR in that repo, unless `review` leaves the repo out. The same comment from anyone else does nothing.
+- **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `readOnlyADay` says. T3 Code still asks you before an agent gets what it found. It names the thread, and asks for each one by itself.
+- **What goes on GitHub:** The `postOn…` settings decide that, as for any other PR. Where nothing may be posted, what was found goes to each thread that asked and to the thread that has the PR, or to a new one if there is none.
 - **Asking twice:** If you ask again while a review of the same commit is going on, there is no second one. Everyone who asked gets the result. If you ask again later, the whole PR is reviewed again.
 - **No review:** If the PR is closed, or your account can't see it, the answer says so.
 
 T3Rabbit finds your own comments with one small request, in all repos at once. When this was measured, GitHub had new ones there within a few seconds, so a review starts within about half a minute.
 
-`REVIEW_ON_REQUEST` starts a review when someone picks you as a reviewer on GitHub. It is off, as a busy project can send many. Only requests to you count, not those to a team you are in, and only those from after you changed the setting. As anyone in the repo may have sent it, a stranger's PR waits 5 minutes, and `READ_ONLY_A_DAY` counts. A request doesn't get a commit reviewed again that already has a finished review. A new commit can get one, and so can one whose review failed. Another base branch changes nothing about that. The comment `t3rabbit review` and the command still review the same commit again. If the review is posted on the PR, GitHub takes it as your answer to the request.
+`reviewOnRequest` starts a review when someone picks you as a reviewer on GitHub. It is off, as a busy project can send many. Only requests to you count, not those to a team you are in, and only those from after you changed the setting. As anyone in the repo may have sent it, a stranger's PR waits 5 minutes, and `readOnlyADay` counts. A request doesn't get a commit reviewed again that already has a finished review. A new commit can get one, and so can one whose review failed. Another base branch changes nothing about that. The comment `t3rabbit review` and the command still review the same commit again. If the review is posted on the PR, GitHub takes it as your answer to the request.
 
 ### Other people's PRs
 
-`ALSO_REVIEW` says whose PRs get reviewed besides your own, and by which reviewer, for each repo. It starts empty.
+`alsoReview` says whose PRs get reviewed besides your own, and by which reviewer, for each repo. It starts empty.
 
 ```ts
-const ALSO_REVIEW = {
+alsoReview: {
   "my-company/*": { full: ["team"], readOnly: ["dependabot[bot]"] },
   "auth-ts/auth-ts": { full: ["team", "!octocat"], readOnly: ["*", "!renovate[bot]"] },
-};
+},
 ```
 
 | Reviewer | What it can do |
@@ -144,11 +174,11 @@ const ALSO_REVIEW = {
 
 **People** get the findings as comments on their PR and fix them there. T3Rabbit answers them and you, and nobody else. Only you can say "remember" and "forget". Your threads hear nothing, except of a security problem on a public repo, or that a security review failed there.
 
-As comments are all that people get, their PRs are only reviewed in repos where T3Rabbit may comment. If you can push to a repo but aren't its admin, add it to `POST_ON_TEAM_REPOS` too. T3 Code shows a warning if one is missing.
+As comments are all that people get, their PRs are only reviewed in repos where T3Rabbit may comment. If you can push to a repo but aren't its admin, add it to `postOnTeamRepos` too. T3 Code shows a warning if one is missing.
 
 **Bots** don't fix anything, so their PRs go to a thread, like your own PRs without one. For a bot in `readOnly`, T3 Code [asks you first](#the-reviewer-that-can-only-read) if something was found.
 
-PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `REVIEWS_AT_ONCE`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
+PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `reviewsAtOnce`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
 
 #### The reviewer that can only read
 
@@ -170,11 +200,11 @@ The PR then keeps this reviewer for all later pushes, as what was pushed is stil
 | Codex | On a Mac. Before each review, T3Rabbit checks that the sandbox holds, and Codex has to say that it takes these limits. It isn't used if your computer or company has settings of its own for Codex, such as in `/etc/codex`. On Linux it was never tried, so it isn't used there |
 | Antigravity and all others | No, as nothing was found that limits them enough |
 
-The order in `REVIEWERS` stays, and those that can't be used are left out. If none is left, there is no review, and T3 Code says so. A provider that has environment variables of its own in T3 Code isn't used either. For Codex, its sign-in has to be in `~/.codex/auth.json`, where it is by default.
+The order in `reviewers` stays, and those that can't be used are left out. If none is left, there is no review, and T3 Code says so. A provider that has environment variables of its own in T3 Code isn't used either. For Codex, its sign-in has to be in `~/.codex/auth.json`, where it is by default.
 
 **How it differs.**
 
-- It waits until nobody has pushed for 5 minutes. One PR gets at most `READ_ONLY_A_DAY` reviews and answers in 24 hours, and then waits.
+- It waits until nobody has pushed for 5 minutes. One PR gets at most `readOnlyADay` reviews and answers in 24 hours, and then waits.
 - It has no thread in T3 Code. You see it under Workflows, and what it found where you always do.
 - Nothing is remembered or forgotten from these PRs, as those rules count for all later reviews of the repo.
 - No agent gets the findings until you say so, as an agent can run commands and push, and only the reviewer is limited. T3 Code asks you, and shows all that the agent would get. If you say yes, it goes to the thread that the question names, or to a new one. That agent is told not to run what is in the PR, but nothing else stops it. If you say no, or don't answer for 7 days, that message isn't sent. If other threads [asked for the review](#asking-for-a-review) too, each has a question of its own, so a no to one leaves the others open. A newer push takes the question back, unless the message only reports what was found and asks for no changes. You are asked again if it would go to another thread than you said yes to.
@@ -185,16 +215,16 @@ The order in `REVIEWERS` stays, and those that can't be used are left out. If no
 
 ### Reviewers
 
-`REVIEWERS` says which models review, best first, and how many of them to `use`, for each repo:
+`reviewers` says which models review, best first, and how many of them to `use`, for each repo:
 
 ```ts
-const REVIEWERS = {
+reviewers: {
   "*": { use: 1, from: ["astra", "opus", "neon", "default"] },
   "my-company/*": { use: 2, from: ["astra", "opus:medium", "neon"] },
-};
+},
 ```
 
-- If several repos match, the last one counts, and only that. A repo that none matches, or that one with a `"!"` leaves out, gets T3 Code's default model.
+- If several repos match, the last one counts, and only that. A repo that none matches, or that one with a `"!"` leaves out, as in `"!owner/repo": {}`, gets T3 Code's default model.
 - T3Rabbit takes the first ones that are set up in T3 Code and didn't write the PR. If there are too few, the one that wrote it helps out. `use` is 1 if you leave it out, and `Infinity` is all of them.
 - They all start at the same time, and none sees what the others find. You get one review and one message, with the names of all that took part. If two find the same problem, it is posted once, with both names.
 - If one fails or is at its usage limit, the next one on the list takes its place right away. If none is left, you get what the others found. Only when none of them works does T3Rabbit wait and try again. See [Usage limits](#usage-limits) for when all are out of usage.
@@ -210,23 +240,23 @@ Here Opus and Neon review. If Claude is off or out of usage, Opus on Antigravity
 
 #### Effort
 
-A level can follow a colon: `"neon:xhigh"`, or `"opus@antigravity:high"` with a provider. Without one, `DEFAULT_EFFORT` counts. The levels are `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. If a model doesn't have the one you name, it gets the closest. `"opus:default"` leaves it to the model. Reviews never run in Fast mode.
+A level can follow a colon: `"neon:xhigh"`, or `"opus@antigravity:high"` with a provider. Without one, `defaultEffort` counts. The levels are `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. If a model doesn't have the one you name, it gets the closest. `"opus:default"` leaves it to the model. Reviews never run in Fast mode.
 
-If you mistype a level, T3 Code shows a warning, and the model runs at `DEFAULT_EFFORT`. T3 Code's default model runs as you set it there.
+If you mistype a level after a colon, T3 Code shows a warning, and the model runs at `defaultEffort`, as some models have a colon in their name. T3 Code's default model runs as you set it there.
 
 #### Security reviews
 
-`SECURITY_REVIEWERS` works the same way. They go to other models than the normal review, if there are any.
+`securityReviewers` works the same way. They go to other models than the normal review, if there are any.
 
 Each reviewer is first asked whether the PR needs a security review. If one says yes, it starts right then, while the others go on. A reviewer can also ask for one at the end.
 
 With `always: true`, every push gets one, and nobody is asked:
 
 ```ts
-const SECURITY_REVIEWERS = {
+securityReviewers: {
   "*": { use: 1, from: ["neon", "astra", "opus", "default"] },
   "auth-ts/*": { use: 1, from: ["neon", "opus"], always: true },
-};
+},
 ```
 
 If it can't run just then, you get the rest of the review. The check stays pending until the security review is done, and the PR's comment says that it is still to come. T3Rabbit tries it until it works. If all its reviewers are out of usage, the check, the comment and the message to the thread say when it runs. On a public repo, only the thread hears which model that waits for. If you stop it, both say that the commit got none, until the next push gets one. Replies alone don't get one.
@@ -246,17 +276,17 @@ A reviewer reads code that others may have written, so it shouldn't run just any
 
 ## More than one computer
 
-You can run T3Rabbit on several computers, as long as each repo is reviewed by only one of them. Otherwise every push gets a review from each. Split the repos with `REVIEW`:
+You can run T3Rabbit on several computers, as long as each repo is reviewed by only one of them. Otherwise every push gets a review from each. Split the repos with `review`:
 
 ```ts
 // One computer: everything except auth-ts
-const REVIEW = ["*", "!auth-ts/*"];
+review: ["*", "!auth-ts/*"],
 
 // The other: only auth-ts
-const REVIEW = ["auth-ts/*"];
+review: ["auth-ts/*"],
 ```
 
-- Split `REVIEW_ON_COMMENT` and `REVIEW_ON_REQUEST` the same way, or both computers review a PR that you ask for.
+- Split `reviewOnComment` and `reviewOnRequest` the same way, or both computers review a PR that you ask for.
 - If a computer is off, its repos wait until it is back.
 - Threads on another computer only get messages if the two are linked in T3 Code.
 - If T3Rabbit sees that another computer reviews the same repo, it says so in T3 Code, once per repo. Both go on reviewing until you leave the repo out on one of them.

@@ -5,6 +5,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -32,7 +33,7 @@ import { WorkflowAgentError,
   WorkflowAgents,
 } from "./.t3code/apps/server/src/workflows/WorkflowAgents.ts";
 import * as WorkflowEngine from "./.t3code/apps/server/src/workflows/WorkflowEngine.ts";
-import { loadDefinitions } from "./.t3code/apps/server/src/workflows/WorkflowRuntime.ts";
+import * as WorkflowRuntime from "./.t3code/apps/server/src/workflows/WorkflowRuntime.ts";
 import * as Workflows from "./.t3code/apps/server/src/workflows/Workflows.ts";
 import type { WorkflowRun } from "./.t3code/apps/server/src/workflows/WorkflowStore.ts";
 
@@ -50,6 +51,11 @@ export interface World {
   readonly asides: ReadonlyArray<AgentTurnInput>;
   readonly server: <A>(
     use: (workflows: Workflows.Workflows["Service"]) => Effect.Effect<A, Workflows.WorkflowError>,
+  ) => Effect.Effect<A, Workflows.WorkflowError>;
+  /** One lifetime of a server whose workflows folder is `directory`. It watches that, as T3 Code does, and `files` is what the editor there uses. */
+  readonly watching: <A>(
+    directory: string,
+    use: (workflows: Workflows.Workflows["Service"], files: WorkflowRuntime.WorkflowDefinitions["Service"]) => Effect.Effect<A, Workflows.WorkflowError>,
   ) => Effect.Effect<A, Workflows.WorkflowError>;
   /** The run once it is in one of these states, or nothing after ten seconds. */
   readonly reaches: (
@@ -180,12 +186,19 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
     turns,
     asides,
     server: (use) =>
-      loadDefinitions(file, ++lifetimes).pipe(
+      WorkflowRuntime.loadDefinitions(file, ++lifetimes).pipe(
         Effect.orDie,
         Effect.provideService(Path.Path, path),
         Effect.flatMap((loaded) =>
           Effect.scoped(Effect.provide(Effect.flatMap(Workflows.Workflows, use), engine(loaded))),
         ),
+      ),
+    watching: (directory, use) =>
+      WorkflowRuntime.make(Effect.succeed(engine), directory, Effect.succeed(true)).pipe(
+        Effect.flatMap((made) => use(Context.get(made, Workflows.Workflows), Context.get(made, WorkflowRuntime.WorkflowDefinitions))),
+        Effect.scoped,
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
       ),
     reaches: (workflows, runId, ...statuses) =>
       workflows
@@ -206,7 +219,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
 });
 
 const problemsWith = Effect.fn("gradeWorkflow.problemsWith")(function* (file: string, entry: Case) {
-  const loaded = yield* Effect.result(loadDefinitions(file));
+  const loaded = yield* Effect.result(WorkflowRuntime.loadDefinitions(file));
   if (loaded._tag === "Failure") {
     return [`The file does not load: ${String(loaded.failure.cause)}`];
   }

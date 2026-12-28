@@ -9,5 +9,5 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true
   },
-  "files": ["check.ts", "globals.d.ts"]
+  "files": ["check/t3rabbit.ts", "globals.d.ts"]
 }
