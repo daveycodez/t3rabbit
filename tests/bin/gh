@@ -41,6 +41,8 @@ if (a.join(" ") === "api -i user") {
   // An account whose company wants another sign-in.
   if (p.refused) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   // GitHub can't be reached. With a number, only after it told so many times more what a PR is.
+  // Something changes right before this answer, after so many others.
+  if (s.viewThen) { if (--s.viewThen.left < 0) { Object.assign(p, s.viewThen.pr); delete s.viewThen; } save(); }
   if (typeof s.viewDown === "number" && s.viewDown > 0) { s.viewDown--; if (s.viewDown === 0) s.viewDown = true; save(); } else if (s.viewDown) die("could not connect");
   say({ repository: { pullRequest: { id: idOf(p), state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
@@ -59,11 +61,11 @@ if (a.join(" ") === "api -i user") {
       nodes: all.slice(from, from + 2).map((p) => p.hidden ? null : nodeOf(p)) }; };
   /** The last 3 threads before this one. */
   const older = (p, to = (p.threads ?? []).length) => ({ pageInfo: { hasPreviousPage: to > 3, startCursor: String(Math.max(0, to - 3)) }, nodes: (p.threads ?? []).slice(Math.max(0, to - 3), to).map((t) => ({ id: t.id, isResolved: t.resolved })) });
-  if (q.includes("on IssueComment {")) { const c = s.comments?.find((c) => c.id === v.id); say({ node: c ? { pullRequest: { id: idAt(c.url) }, body: c.body, lastEditedAt: c.edited ? c.updatedAt : null, author: c.by === null ? null : { __typename: c.by?.endsWith("[bot]") ? "Bot" : "User", login: c.by?.replace("[bot]", "") ?? "me" } } : null }); }
+  if (q.includes("on IssueComment {")) { const c = s.comments?.find((c) => c.id === v.id); say({ node: c ? { pullRequest: { id: c.pr ?? idAt(c.url) }, body: c.body, lastEditedAt: c.edited ? c.updatedAt : null, author: c.by === null ? null : { __typename: c.by?.endsWith("[bot]") ? "Bot" : "User", login: c.by?.replace("[bot]", "") ?? "me" } } : null }); }
   else if (q.includes("issueComments")) {
     // The newest first, two to a page, as GitHub does it by when they changed.
     const all = (s.comments ?? []).filter((c) => c.by === undefined).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)), from = v.after ? +v.after : 0;
-    say({ repository: { id: `R ${v.owner}/${v.name}` }, viewer: { id: s.account ?? "U1", login: "me", issueComments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map((c) => ({ id: c.id, body: c.body, createdAt: c.createdAt, updatedAt: c.updatedAt, lastEditedAt: c.edited ? c.updatedAt : null, pullRequest: c.isIssue ? null : { id: idAt(c.url), url: c.url } })) } } });
+    say({ repository: { id: `R ${v.owner}/${v.name}` }, viewer: { id: s.account ?? "U1", login: "me", issueComments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map((c) => ({ id: c.id, body: c.body, createdAt: c.createdAt, updatedAt: c.updatedAt, lastEditedAt: c.edited ? c.updatedAt : null, pullRequest: c.isIssue ? null : { id: c.pr ?? idAt(c.url), url: c.url } })) } } });
   } else if (q.includes("user-review-requested")) say({ viewer: { login: "me" }, search: { nodes: open.filter((p) => p.requests?.length && !p.isFar).map((p) => ({ url: p.url, timelineItems: { nodes: p.requests.map(({ id, at = "2026-01-01T00:00:00Z", of = "me" }) => ({ id, createdAt: at, requestedReviewer: { login: of } })) } })) } });
   else if (q.includes("{ state url number")) {
     const p = s.prs.find((p) => [p.repo, p.movedFrom].includes(`${v.owner}/${v.name}`) && p.number === v.number); if (!p || p.gone) die("Could not resolve to a PullRequest"); if (s.viewDown) die("could not connect"); say({ repository: { pullRequest: { state: p.state, ...nodeOf(p) } } });

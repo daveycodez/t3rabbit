@@ -3,6 +3,7 @@ const fs = require("fs"), a = process.argv.slice(2);
 if (a.includes("--base-dir")) fs.appendFileSync(process.env.FAKE + "/folders.log", a[a.indexOf("--base-dir") + 1] + "\n");
 if (a[0] === "auth") {
   fs.appendFileSync(process.env.FAKE + "/auth.log", a.join(" ") + "\n");
+  while (a.includes("orchestration:operate") && fs.existsSync(process.env.FAKE + "/hold-sign-in")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   if (a[2] === "issue") console.log(JSON.stringify({ sessionId: `sess-${fs.readFileSync(process.env.FAKE + "/auth.log", "utf8").split("\n").length - 1}`, token: a.includes("mcp-client") ? "tok-1" : "tok-app" }));
   process.exit(0);
 }
@@ -19,6 +20,14 @@ if (a[0] === "thread" && a[1] === "start") {
   fs.writeFileSync(at + ".t3", JSON.stringify(f)); fs.renameSync(at + ".t3", at);
   if (how) { console.error(how === "lost" ? "no answer in time" : how === "no default" ? "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models." : "origin/main is no branch"); process.exit(1); }
   console.log(JSON.stringify({ threadId: id, projectId: "p1", runId: "r-new" })); process.exit(0);
+}
+if (a[0] === "usage" && a[1] === "limits") {
+  const f = JSON.parse(fs.readFileSync(process.env.FAKE + "/state.json", "utf8"));
+  fs.appendFileSync(process.env.FAKE + "/usage.log", "x");
+  if (f.usageSays !== undefined) { console.log(f.usageSays); process.exit(0); }
+  if (!f.usage) { console.error("no answer for me@secret.dev"); process.exit(1); }
+  // `usage` has the windows of each provider. The rest is only there to see that it goes nowhere.
+  console.log(JSON.stringify({ readAt: new Date().toISOString(), cached: true, accounts: Object.entries(f.usage).map(([id, windows]) => ({ id: `home:${id}`, driver: id, displayName: "secret-name", email: "me@secret.dev", plan: "secret-plan", limits: { checkedAt: new Date().toISOString(), windows } })), quotaSources: [], notices: [] })); process.exit(0);
 }
 if (a[0] === "environment") { const f = JSON.parse(fs.readFileSync(process.env.FAKE + "/state.json", "utf8")); console.log(JSON.stringify(f.devices ?? [])); process.exit(0); }
 const s = JSON.parse(fs.readFileSync(process.env.FAKE + "/state.json", "utf8"));

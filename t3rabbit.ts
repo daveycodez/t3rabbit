@@ -193,6 +193,10 @@ const PUSHER_WAIT = 2 * MINUTE;
 const SETTLE_WAIT = 5 * MINUTE;
 /** How often such a review is tried if every model fails, as something in the PR can be why. */
 const READ_ONLY_ROUNDS = 5;
+/** Usage can be back sooner than T3 Code said, so that is looked at this often while a review waits for it. */
+const ASK_USAGE_EVERY = 30 * MINUTE;
+/** A provider can take a moment to notice that its time has come. */
+const BACK_WAIT = MINUTE;
 /** Something has to fail for this long before it is worth telling the user. */
 const TROUBLE_WAIT = 30 * MINUTE;
 
@@ -205,6 +209,23 @@ const Author = Schema.Struct({
   environment: Schema.optional(Schema.String),
 });
 type Author = typeof Author.Type;
+
+const Model = Schema.Struct({
+  instanceId: Schema.String,
+  model: Schema.String,
+  options: Schema.Array(Schema.Struct({ id: Schema.String, value: Schema.Union([Schema.String, Schema.Boolean]) })),
+});
+type Model = typeof Model.Type;
+
+/** A model that is out of usage. */
+const Out = Schema.Struct({
+  model: Model,
+  /** When it has some again by the turn that failed, if that said so. */
+  said: Schema.NullOr(Schema.Number),
+  /** The same by what T3 Code reads of its usage. Absent if that doesn't say that it is out. */
+  read: Schema.optional(Schema.NullOr(Schema.Number)),
+});
+type Out = typeof Out.Type;
 
 const Pr = Schema.Struct({
   url: Schema.String,
@@ -240,7 +261,7 @@ const Status = Schema.Struct({
   run: Schema.String,
   sha: Schema.String,
   is: Schema.Literals(["reviewing", "reviewed", "ended"]),
-  /** Why it ended early, or can't go on. */
+  /** Why it ended early, or can't go on. While it is "reviewing", what it waits for. */
   why: Schema.optional(Schema.String),
   /** The review that said so. One that only read a reply since goes by the same status. */
   endedBy: Schema.optional(Schema.String),
@@ -343,10 +364,10 @@ const State = Schema.Struct({
   unsecured: Schema.optional(Schema.String),
   /**
    * A security review that every push gets, and that couldn't run yet. It is tried until it works or there is a newer push.
-   * `by` has the models that did the rest.
+   * `by` has the models that did the rest, and `outs` those that are out of usage, if it waits for that.
    */
   owed: Schema.optional(
-    Schema.Struct({ sha: Schema.String, since: Schema.Number, tries: Schema.Number, notBefore: Schema.Number, why: Schema.String, by: Schema.Array(Schema.String) }),
+    Schema.Struct({ sha: Schema.String, since: Schema.Number, tries: Schema.Number, notBefore: Schema.Number, why: Schema.String, by: Schema.Array(Schema.String), outs: Schema.Array(Out) }),
   ),
   /** What only went to the thread and may still be open, and what its agent said to that. */
   kept: Schema.optional(Schema.Array(Kept)),
@@ -436,6 +457,11 @@ const Stuck = Schema.Struct({
   paused: Schema.Boolean,
   /** Whether its check says so by now. */
   shown: Schema.optional(Schema.Boolean),
+  /**
+   * What it says if it waits for usage, and the same with the day, as `says` no longer has that once it is today. `newsTo` is
+   * the thread that has the PR, if that hears of it too. Once that is over, `isOver` stays until a reviewer is at it again.
+   */
+  waits: Schema.optional(Schema.Struct({ says: Schema.String, for: Schema.String, newsTo: Schema.NullOr(Author), isOver: Schema.optional(Schema.Boolean) })),
 });
 
 const At = Schema.Struct({ environmentId: Schema.String, threadId: Schema.String });
@@ -480,6 +506,9 @@ const REPOS = "t3rabbit/repo/";
 const UNTOLD = "t3rabbit/untold/";
 const STUCK = "t3rabbit/stuck/";
 const REVIEWED = "t3rabbit/reviewed-repo/";
+const TROUBLE = "t3rabbit/trouble/";
+/** The kind of trouble that is only that reviews wait for usage, with what they say. */
+const USAGE = "usage/";
 const stateOf = (url: string) => store.entry(`${PRS}${url}`, State);
 /** What is known of a PR while another one has its address and it isn't seen under a new one, by GitHub's id for it. `closed` is since when. */
 const LEFT = "t3rabbit/left/";
@@ -525,7 +554,7 @@ const computerIn = (repository: { readonly id: string }, viewer: { readonly id: 
     (secret) => createHmac("sha256", Option.getOrThrow(secret)).update(`${viewer.id} ${repository.id}`).digest("hex").slice(0, 32),
   );
 /** Since when something has kept failing. */
-const troubleOf = (kind: string) => store.entry(`t3rabbit/trouble/${kind}`, Schema.Number);
+const troubleOf = (kind: string) => store.entry(`${TROUBLE}${kind}`, Schema.Number);
 /** Since when a review lacks a model, or one that can only read, by its list of reviewers. Setup asks for one by the settings alone. */
 const modelWanted = (role: "models" | "readers", repos: string) => store.entry(`t3rabbit/${role === "models" ? "model" : "reader"}-wanted/${encodeURIComponent(repos)}`, Schema.Number);
 /** Changes what is known of a PR, if anything is. */
@@ -1915,6 +1944,11 @@ const pageOf = ({ repo, number }: Pick<Pr, "repo" | "number">) => `https://githu
 /** Puts one up and returns whether it is there now. Nothing depends on it, so a failure is let go. */
 const showCheck = (pr: Pr, state: Parameters<typeof putCheck>[1], says: string, link?: string) =>
   pr.checks ? Effect.map(Effect.option(Effect.retry(putCheck(pr, state, says, link), { times: 2 })), Option.isSome) : Effect.succeed(false);
+/** Says on a commit that has no status how its review goes, if that may be posted now. If GitHub can't tell, it stays as it is. */
+const showPending = Effect.fn(function* (pr: Pr, says: string) {
+  const now = Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
+  if (now !== undefined && whyOff(pr, now) === "") yield* showCheck(pr, "pending", says);
+});
 /** When to try something again that GitHub didn't take. */
 const retryAt = (tries: number) => Date.now() + (tries < 3 ? 1 : 60) * MINUTE;
 /** Says on a commit that has no status why its review ended, if its check is pending. What was said first is why. */
@@ -1983,7 +2017,8 @@ const statusSays = (pr: Pr, state: State, status: Omit<Status, "run">, { comment
   );
   const commit = `\`${sha.slice(0, 7)}\``;
   const all = [...forMe.map((one) => `- ${NEEDS_ME} ${linked(one)}`), ...open.map((one) => `- **Open:** ${linked(one)}`)];
-  const lines = all.length === 0 || changed || is === "reviewing" ? [] : [
+  const isWaiting = is === "reviewing" && status.why !== undefined;
+  const lines = all.length === 0 || changed || (is === "reviewing" && !isWaiting) ? [] : [
     ...all.slice(0, MOST_LINES),
     ...(all.length > MOST_LINES ? [`- And ${all.length - MOST_LINES} more.`] : []),
     ...(fixed > 0 ? [`- **Fixed:** ${fixed}`] : []),
@@ -1991,13 +2026,15 @@ const statusSays = (pr: Pr, state: State, status: Omit<Status, "run">, { comment
   // On a public repo, nobody is told who did a security review.
   const names = [...by, ...(pr.isPrivate ? securedBy : [])];
   const comment = (first: string) => `${signed(names.length === 0 ? null : listOf(names))}${[first, ...(lines.length === 0 ? [] : [lines.join("\n")])].join("\n\n")}`;
-  if (is === "reviewing") return { check: "pending" as const, says: "Reviewing", comment: comment(`Reviewing ${commit}…`) };
+  if (is === "reviewing") return { check: "pending" as const, says: status.why ?? "Reviewing", comment: comment(isWaiting ? `${commit}: ${status.why}` : `Reviewing ${commit}…`) };
   const isOwed = state.owed?.sha === sha;
   const why = whyNone(state, status, pr.repo) ?? (!isOwed ? undefined : !now.open ? CLOSED : now.sha !== sha ? REPLACED : undefined);
+  // On a public repo, nobody is told who does a security review.
+  const owes = (isOwed && saysBack("The security review", state.owed!.outs, pr.isPrivate)) || STILL_OWED;
   if (why !== undefined) return { check: "error" as const, says: why, comment: comment(`${commit}: ${why}`) };
   // On a public repo, only the thread and T3 Code say that a security review failed.
   const counts = changed ? "" : `${countsOf({ ...pr, isPrivate: pr.isPrivate && !state.kept?.length }, forMe.length, open.length, status.onlyReads === true)}${pr.isPrivate && state.unsecured !== undefined ? ". The security review failed" : ""}`;
-  const rest = isOwed ? `. ${STILL_OWED}` : "";
+  const rest = isOwed ? `. ${owes}` : "";
   return {
     check: isOwed ? ("pending" as const) : ("success" as const),
     says: `${counts === "" ? "Reviewed" : `${counts[0]!.toUpperCase()}${counts.slice(1)}`}${rest}`,
@@ -2190,17 +2227,17 @@ const t3Origin = Effect.flatMap(ownServer, (server) =>
   ),
 );
 /**
- * The same, for what deletes something: this fails if there is any doubt that the folder is that of the T3 Code that this
+ * The same, for what changes something: this fails if there is any doubt that the folder is that of the T3 Code that this
  * runs in. `runId` is the run that asks, which only the database in use has as one that still goes on.
  */
-const surelyOwnOrigin = Effect.fn(function* (runId: string) {
+const surelyOwnOrigin = Effect.fn(function* (runId: string, name: "t3rabbit-cleanup" | "t3rabbit-watch") {
   const server = yield* ownServer;
   const [own] = yield* rowsOf(
-    "SELECT run.run_id FROM workflow_runs AS run WHERE run.run_id = $runId AND run.workflow = 't3rabbit-cleanup' AND run.ended_at IS NULL",
-    { runId },
+    "SELECT run.run_id FROM workflow_runs AS run WHERE run.run_id = $runId AND run.workflow = $name AND run.ended_at IS NULL",
+    { runId, name },
   );
   if (server?.pid !== process.pid || own === undefined) {
-    return yield* Effect.fail(new Error("T3Rabbit can't tell whether the folder that it found is that of this T3 Code, so it deletes nothing."));
+    return yield* Effect.fail(new Error("T3Rabbit can't tell whether the folder that it found is that of this T3 Code, so it changes nothing there."));
   }
   return yield* originOf(server.origin, true);
 });
@@ -2675,13 +2712,6 @@ const isQueued = (run: { readonly id: string }) =>
 
 // ---- Which model reviews -----------------------------------------------------------------------
 
-const Model = Schema.Struct({
-  instanceId: Schema.String,
-  model: Schema.String,
-  options: Schema.Array(Schema.Struct({ id: Schema.String, value: Schema.Union([Schema.String, Schema.Boolean]) })),
-});
-type Model = typeof Model.Type;
-
 /** The providers that make models, and the words that theirs go by. Any other one is only used if the list names it. */
 const MAKERS: Record<string, RegExp> = {
   codex: /^(gpt|codex|o\d|astra|sol|terra|luna)$/,
@@ -3147,6 +3177,133 @@ const reportNoModel = Effect.fn(function* (role: "models" | "readers", repos: st
     0,
   );
 });
+
+// ---- Reviewers that are out of usage --------------------------------------------------------------
+
+const Account = Schema.Struct({
+  id: Schema.String,
+  driver: Schema.String,
+  limits: Schema.Struct({
+    windows: Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        usedPercent: Schema.optional(Schema.NullOr(Schema.Number)),
+        resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
+        overageAllowed: Schema.optional(Schema.NullOr(Schema.Boolean)),
+        modelIds: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+        providerIds: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+      }),
+    ),
+  }),
+});
+type Account = typeof Account.Type;
+/**
+ * What T3 Code last read of each account's usage. It has names and email addresses too, and none of them leaves this. An
+ * account that looks different than this knows, as in another version of T3 Code, is left out. So is all of another T3 Code.
+ */
+const readUsage = Effect.orElseSucceed(
+  Effect.flatMap(Effect.andThen(ownServer, sh("t3", ["usage", "limits", "--base-dir", T3_HOME])), (out) =>
+    disk(async () =>
+      (JSON.parse(out).accounts as ReadonlyArray<unknown>).flatMap((one): ReadonlyArray<Account> => {
+        const account = Option.getOrUndefined(Schema.decodeUnknownOption(Account)(one));
+        return account === undefined || account.limits.windows.length === 0 ? [] : [account];
+      }),
+    ),
+  ),
+  (): ReadonlyArray<Account> => [],
+);
+/** The account of a provider. Two providers with the same login are one there, so it can be missing. */
+const accountOf = (accounts: ReadonlyArray<Account>, { instanceId }: Model) => accounts.find(({ id }) => id.endsWith(`:${instanceId}`));
+/**
+ * When a model has usage again by that: once every window that is full and counts for it has reset. That is null if one of
+ * them doesn't say when, and nothing if none is full or its account isn't there. It goes by the same rules as T3 Code.
+ */
+const backAt = (account: Account | undefined, { model }: Model): number | null | undefined => {
+  if (account === undefined) return undefined;
+  const { driver, limits: { windows } } = account;
+  const has = (...ids: ReadonlyArray<string>) => windows.some(({ id }) => ids.includes(id));
+  // What can be paid for on top of a plan is no limit of the plan.
+  const extra = has("five_hour", "seven_day") ? "monthly_spend" : has("primary", "secondary") ? "individual" : undefined;
+  const counts = ({ id, modelIds, providerIds }: (typeof windows)[number]) =>
+    id !== extra &&
+    (modelIds?.includes(model) ?? true) &&
+    (providerIds?.includes(model.split("/")[0]!) ?? true) &&
+    // "seven_day_opus" is only for Opus.
+    (!id.startsWith("seven_day_") || model.toLowerCase().replace(/[^a-z0-9]+/g, "_").includes(id.slice("seven_day_".length))) &&
+    // Antigravity counts Gemini apart from the models of others.
+    (driver !== "antigravity" || !/^(?:gemini|3p)-/.test(id) || id.startsWith("gemini-") === model.startsWith("gemini-"));
+  const full = windows
+    .filter((one) => (one.usedPercent ?? 0) >= 100 && one.overageAllowed !== true && counts(one))
+    .map(({ resetsAt }) => Date.parse(resetsAt ?? ""))
+    .filter((at) => !(at <= Date.now()));
+  return full.length === 0 ? undefined : full.some(Number.isNaN) ? null : Math.max(...full);
+};
+/** When a model has usage again: the later of the two times, as far as they are known. */
+const backOf = ({ said, read = null }: Out) => (said === null || read === null ? (said ?? read) : Math.max(said, read));
+/** Whether a model that just failed is out of usage, by the thread it had, if any, and by what T3 Code read. If not, or nobody knows, this is null. */
+const whetherOut = Effect.fn(function* (model: Model, thread: Thread | undefined) {
+  const { lastErrorClass, usageLimitResetAt }: any = thread === undefined ? {} : yield* Effect.orElseSucceed(
+    withTools(async (call) => (await call("t3_thread_read", { threadId: thread.threadId, limit: 1, runLimit: 1 })).thread ?? {}),
+    () => ({}),
+  );
+  const read = backAt(accountOf(yield* readUsage, model), model);
+  const said = Date.parse(usageLimitResetAt);
+  if (lastErrorClass !== "usage_limit" && read === undefined) return null;
+  return { model, said: lastErrorClass === "usage_limit" && said > Date.now() ? said : null, ...(read === undefined ? {} : { read }) } as Out;
+});
+/** Those of them that say when they are back, the first one first. */
+const byTime = (outs: ReadonlyArray<Out>) =>
+  outs.flatMap((out) => { const at = backOf(out); return at === null ? [] : [{ model: out.model, at }]; }).sort((a, b) => a.at - b.at);
+/** The one that is back first. Without a time for each of them, nobody knows which that is. */
+const firstBack = (outs: ReadonlyArray<Out>) => { const all = byTime(outs); return all.length < outs.length ? undefined : all[0]; };
+/** The same ones by what T3 Code read since, or none once it is time to try them again. */
+const stillOut = Effect.fn(function* (outs: ReadonlyArray<Out>) {
+  const first = firstBack(outs);
+  if (first === undefined || first.at + BACK_WAIT <= Date.now()) return [];
+  const accounts = yield* readUsage;
+  const now = outs.map(({ read: last, ...out }): Out | null => {
+    const was = last === undefined ? out : { ...out, read: last };
+    const account = accountOf(accounts, out.model);
+    // One that it can't tell about just now stays as it was.
+    if (account === undefined) return was;
+    const read = backAt(account, out.model);
+    if (read === undefined) {
+      // It never said so, or only that limit is over, and the turn failed on one that takes longer.
+      if (last === undefined || (last !== null && last <= Date.now() && out.said !== null && out.said > Date.now())) return out;
+      return null;
+    }
+    // The first time it says, which can come after it only said that it is out.
+    if (last === undefined || last === null) return { ...out, read };
+    // The same as before: a few seconds more or less are no other time.
+    if (read === null || Math.abs(read - last) < 5 * MINUTE) return was;
+    // It is another limit by now, so what the turn said doesn't count any more.
+    return { ...out, said: null, read };
+  });
+  return now.some((one) => one === null) ? [] : (now as ReadonlyArray<Out>);
+});
+/**
+ * How long to wait for them: until the next look at their usage, or until it is time. If one of them doesn't say when,
+ * that is `minutes`, or less if another one is back before that.
+ */
+const waitFor = (outs: ReadonlyArray<Out>, minutes: number) => {
+  const [first] = byTime(outs);
+  const most = firstBack(outs) === undefined ? minutes * MINUTE : ASK_USAGE_EVERY;
+  return first === undefined ? most : Math.max(1000, Math.min(first.at + BACK_WAIT - Date.now(), most));
+};
+/** A time for people who may be in another time zone, with its day if that isn't today, or if it `hasDay` always. */
+const timeOf = (at: number, hasDay = false) => {
+  // One that is a few seconds before the hour is the hour.
+  const time = new Date(Math.round(at / MINUTE) * MINUTE);
+  const isToday = !hasDay && time.toDateString() === new Date(Date.now()).toDateString();
+  return `${isToday ? "" : `on ${time.toLocaleDateString("en-US", { month: "short", day: "numeric" })} `}at ${time.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZoneName: "short" }).replace(/\s/g, " ")}`;
+};
+/** When a review runs, if that is known: "The review runs at 3:00 PM PST, when GPT-6.3 Astra is back". */
+const saysBack = (what: string, outs: ReadonlyArray<Out>, isNamed = true, hasDay = false) => {
+  const first = firstBack(outs);
+  return first === undefined ? undefined : `${what} runs ${timeOf(first.at, hasDay)}${isNamed ? `, when ${nameOf(first.model.model)} is back` : ""}`;
+};
+const saysOut = (outs: ReadonlyArray<Out>, hasDay = false) => `Every reviewer is out of usage. ${saysBack("The review", outs, true, hasDay) ?? "The review is tried again"}.`;
+const saysSecurityOut = (outs: ReadonlyArray<Out>) => `Every security reviewer is out of usage. ${saysBack("The security review", outs) ?? "The security review is tried again"}.`;
 
 // ---- A reviewer that can only read --------------------------------------------------------------
 
@@ -3681,6 +3838,8 @@ type Went = {
   readonly isStopped: boolean;
   /** Why none has worked. */
   readonly why: string;
+  /** All that were tried, if each of them is out of usage. */
+  readonly outs: ReadonlyArray<Out>;
   /** Whether that is as there is none that could, with what to tell the user of that. */
   readonly isMissing: boolean;
   readonly details: ReadonlyArray<string>;
@@ -3750,6 +3909,35 @@ const endAsks = Effect.fn(function* (url: string, end: End) {
 /** An open comment of an earlier review, or a point that only its thread was told, by the name a reviewer knows it by. */
 type Open = { readonly name: string; readonly comment: Comment | null; readonly point: Kept };
 
+/**
+ * Tells the PR's thread, and those that asked for the review, that it waits for usage, or that it goes on. Each only once for a
+ * review, however often this is called, and there is nothing to do for it.
+ */
+const tellNews = Effect.fn(function* (pr: Pr, runId: string, what: "waits" | "back", to: Author | null, message: string) {
+  const told = new Set<string>();
+  const tellOne = (author: Author, asker?: string) => {
+    const its = `${author.environment ?? ""} ${author.threadId}`;
+    if (told.has(its)) return Effect.void;
+    told.add(its);
+    return start(
+      tellThread,
+      { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, ...(asker === undefined ? {} : { to: asker }), about: runId, since: Date.now(), tries: 0, notBefore: 0, url: pr.url, repo: pr.repo, author, isNews: true },
+      { key: `${pr.url}@${runId}/${what}${suffixOf({ to: asker })}`, subject: pr.url },
+    );
+  };
+  if (to !== null) yield* tellOne(to);
+  const { asks = [] } = Option.getOrElse(yield* stateOf(pr.url).get, (): Partial<State> => ({}));
+  const asked = asks.flatMap((ask) => (ask.run === runId && ask.to !== undefined ? [ask.to] : []));
+  if (asked.length === 0) return;
+  // Nothing stops for this. While the review waits, the next look at the usage tries again.
+  const all = yield* Effect.option(allThreads([], [], asked, false));
+  if (Option.isNone(all)) return;
+  for (const asker of asked) {
+    const at = all.value.nowAt(asker);
+    if (at !== null) yield* tellOne(at, asker);
+  }
+});
+
 const review = workflow(
   "t3rabbit",
   {
@@ -3816,9 +4004,8 @@ const review = workflow(
           if (pr.of === "security") return yield* showStatus(pr);
           // Someone replied to a comment of long ago, and nothing is known of any review since. So its commit gets no check either.
           if (pr.of === "replies" && Option.getOrUndefined(state)?.status === undefined) return;
-          // The checkout can take a while. If GitHub can't tell just now, it goes on saying that this one waits.
-          const now = Option.getOrUndefined(yield* Effect.option(prNow(pr.url)));
-          if (now !== undefined && whyOff(pr, now) === "") yield* showCheck(pr, "pending", "Reviewing");
+          // The checkout can take a while.
+          yield* showPending(pr, "Reviewing");
         }),
       );
     }
@@ -3840,9 +4027,9 @@ const review = workflow(
     /**
      * Has the first models on a list that can do a job do it, at the same time, each in its own thread, which T3 Code leaves
      * out of the sidebar. When one fails, for instance on a usage limit, the next one that isn't at it takes its place right
-     * away. If there is none, those that worked have to do.
+     * away. If there is none, those that worked have to do. `beside` starts with each of them, once it has its place.
      */
-    const goRound = Effect.fn(function* (job: Job, able: Ready, round = 1, tries = 0) {
+    const goRound = Effect.fn(function* (job: Job, able: Ready, round = 1, tries = 0, beside?: (begins: Turn) => Effect.Effect<void, any, any>) {
       const { name, list, use, ask, first: question, onSecurity } = job;
       const { unsure, guarded } = able;
       const first = firstOf(able, use, tries);
@@ -3888,6 +4075,11 @@ const review = workflow(
           why.includes("turn was stopped") && !why.includes("it was not done after") ? { is: "stopped" as const }
           : /is disabled for project/.test(why) ? { is: "off" as const, why }
           : { is: "failed" as const, why: `${nameOf(model.model)}: ${why}` };
+        const fails = Effect.fn(function* (why: string, thread?: Thread) {
+          const how = failed(why);
+          if (how.is !== "failed") return how;
+          return { ...how, out: yield* step(`${its}: is it out of usage?`, { returns: Schema.NullOr(Out) }, whetherOut(model, thread)) };
+        });
         const works = step(
           `${its}: works`,
           { returns: Schema.Void },
@@ -3900,7 +4092,7 @@ const review = workflow(
           // It is asked once, so whether a security review is needed comes with the review.
           const { brief, returns } = ask(isFirst);
           const read: any = yield* step.try(its, { returns }, readWith(pr, model, run.id, its, files.paths, brief, returns, job.timeout === undefined ? 60 : 10, job.isApart === true));
-          if (read.outcome === "failed") return failed(read.reason);
+          if (read.outcome === "failed") return yield* fails(read.reason);
           const { value } = read;
           if (value.needsSecurityReview) yield* onSecurity?.(value.securityReason) ?? Effect.void;
           yield* works;
@@ -3922,7 +4114,7 @@ const review = workflow(
         }
         const { brief, returns } = ask(isFirst);
         const got: any = yield* agent.try(its, { ...where, brief, returns, quiet: "10 minutes", timeout: job.timeout ?? "1 hour" } as any);
-        if (got.outcome === "failed") return failed(got.reason);
+        if (got.outcome === "failed") return yield* fails(got.reason, got.thread);
         // It may only have seen now that one is needed.
         if (got.value.needsSecurityReview) yield* onSecurity?.(clean(got.value.securityReason)) ?? Effect.void;
         yield* works;
@@ -3935,26 +4127,31 @@ const review = workflow(
         within(
           "t3rabbit-reviewers",
           { limit: Math.min(REVIEWS_AT_ONCE, Number.MAX_SAFE_INTEGER) },
-          Effect.gen(function* () {
+          Effect.map(Effect.all([Effect.gen(function* () {
             const failed: Array<string> = [];
+            const outs: Array<Out | null> = [];
             const off: Array<Extract<Effect.Success<ReturnType<typeof take>>, { is: "off" }>> = [];
             let turn = begins;
             for (let isAlone = false; ; ) {
               const went: Effect.Success<ReturnType<typeof take>> = yield* take(turn, at === 0, round === 1 && (failed.length === 0 || !isAlone || job.isBeside === true));
-              if (went.is === "done" || went.is === "gone" || went.is === "stopped") return { went, failed, off, nth: turn.nth };
+              if (went.is === "done" || went.is === "gone" || went.is === "stopped") return { went, failed, outs, off, nth: turn.nth };
               if (went.is === "off") off.push(went);
-              else failed.push(went.why);
+              else {
+                failed.push(went.why);
+                outs.push("out" in went ? (went.out as Out | null) : null);
+              }
               const after: Effect.Success<ReturnType<typeof takeOver>> = yield* takeOver(turn, went.is);
-              if (after.next === null) return { went: null, failed, off, nth: turn.nth };
+              if (after.next === null) return { went: null, failed, outs, off, nth: turn.nth };
               turn = after.next;
               isAlone = after.isAlone;
             }
-          }),
+          }), beside?.(begins) ?? Effect.void], { concurrency: "unbounded" }), ([went]) => went),
         ),
       );
       const all = yield* Effect.all(places, { concurrency: "unbounded" });
       const ends = all.map(({ went }) => went);
       const failed = [...(able.failed === null ? [] : [able.failed]), ...all.flatMap((one) => one.failed)];
+      const outs = all.flatMap((one) => one.outs);
       const off = all.flatMap((one) => one.off);
       // Those that are off for the repo's project, by the time the list was read or by its turn.
       const blocked = [...able.off, ...off.flatMap((one) => ("project" in one ? [one] : []))];
@@ -3967,6 +4164,8 @@ const review = workflow(
         gone: ends.flatMap((end) => (end?.is === "gone" ? [end.gone] : []))[0] ?? "",
         isStopped: ends.some((end) => end?.is === "stopped"),
         why: !isMissing ? failed.join("\n") : which.length > 0 ? ALL_OFF : onlyReads ? NO_READER : NO_MODEL,
+        // One that T3 Code can't tell about may have usage left.
+        outs: able.failed === null && unsure === null && outs.every((one) => one !== null) ? (outs as ReadonlyArray<Out>) : [],
         isMissing,
         details:
           which.length > 0
@@ -3980,22 +4179,75 @@ const review = workflow(
       } as Went;
     });
 
+    /** By the clock, so that it is over too once the computer wakes up. */
+    const aMinute = Effect.suspend(() => {
+      const end = Date.now() + MINUTE;
+      return Effect.whileLoop({ while: () => Date.now() < end, body: () => Effect.sleep("1 second"), step: () => {} });
+    });
+    /** Shows on GitHub that the review waits for usage, or that it goes on. */
+    const showWait = Effect.fn(function* (waits: string | undefined) {
+      let isIts = false;
+      yield* setStatus(pr.url, (last) => {
+        isIts = pr.shows && last?.run === run.id;
+        return isIts ? { ...last!, sha: pr.sha, is: "reviewing", why: waits, endedBy: undefined } : last;
+      });
+      if (isIts) yield* showStatus(pr, { isOn: true });
+      else if (pr.shows || pr.of !== "replies") yield* showPending(pr, waits ?? "Reviewing");
+    });
     /**
-     * Has a job done. Once all models have failed at it, they are tried again every hour for as long as the commit is still
-     * the one to review, or until there were `most` rounds. The first round can be over already, as `went`, or have something
-     * `beside` it, and then the models for it are known.
+     * Has a job done. Once all models have failed at it, they are tried again every hour, or once the first of them has usage
+     * again if they are all out of it. That goes on for as long as the commit is still the one to review, or until there were
+     * `most` rounds. The first round can be over already, as `went`, or have something `beside` it, and then the models for it
+     * are known.
      */
     const reviewing = Effect.fn(function* (job: Job, most: number, begun: { readonly ready?: Ready; readonly went?: Went; readonly beside?: (goes: Effect.Effect<Went, any, any>, round: number, first: ReadonlyArray<Turn>) => Effect.Effect<Went, any, any> } = {}) {
       const { name } = job;
       let tries = 0;
+      let hasWaited = false;
       for (let round = 1; ; round++) {
         const again = round === 1 ? "" : ` ${round}`;
         let went: Went;
         if (round === 1 && begun.went !== undefined) went = begun.went;
         else {
           const ready = round === 1 && begun.ready !== undefined ? begun.ready : yield* readyFor(job, round);
-          const goes = goRound(job, ready, round, tries);
           const first = firstOf(ready, job.use);
+          let isShown = false;
+          /**
+           * Everything goes on saying that it waits until a reviewer is at it for a minute, as one that is still out fails right
+           * away. Each of them has its own minute, and only the first to get there shows it.
+           */
+          const goesOn = Effect.fn(function* (begins: Turn) {
+            let at: number | null = begins.nth;
+            for (let minute = 1; at !== null; minute++) {
+              const its = `${begins.nth === tries + 1 ? "" : ` ${begins.nth}`}${minute === 1 ? "" : `, minute ${minute}`}`;
+              // The end of a sleep has T3 Code start over any step that runs then, and the whole review by one that can only read is one.
+              yield* onlyReads ? step(`${name}${again}: is one back?${its}`, { returns: Schema.Void }, aMinute) : sleep(`${name}${again}: is one back?${its}`, "1 minute");
+              const before: number = at;
+              at = yield* step(
+                `${name}${again}: one is back${its}`,
+                { returns: Schema.NullOr(Schema.Number) },
+                Effect.gen(function* () {
+                  const turns = Option.getOrUndefined(yield* turnsOf(run.id).get)?.[`${name} ${round}`] ?? [begins];
+                  let turn = begins;
+                  // Whoever has its place by now.
+                  for (let next: Turn | undefined = begins; next !== undefined; next = turns.find(({ after }) => after === turn.nth)) turn = turns.find(({ nth }) => nth === next!.nth) ?? next;
+                  if (turn.is !== "on") return null;
+                  if (turn.nth !== before) return turn.nth;
+                  if ((yield* stillSo(pr)) !== "" || isShown) return null;
+                  isShown = true;
+                  const show = Effect.gen(function* () {
+                    yield* stuckOf(run.id).delete;
+                    yield* showWait(undefined);
+                    yield* tellNews(pr, run.id, "back", newsTo, `${signed(null)}${nameOf(turn.model.model)} is back and has started reviewing ${linkTo(pr)}.`);
+                  });
+                  // If that fails, the next try or another one shows it.
+                  yield* Effect.onError(show, () => Effect.sync(() => { isShown = false; }));
+                  return null;
+                }),
+              );
+            }
+          });
+          const goes = goRound(job, ready, round, tries, hasWaited ? goesOn : undefined);
           went = yield* begun.beside !== undefined && first.length > 0 ? begun.beside(goes, round, first) : goes;
         }
         const { did, gone, isStopped, isMissing, why, details } = went;
@@ -4019,21 +4271,44 @@ const review = workflow(
         }
         tries = went.tries;
         if (round === most) return { did, failed: why };
-        yield* step(
-          `${name}${again}: failed`,
-          { returns: Schema.Void },
-          Effect.asVoid(
-            stuckOf(run.id).update((before) => ({
-              since: Option.isSome(before) ? before.value.since : Date.now(),
-              ...(Option.isSome(before) && before.value.shown ? { shown: true } : {}),
-              why: `${label}: ${why}`,
-              paused: false,
-            })),
-          ),
-        );
-        yield* sleep(`${name}${again}: wait`, round < 3 ? "5 minutes" : "1 hour");
-        const after = yield* step(`${name}${again}, after the wait: still so?`, { returns: Schema.String }, stillSo(pr));
-        if (after !== "") return yield* skip(after);
+        // The findings of the others don't wait for a security review that one of them asked for.
+        let outs = name === "security" ? [] : went.outs;
+        hasWaited = outs.length > 0;
+        for (let look = 1; ; look++) {
+          const nth = look === 1 ? "" : ` ${look}`;
+          const wait = yield* step(
+            `${name}${again}: failed${nth}`,
+            { returns: Schema.Number },
+            Effect.gen(function* () {
+              const waits = outs.length === 0 ? undefined : saysOut(outs);
+              const before = Option.getOrUndefined(yield* stuckOf(run.id).get);
+              const isSame = before !== undefined && (before.waits === undefined) === (waits === undefined);
+              yield* stuckOf(run.id).set({
+                since: isSame ? before.since : Date.now(),
+                ...(isSame && before.shown ? { shown: true } : {}),
+                why: `${label}: ${waits ?? why}`,
+                paused: false,
+                ...(waits === undefined ? {} : { waits: { says: waits, for: saysOut(outs, true), newsTo } }),
+              });
+              if (waits !== undefined || before?.waits !== undefined) yield* showWait(waits);
+              if (waits !== undefined) yield* tellNews(pr, run.id, "waits", newsTo, `${signed(linkTo(pr))}${waits}`);
+              return waitFor(outs, round < 3 ? 5 : 60);
+            }),
+          );
+          yield* sleep(`${name}${again}: wait${nth}`, wait);
+          const after = yield* step(`${name}${again}, after the wait${nth}: still so?`, { returns: Schema.String }, stillSo(pr));
+          if (after !== "") return yield* skip(after);
+          if (outs.length > 0) {
+            outs = yield* step(
+              `${name}${again}, after the wait${nth}: still out?`,
+              { returns: Schema.Array(Out) },
+              Effect.tap(stillOut(outs), (left) =>
+                left.length > 0 ? Effect.void : stuckOf(run.id).update((last) => Option.getOrUndefined(Option.map(last, (is) => (is.waits === undefined ? is : { ...is, waits: { ...is.waits, isOver: true } })))),
+              ),
+            );
+          }
+          if (outs.length === 0) break;
+        }
       }
     });
     const rule = reviewersFor(REVIEWERS, pr.repo);
@@ -4071,6 +4346,8 @@ const review = workflow(
     ].map((one, index) => ({ name: `E${index + 1}`, ...one }));
     /** Whether it is for someone else to change. A bot's PR gets a thread that does so if the settings have it reviewed, but not just as someone asked. */
     const isTheirs = pr.by !== undefined || pr.isOnce === true;
+    /** The thread that hears the news. One that has someone else's PR but didn't ask hears nothing. */
+    const newsTo = isTheirs ? null : pr.author;
     const WHO = { reviewer: "The reviewer", agent: !isTheirs ? "The agent or its user" : "The user", opener: `@${pr.by}, who opened the PR,` };
     /** Each further line starts with a bar, so that none can look like the reply of another. */
     const barred = (says: string) => says.split(LINE).join("\n  | ");
@@ -4370,10 +4647,18 @@ const review = workflow(
       }),
     };
 
+    /** Why a security review is owed, and when to try it again: after so many minutes, or by when there is usage again. */
+    const owes = (outs: ReadonlyArray<Out>, why: string, minutes: number) => ({
+      outs,
+      notBefore: Date.now() + waitFor(outs, minutes),
+      why: `${label}: ${outs.length === 0 ? why : saysSecurityOut(outs)}`,
+    });
+
     let reviews: ReadonlyArray<Did> = [];
     let secured: ReadonlyArray<Did> = [];
     /** Why the security review that is needed hasn't worked, if so. */
     let noSecurity: string | null = null;
+    let securityOuts: ReadonlyArray<Out> = [];
     if (isLate) {
       const job = securityJob(before.state.owed?.by ?? []);
       // The first try was beside the rest, and each run since is another one.
@@ -4385,8 +4670,12 @@ const review = workflow(
           "again later",
           { returns: Schema.Void },
           Effect.asVoid(
-            note(pr.url, (state) =>
-              state.owed === undefined ? state : { ...state, owed: { ...state.owed, tries: state.owed.tries + 1, notBefore: Date.now() + (state.owed.tries < 1 ? 5 : 60) * MINUTE, why: `${label}: ${went.why}` } },
+            Effect.andThen(
+              note(pr.url, (state) =>
+                state.owed === undefined ? state : { ...state, owed: { ...state.owed, tries: state.owed.tries + 1, ...owes(went.outs, went.why, state.owed.tries < 1 ? 5 : 60) } },
+              ),
+              // It can say another time now, or none.
+              pr.shows ? showStatus(pr, { isOn: true }) : Effect.void,
             ),
           ),
         );
@@ -4464,6 +4753,7 @@ const review = workflow(
           if (first.gone !== "") return yield* skip(first.gone);
           if (first.isStopped) return yield* stop(STOPPED);
           noSecurity = first.why;
+          securityOuts = first.outs;
           // One that every push gets is tried by a run of its own, as neither what was found nor the next push waits for it.
           if (!security.always || pr.isOnce) ({ did: secured, failed: noSecurity } = yield* reviewing(securityJob(did.map(({ by }) => by)), 3, { went: first }));
         }
@@ -4596,7 +4886,7 @@ const review = workflow(
           ...state,
           ...(isLate ? { answer, unread } : { reviewed: { sha: pr.sha, base: files.base }, ...(onlyReads ? {} : { full: pr.sha }) }),
           ...(isSecured ? { secured: { sha: pr.sha, base: files.base } }
-            : isOwed ? { owed: { sha: pr.sha, since: Date.now(), tries: 0, notBefore: Date.now() + 5 * MINUTE, why: `${label}: ${noSecurity}`, by: reviews.map((one) => one.by) } }
+            : isOwed ? { owed: { sha: pr.sha, since: Date.now(), tries: 0, by: reviews.map((one) => one.by), ...owes(securityOuts, noSecurity ?? "", 5) } }
             : noSecurity === null ? {}
             : { unsecured: reason ?? "" }),
           kept: [...kept, ...stillKept.map(({ point }) => point)],
@@ -4620,7 +4910,7 @@ const review = workflow(
     const itemWith = (point: Point, reason = "") => fit([itemOf(point), reason && `\n\n  Still needed: ${reason}`], roomEach);
     const list = [...kept.map((point) => itemWith(point)), ...askAgain.map(({ point, reason }) => itemWith(point, reason))].join("\n\n");
     const inThread = kept.length + askAgain.length;
-    const also = isOwed ? " The security review can't run just now, and comes once it can." : lacks ? " The security review failed, so the next review tries it again." : "";
+    const also = isOwed ? ` ${securityOuts.length > 0 ? yield* step("when the security review runs", { returns: Schema.String }, Effect.sync(() => saysSecurityOut(securityOuts))) : "The security review can't run just now, and comes once it can."}` : lacks ? " The security review failed, so the next review tries it again." : "";
     /** Whoever else opened the PR deals with its comments. */
     const asks = !isTheirs && posted.length + forAgent.length > 0;
     const news =
@@ -4731,6 +5021,8 @@ const review = workflow(
 // ---- Telling the thread ------------------------------------------------------------------------
 
 const MESSAGE = "t3rabbit-message";
+/** What the key of a message has that is only news. */
+const NEWS = /\/(?:started|waits|back)(?: |$)/;
 /** The thread that the key of a message names, if that is a report for one. */
 const threadIn = (key: string) => key.split(" ")[1] ?? "";
 /**
@@ -4746,7 +5038,7 @@ const tellThread = workflow(
       url: Schema.String,
       repo: Schema.String,
       author: Author,
-      /** Whether it only says that a review has started. */
+      /** Whether it only says that a review has started, waits or goes on. */
       isNews: Schema.Boolean,
     }),
   },
@@ -4768,7 +5060,8 @@ const tellThread = workflow(
       { returns: Schema.Void },
       Effect.gen(function* () {
         for (const older of yield* runs({ workflow: MESSAGE, keyPrefix: `${url}@`, status: "waiting" })) {
-          if (older.id !== run.id && threadIn(older.key) === (told.to ?? "") && (yield* isQueued(older))) yield* cancel(older.id, "There is a newer message.");
+          // What was found still has to be dealt with, whatever the news.
+          if (older.id !== run.id && threadIn(older.key) === (told.to ?? "") && (!told.isNews || NEWS.test(older.key)) && (yield* isQueued(older))) yield* cancel(older.id, "There is a newer message.");
         }
       }),
     );
@@ -4986,9 +5279,9 @@ const isByList = (kind: string) => BY_LIST.some((role) => role === kind);
 /** Those that someone may do without. */
 const OPTIONAL: ReadonlyArray<string> = ["private", "readers", "default"] satisfies ReadonlyArray<Need>;
 
-/** Warns once a day while something keeps failing, or just once about models and what someone may do without, and takes it back once it works. */
+/** Warns once a day while something keeps failing, or just once about models, usage and what someone may do without, and takes it back once it works. */
 const reportTrouble = Effect.fn(function* (
-  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}`,
+  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}` | `${typeof USAGE}${string}`,
   problem: string,
   details: ReadonlyArray<string>,
   wait = TROUBLE_WAIT,
@@ -5002,7 +5295,7 @@ const reportTrouble = Effect.fn(function* (
     }
     return;
   }
-  const once = /^(?:models|readers|off)\//.test(kind) || OPTIONAL.includes(kind);
+  const once = /^(?:models|readers|off)\//.test(kind) || kind.startsWith(USAGE) || OPTIONAL.includes(kind);
   const now = Date.now();
   // Several reviews can find out at once.
   const began = Option.getOrElse(yield* entry.update((since) => Option.getOrElse(since, () => now)), () => now);
@@ -5035,7 +5328,45 @@ const isWhole = (key: string, { url, sha }: Pr) => key.startsWith(`${url}@${sha}
 const reviewOf = (url: string) =>
   Effect.map(runs({ workflow: review, keyPrefix: `${url}@`, limit: 10 }), (all: ReadonlyArray<Listed>) => all.find(({ endedAt }) => endedAt === null));
 
-/** Tells the user about reviews that can't go on, here and on the PR. They are tried again until they can. */
+/**
+ * The reviews that T3 Code has put aside although nothing in them waits. One that is at a step isn't put aside, however long
+ * that takes, and one that waits or is paused has another status.
+ */
+const asideNow = Effect.map(
+  rowsOf(
+    `SELECT run.run_id AS id FROM workflow_runs AS run
+     JOIN cluster_messages AS message ON message.entity_id = run.run_id AND message.entity_type = 'Workflow/' || run.engine_tag
+     WHERE run.workflow = 't3rabbit' AND run.status = 'running' AND run.ended_at IS NULL AND message.tag = 'run' AND message.processed = 1`,
+    {},
+  ),
+  (rows): ReadonlyArray<string> => rows.map(({ id }) => id),
+);
+/** Those of the last look. T3 Code can be about to go on with one, but not for a whole minute. */
+let aside: ReadonlyArray<string> = [];
+/**
+ * Has reviews go on that T3 Code lost. When one reviewer's turn ends just as a step of another is about to start, T3 Code can
+ * take that step for one that waits, and then nothing starts it any more.
+ */
+const wakeLost = Effect.fn(function* (runId: string) {
+  const before = aside;
+  aside = yield* asideNow;
+  const lost = aside.filter((id) => before.includes(id));
+  if (lost.length === 0) return;
+  const origin = yield* surelyOwnOrigin(runId, "t3rabbit-watch");
+  const { sessionId, token } = yield* signIn("5m", ["--scope", "orchestration:operate", "--label", "t3rabbit reviews"]);
+  yield* Effect.gen(function* () {
+    for (const id of lost) {
+      if ((yield* surelyOwnOrigin(runId, "t3rabbit-watch")) !== origin) return;
+      // T3 Code would also resume one that is paused by now, which isn't for this to decide.
+      if ((yield* asideNow).includes(id)) yield* askApp(origin, token, "workflows.resume", { runId: id });
+    }
+  }).pipe(Effect.ensuring(signOut(sessionId)));
+});
+
+/**
+ * Tells the user about reviews that can't go on, here and on the PR. They are tried again until they can. One that only
+ * waits for usage has said so on the PR itself, and isn't stuck.
+ */
 const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
   const now = Date.now();
   const paused: ReadonlyArray<Listed> = [
@@ -5047,10 +5378,16 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     yield* stuckOf(run.id).update((before) => ({ ...(Option.isSome(before) ? before.value : { since: now }), why, paused: true }));
   }
   const details: Array<string> = [];
+  /** What those that wait for usage say, once for each thing that they wait for. */
+  const waits = new Map<string, string>();
   for (const { key, value } of yield* store.entries(STUCK, Stuck)) {
     const id = key.slice(STUCK.length);
     if (value.paused && !paused.some((run) => run.id === id)) {
       yield* stuckOf(id).delete;
+      continue;
+    }
+    if (value.waits !== undefined && !value.paused) {
+      waits.set(value.waits.for, value.waits.says);
       continue;
     }
     if (now - value.since < TROUBLE_WAIT) continue;
@@ -5066,6 +5403,11 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     }
     if (isShown) yield* stuckOf(id).update((last) => (Option.isSome(last) ? { ...last.value, shown: true } : undefined));
   }
+  for (const { key } of yield* store.entries(`${TROUBLE}${USAGE}`, Schema.Number)) {
+    const its = key.slice(`${TROUBLE}${USAGE}`.length);
+    if (!waits.has(its)) yield* reportTrouble(`${USAGE}${its}`, its, []);
+  }
+  for (const [its, says] of waits) yield* reportTrouble(`${USAGE}${its}`, says, ["There is nothing to do. The reviews that wait are on the Workflows page."], 0);
   yield* reportTrouble("stuck", "PR reviews are stuck. You can resume or cancel them on the Workflows page.", details, 0);
 });
 
@@ -5256,7 +5598,7 @@ const askFor = Effect.fn(function* (needs: Needs) {
 const listsWithoutModel = Effect.suspend(() =>
   Effect.map(
     Effect.forEach(BY_LIST, (role) => {
-      const prefix = `t3rabbit/trouble/${role}/`;
+      const prefix = `${TROUBLE}${role}/`;
       return Effect.map(store.entries(prefix, Schema.Number), (all) => all.map(({ key }) => ({ role, repos: decodeURIComponent(key.slice(prefix.length)) })));
     }),
     (all) => all.flat(),
@@ -5838,6 +6180,14 @@ const look = Effect.fn(function* () {
       // A second one of the same commit would find the same.
       yield* changeAsks(pr.url, (last) => last.map((ask) => (ask.run === undefined && ask.sha === pr.sha ? { ...ask, run: run.id } : ask)));
       asks = [];
+      // The others know already if it waits for usage. If that is over, but no reviewer is at it yet, the time has passed.
+      const waits = Option.getOrUndefined(yield* stuckOf(run.id).get)?.waits;
+      if (waits !== undefined && !waits.isOver) yield* tellNews(pr, run.id, "waits", waits.newsTo, `${signed(linkTo(pr))}${waits.says}`);
+    }
+    if (run && !run.key.startsWith(`${pr.url}@${pr.sha}`) && Option.getOrUndefined(yield* stuckOf(run.id).get)?.waits !== undefined) {
+      // It only waits for usage, for a commit that a newer push replaced. The next look starts the one of that push.
+      yield* cancel(run.id, REPLACED);
+      continue;
     }
     const waiting = asks.filter((ask) => ask.run === undefined);
     asks = waiting.filter((ask) => ask.sha === pr.sha);
@@ -5852,7 +6202,17 @@ const look = Effect.fn(function* () {
     }
     if (isOn && state?.onlyAsked !== undefined) yield* change(pr.url, { onlyAsked: undefined });
     const isNewer = state?.sha !== pr.sha;
-    const owed = !isNewer && state.owed?.sha === pr.sha && state.owed.notBefore <= now ? state.owed : undefined;
+    let owed = !isNewer && state.owed?.sha === pr.sha && state.owed.notBefore <= now ? state.owed : undefined;
+    if (owed !== undefined && owed.outs.length > 0) {
+      const outs = yield* stillOut(owed.outs);
+      if (outs.length > 0) {
+        const why = `${pr.repo}#${pr.number}: ${saysSecurityOut(outs)}`;
+        const isSame = why === owed.why;
+        yield* note(pr.url, (last) => (last.owed?.sha === pr.sha ? { ...last, owed: { ...last.owed, outs, why, notBefore: now + waitFor(outs, 60) } } : last));
+        if (!isSame && pr.posts) yield* showStatus(pr);
+        owed = undefined;
+      }
+    }
     const isNew = isNewer || state.unread !== undefined || state.latest !== latest || owed !== undefined || isAsked;
     if (!isNew && !run) continue;
     // Also while its review goes on, which can take days if a reviewer keeps failing.
@@ -6100,7 +6460,7 @@ const keepLooking = Effect.fn(function* () {
 const watch = workflow(
   "t3rabbit-watch",
   { version: 1, payload: Tick, triggers: [every("1 minute")], concurrency: 1 },
-  Effect.fn(function* ({ scheduledAt }) {
+  Effect.fn(function* ({ scheduledAt }, run) {
     // Runs that had to wait for a slow one would each make the next wait too. The one after it is due by now.
     const late = yield* step("late?", { returns: Schema.Boolean }, Effect.sync(() => Date.now() - Date.parse(scheduledAt) >= MINUTE));
     if (late) return yield* skip("The next one is due already.");
@@ -6109,6 +6469,8 @@ const watch = workflow(
       "report trouble",
       { returns: Schema.Void },
       Effect.gen(function* () {
+        // The next look tries again.
+        yield* Effect.ignore(wakeLost(run.id));
         yield* reportTrouble(
           "setting",
           '"*" does nothing in a `full` list of ALSO_REVIEW, so T3Rabbit ignores it.',
@@ -6282,7 +6644,7 @@ const isSurelyOld = Effect.fn(function* (threadId: string, origin: string) {
 
 /** Deletes copies of repos that no review has used for as long, and none that is still going needs. */
 const deleteOldRepos = Effect.fn(function* (runId: string) {
-  yield* surelyOwnOrigin(runId);
+  yield* surelyOwnOrigin(runId, "t3rabbit-cleanup");
   const folder = join(CHECKOUTS, "repos");
   for (const name of (yield* listing(folder)) ?? []) {
     // Every review fetches first.
@@ -6316,7 +6678,7 @@ const cleanup = workflow(
       "delete old review threads",
       { returns: Schema.Number },
       Effect.gen(function* () {
-        const origin = yield* surelyOwnOrigin(run.id);
+        const origin = yield* surelyOwnOrigin(run.id, "t3rabbit-cleanup");
         if (!(yield* knowsAll(origin))) {
           return yield* Effect.fail(new Error("T3 Code keeps its threads in a way that T3Rabbit doesn't know, so it deletes none."));
         }
@@ -6335,7 +6697,7 @@ const cleanup = workflow(
             if (Date.now() > end) break;
             // Much can change while others are deleted, and while T3 Code is asked.
             if (!(yield* isSurelyOld(threadId, origin))) continue;
-            if ((yield* surelyOwnOrigin(run.id)) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed, so T3Rabbit deletes no more."));
+            if ((yield* surelyOwnOrigin(run.id, "t3rabbit-cleanup")) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed, so T3Rabbit deletes no more."));
             if (Date.now() > end) break;
             yield* deleteThread(origin, token, threadId);
             count++;
