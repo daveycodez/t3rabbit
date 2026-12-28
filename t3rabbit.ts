@@ -5483,13 +5483,12 @@ const messageOf = (run: { readonly id: string }) =>
     Effect.flatMap(rowsOf("SELECT input_json AS input FROM workflow_runs JOIN workflow_steps AS step USING (run_id) WHERE run_id = $run AND step.name = 'tell' AND step.status = 'running'", { run: run.id }), ([row]) => Schema.decodeUnknownEffect(Schema.fromJsonString(Untold))(row?.input)),
     () => null,
   );
-/** Ends what is going on for a PR. Returns the review that it ended, if any. */
+/** Ends what is going on for a PR. */
 const end = Effect.fn(function* (url: string) {
   const run = yield* reviewOf(url);
   // One that is done and only has to tell those who asked still does.
   const isTelling = Option.match(yield* stateOf(url).get, { onNone: () => false, onSome: ({ asks = [] }) => asks.some((ask) => ask.isTold === true && ask.run === run?.id) });
-  const ended = isTelling ? undefined : run?.id;
-  if (ended !== undefined) yield* cancel(ended, CLOSED);
+  if (run && !isTelling) yield* cancel(run.id, CLOSED);
   for (const message of yield* runs({ workflow: MESSAGE, keyPrefix: `${url}@`, status: "waiting" })) {
     if (threadIn(message.key) !== "" || !(yield* isQueued(message))) continue;
     const told = yield* messageOf(message);
@@ -5501,16 +5500,15 @@ const end = Effect.fn(function* (url: string) {
   if (Option.isSome(left)) yield* reportClosed(url, left.value);
   // A review can leave one right now, which the watcher then finds.
   yield* untoldOf(url).update((last) => (Option.isSome(last) && Option.isSome(left) && last.value.about === left.value.about && last.value.tries === left.value.tries ? undefined : Option.getOrUndefined(last)));
-  return ended;
 });
 /**
- * Says why there is no review to all who asked and don't hear of one. Those that a review tells what it found do, and one
- * that was `ended` just now says so itself to those it was for. Someone can have joined a review that was done by then.
+ * Says why there is no review to all who asked, but for those that one tells what it found. A review that is ended says so
+ * itself to those it was for, but it can have been over right before that. Nobody hears it twice, as `refuse` goes by the ask.
  */
-const refuseRest = Effect.fn(function* (url: string, why: string, ended: string | undefined) {
+const refuseRest = Effect.fn(function* (url: string, why: string) {
   const asks = Option.match(yield* stateOf(url).get, { onNone: () => [], onSome: ({ asks = [] }) => asks });
-  const rest = asks.filter(({ run, isTold }) => !isTold && (run === undefined || run !== ended));
-  yield* refuse(url, rest, why);
+  const rest = asks.filter(({ isTold }) => !isTold);
+  yield* Effect.forEach(rest, (ask) => refuse(url, [ask], why, ask.run), { discard: true });
   yield* changeAsks(url, (now) => now.filter(({ id }) => !rest.some((one) => one.id === id)));
 });
 /** Does so for one that isn't open any more, and says so to those who still wait for a review. Returns whether it is that, or still open, or gone for good. */
@@ -5522,7 +5520,8 @@ const close = Effect.fn(function* (url: string) {
     onFailure: ({ message }) => (message.includes("Could not resolve") ? { is: "gone" as const, why: NOT_FOUND } : { is: "open" as const, why: "" }),
   });
   if (is === "open") return is;
-  yield* refuseRest(url, why, yield* end(url));
+  yield* end(url);
+  yield* refuseRest(url, why);
   return is;
 });
 /**
@@ -5817,7 +5816,8 @@ const look = Effect.fn(function* () {
       // check that is pending still has to end.
       const isLost = state.isOthers === true && state.onlyAsked === undefined && !repos.has(repoOf(url));
       if (isLost && !isPending(state.status) && !state.pending?.some(({ check }) => check.startsWith("pending"))) {
-        yield* refuseRest(url, NOT_FOUND, yield* end(url));
+        yield* end(url);
+        yield* refuseRest(url, NOT_FOUND);
         yield* stateOf(url).delete;
         continue;
       }
@@ -5825,7 +5825,11 @@ const look = Effect.fn(function* () {
       if (is === "gone" && isLost) yield* stateOf(url).delete;
       else if (is !== "open") yield* note(url, (last) => (is === "gone" ? { ...last, closed: now, pending: undefined } : showsOwed({ ...last, closed: now })));
       else if (isIdle) yield* note(url, (last) => ({ ...last, onlyAsked: now }));
-    } else if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* stateOf(url).delete;
+    } else {
+      // Someone can have asked right as it was closed.
+      if (state.asks?.some(({ isTold }) => !isTold)) yield* refuseRest(url, CLOSED);
+      if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* stateOf(url).delete;
+    }
   }
 
   /** Also while a review notes something of its own. */
