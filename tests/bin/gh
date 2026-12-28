@@ -2,6 +2,8 @@
 // Stand-in for GitHub, as it was found to behave: reads and changes $FAKE/state.json. Never goes online.
 const fs = require("fs"), cp = require("child_process"), path = require("path");
 const a = process.argv.slice(2), F = process.env.FAKE, S = path.join(F, "state.json"), L = path.join(F, "lock");
+/** GitHub's id for a PR, which stays when its repo is renamed. */
+const idOf = (p) => p.id ?? `PR ${s.prs.indexOf(p)}`;
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 for (let i = 0; i < 2000; i++) { try { fs.mkdirSync(L); break; } catch { nap(5); } }
 const s = JSON.parse(fs.readFileSync(S, "utf8"));
@@ -39,7 +41,7 @@ if (a.join(" ") === "api -i user") {
   if (p.refused) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   // GitHub can't be reached. With a number, only after it told so many times more what a PR is.
   if (typeof s.viewDown === "number" && s.viewDown > 0) { s.viewDown--; if (s.viewDown === 0) s.viewDown = true; save(); } else if (s.viewDown) die("could not connect");
-  say({ repository: { pullRequest: { state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
+  say({ repository: { pullRequest: { id: idOf(p), state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } } } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect"); if (s.locked) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("on IssueComment {") ? "one comment" : q.includes("issueComments") ? "own comments" : q.includes("user-review-requested") ? "requests" : q.includes("{ state url number") ? "one pr" : q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("before: $before") ? "older" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
@@ -51,7 +53,7 @@ if (a.join(" ") === "api -i user") {
   // A PR is the user's own unless it says who opened it with `by`: null is a deleted account, and one with [bot] is a bot.
   const open = s.prs.filter((p) => p.state === "OPEN" && !p.refused), isMine = (p) => p.by === undefined, repos = [...new Set([...s.prs.map((p) => p.repo), ...(s.repos ?? [])])].filter((r) => !s.lost?.includes(r)), first = (repo) => s.prs.find((p) => p.repo === repo) ?? {};
   // A list from right before a push still has the commit that `listed` names.
-  const nodeOf = (p) => ({ id: `PR ${s.prs.indexOf(p)}`, url: p.url, number: p.number, title: p.title, headRefOid: p.listed ?? p.sha, ...head(p), createdAt: p.createdAt ?? "2026-01-01T00:00:00Z", viewerDidAuthor: isMine(p), author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => (/reviews\(last: 1, states: \[([^\]]*)\]/.exec(q)?.[1] ?? r.state).includes(r.state)).slice(-1).map((r) => ({ id: r.id })) } });
+  const nodeOf = (p) => ({ id: idOf(p), url: p.url, number: p.number, title: p.title, headRefOid: p.listed ?? p.sha, ...head(p), createdAt: p.createdAt ?? "2026-01-01T00:00:00Z", viewerDidAuthor: isMine(p), author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true }, reviews: { nodes: (p.reviews ?? []).filter((r) => (/reviews\(last: 1, states: \[([^\]]*)\]/.exec(q)?.[1] ?? r.state).includes(r.state)).slice(-1).map((r) => ({ id: r.id })) } });
   const list = (all) => { const from = v.after ? +v.after : 0; return { totalCount: all.length + (s.extra ?? 0), pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) },
       nodes: all.slice(from, from + 2).map((p) => p.hidden ? null : nodeOf(p)) }; };
   /** The last 3 threads before this one. */
