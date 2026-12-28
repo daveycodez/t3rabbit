@@ -97,7 +97,7 @@ Only fill in the owner, the repo and the number, and never paste the link itself
 - **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `REVIEW` leaves out.
 - **Who can ask:** You can on any PR. People in `full` for a repo in [`ALSO_REVIEW`](#other-peoples-prs) can with a comment, on any PR in that repo, unless `REVIEW` leaves the repo out. The same comment from anyone else does nothing.
 - **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `READ_ONLY_A_DAY` says. T3 Code still asks you before an agent gets what it found. It names the thread, and asks for each one by itself.
-- **What goes on GitHub:** The `POST_ON_…` settings decide that, as for any other PR. Where nothing may be posted, what was found only goes to the thread that asked, or to a new one.
+- **What goes on GitHub:** The `POST_ON_…` settings decide that, as for any other PR. Where nothing may be posted, what was found goes to each thread that asked and to the thread that has the PR, or to a new one if there is none.
 - **Asking twice:** If you ask again while a review of the same commit is going on, there is no second one. Everyone who asked gets the result. If you ask again later, the whole PR is reviewed again.
 - **No review:** If the PR is closed, or your account can't see it, the answer says so.
 
@@ -165,7 +165,7 @@ The order in `REVIEWERS` stays, and those that can't be used are left out. If no
 - It waits until nobody has pushed for 5 minutes. One PR gets at most `READ_ONLY_A_DAY` reviews and answers in 24 hours, and then waits.
 - It has no thread in T3 Code. You see it under Workflows, and what it found where you always do.
 - Nothing is remembered or forgotten from these PRs, as those rules count for all later reviews of the repo.
-- No agent gets the findings until you say so, as an agent can run commands and push, and only the reviewer is limited. T3 Code asks you, and shows all that the agent would get. If you say yes, it goes to the thread that has the PR, or to a new one. That agent is told not to run what is in the PR, but nothing else stops it. If you say no, or don't answer for 7 days, none gets it. A newer push takes the question back, and you are asked again if it would go to another thread than you said yes to.
+- No agent gets the findings until you say so, as an agent can run commands and push, and only the reviewer is limited. T3 Code asks you, and shows all that the agent would get. If you say yes, it goes to the thread that the question names, or to a new one. That agent is told not to run what is in the PR, but nothing else stops it. If you say no, or don't answer for 7 days, that message isn't sent. If other threads [asked for the review](#asking-for-a-review) too, each has a question of its own, so a no to one leaves the others open. A newer push takes the question back, unless it is only about a report for a thread that asked. You are asked again if it would go to another thread than you said yes to.
 - If nothing was found, and nothing is left for you to decide, the message goes to the thread without a question, or to a new one. It has only T3Rabbit's own words in it, and nothing from the PR, such as its title.
 
 > [!IMPORTANT]
