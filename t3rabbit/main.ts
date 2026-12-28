@@ -3666,13 +3666,14 @@ const Same = (names: ReadonlyArray<string>) =>
 type Found = Point & { readonly title: string; readonly severity: "major" | "minor"; readonly isSecurity: boolean };
 /**
  * A finding with the names of those who found it. One model can do both reviews, so `of` tells who of them it is from, and
- * `fromSecurity` whether that did the security review.
+ * `fromSecurity` whether one of them did the security review.
  */
 type Finding = Found & { readonly by: string; readonly of: number; readonly fromSecurity: boolean };
 /**
- * Puts findings of different reviewers about the same problem together, in the words of the one that takes it most
- * seriously. The security review goes before that, and then whoever takes it for a security problem. `same` has the places
- * in the list of those that belong together. Two of the same reviewer are never the same.
+ * Puts findings of different reviewers about the same problem together, in the words of one that rates it worst. Among
+ * those, the security review goes first, and then whoever takes it for a security problem. Whoever's words it has, it is a
+ * security problem if any of them says so. `same` has the places in the list of those that belong together. Two of the same
+ * reviewer are never the same.
  */
 const merged = (all: ReadonlyArray<Finding>, same: ReadonlyArray<ReadonlyArray<number>>) => {
   /** Those that are in a group, and those of them that another one speaks for. */
@@ -3686,13 +3687,12 @@ const merged = (all: ReadonlyArray<Finding>, same: ReadonlyArray<ReadonlyArray<n
     }
     if (its.length < 2) continue;
     const points = its.map((at) => all[at]!);
-    const major = (some: typeof points) => some.find(({ severity }) => severity === "major") ?? some[0];
-    const worst =
-      major(points.filter(({ fromSecurity }) => fromSecurity)) ?? major(points.filter(({ isSecurity }) => isSecurity)) ?? major(points)!;
+    const major = points.filter(({ severity }) => severity === "major");
+    const worst = major.length > 0 ? major : points;
     found[its[0]!] = {
-      ...worst,
-      severity: major(points)!.severity,
+      ...(worst.find(({ fromSecurity }) => fromSecurity) ?? worst.find(({ isSecurity }) => isSecurity) ?? worst[0]!),
       isSecurity: points.some(({ isSecurity }) => isSecurity),
+      fromSecurity: points.some(({ fromSecurity }) => fromSecurity),
       by: listOf(points.map(({ by }) => by)),
     };
     for (const at of its) used.add(at);
