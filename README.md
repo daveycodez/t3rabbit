@@ -87,6 +87,18 @@ These [settings](#settings) and habits help:
 - **Fewer repos:** List only some repos in `review`, such as `["owner/repo"]`. The others get no reviews.
 - **Fewer pushes:** Have your agents push once they are done, not after each commit. Commits that are pushed together get one review.
 
+## Your own unfinished review
+
+GitHub allows only one unfinished review per person on a PR, and T3Rabbit posts from your account. So if you have started a review there and haven't submitted it, T3Rabbit can't post its own. It leaves yours alone and waits:
+
+> Waits for you to submit or discard your own unfinished review on this PR. GitHub allows only one at a time.
+
+- The check and the PR's comment both say this. The check stays pending. After 30 minutes, T3 Code says it too.
+- T3Rabbit posts its review within about 5 minutes after you submit or discard yours. The models don't review again for that.
+- Its answers to replies wait in the same way.
+- If you push meanwhile, that commit gets its review after this one.
+- After 7 days it gives up, and the check says so. The next push gets a review again.
+
 ## Settings
 
 They are in `t3rabbit.ts`. You can change it in T3 Code, on the Workflows page under **Definitions**, or in any editor. It counts as soon as you save it, without a restart:

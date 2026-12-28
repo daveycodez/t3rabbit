@@ -216,6 +216,8 @@ const READ_ONLY_ROUNDS = 5;
 const ASK_USAGE_EVERY = 30 * MINUTE;
 /** A provider can take a moment to notice that its time has come. */
 const BACK_WAIT = MINUTE;
+/** How often GitHub is asked whether an unfinished review of the user's own is still in the way. */
+const ASK_OWN_REVIEW_EVERY = 2 * MINUTE;
 /** Something has to fail for this long before it is worth telling the user. */
 const TROUBLE_WAIT = 30 * MINUTE;
 
@@ -479,6 +481,8 @@ const Stuck = Schema.Struct({
   paused: Schema.Boolean,
   /** Whether its check says so by now. */
   shown: Schema.optional(Schema.Boolean),
+  /** Whether it waits for the user to submit or discard a review of their own. The PR says so already. */
+  isOwn: Schema.optional(Schema.Boolean),
   /**
    * What it says if it waits for usage, and the same with the day, as `says` no longer has that once it is today. `newsTo` is
    * the thread that has the PR, if that hears of it too. Once that is over, `isOver` stays until a reviewer is at it again.
@@ -1732,6 +1736,15 @@ const replyTo = (thread: string, body: string, own?: ReadonlyArray<string>) =>
 const resolve = (thread: string) =>
   graphql(`mutation($thread: ID!) { resolveReviewThread(input: { threadId: $thread }) { thread { id } } }`, { thread });
 
+/** That GitHub takes nothing from a review just now, as the user has one of their own on the PR that isn't submitted. */
+class OwnReview extends Error {}
+/** Whether that is so. Nobody else's unfinished review can be seen. Nothing waits for one on a PR that isn't open any more. */
+const hasOwnReview = (id: string) =>
+  Effect.map(
+    graphql("query($id: ID!) { node(id: $id) { ... on PullRequest { state unfinished: reviews(last: 1, states: PENDING) { nodes { id } } } } }", { id }),
+    ({ node }) => node.state === "OPEN" && node.unfinished.nodes.length > 0,
+  );
+
 /** Whether a comment stays, and the reviewer's word on it. */
 type Verdict = { readonly comment: Comment; readonly is: "fixed" | "dropped" | "insisted" | "left open"; readonly reason: string; /** What was remembered or forgotten for it. */ readonly noted?: ReadonlyArray<string> | undefined };
 const SAYS = { fixed: "Fixed: ", dropped: "Dropped: ", insisted: "Still needed: ", "left open": "" };
@@ -1739,7 +1752,8 @@ const KIND = { fixed: "fix", dropped: "drop", insisted: "insist", "left open": "
 /**
  * Puts what a reviewer said about earlier comments under them. One that got an answer from this review already gets no
  * second, and one that is fixed only gets one if there was something said, or it would count as settled without a fix.
- * Returns why it may not, if so.
+ * Returns why it may not, if so. A reply could become part of a review that the user has there and may never submit, so it
+ * fails with `OwnReview` then.
  *
  * It goes by what was there when the review looked. Edits during a review aren't tracked, on purpose: the next look reads
  * a reply that is new since then, and the user can always reply again. Only one that got resolved is left alone.
@@ -1749,12 +1763,15 @@ const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], run
   if (gone !== "" || verdicts.length === 0) return gone;
   const { comments: now, computer } = yield* readComments(pr);
   const own = yield* pathsOf(pr.id);
+  let isFree = false;
   for (const { comment, is, reason, noted = [] } of verdicts) {
     const { id, canResolve } = comment;
     const last = now.find((one) => one.id === id);
     if (last === undefined || (last.resolved && !comment.resolved)) continue;
     const isAnswered = last.replies.some(({ run }) => run === runId);
     if ((is !== "fixed" || hasReply(comment) || comment.refused || !canResolve) && !isAnswered) {
+      if (!isFree && (yield* hasOwnReview(pr.id))) return yield* Effect.fail(new OwnReview());
+      isFree = true;
       yield* replyTo(id, `${signed(by)}${SAYS[is]}${cutTo([reason, ...noted].join("\n\n"), COMMENT_ROOM)}${mark(runId, KIND[is], computer)}`, own);
     }
     if (!last.resolved && canResolve && (is === "fixed" || is === "dropped")) yield* resolve(id);
@@ -1827,7 +1844,8 @@ const Posted = Schema.Struct({ url: Schema.String, gone: Schema.String, loose: S
 /**
  * Posts a review with a comment for each point, from the model that found it, in one go. So there is never a draft of it,
  * and one that the user has there is left alone. Such a review can't have comments on whole files, so those go up before it.
- * Posts nothing twice, also when it was cut off halfway. `gone` is why it may not, if so.
+ * Posts nothing twice, also when it was cut off halfway. `gone` is why it may not, if so. If the user's own is in the way, it
+ * fails with `OwnReview`.
  */
 const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
   const look = Effect.flatMap(
@@ -1863,7 +1881,7 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   }
   let gone = yield* mayNotWrite(pr);
   if (gone !== "") return { url: "", gone, loose: [] };
-  const inTheWay = Effect.fail(new Error("You have a review of your own on this PR that isn't submitted yet, and GitHub allows only one."));
+  const inTheWay = Effect.fail(new OwnReview());
   if (hasDraft) return yield* inTheWay;
   /** Goes on if GitHub didn't take something for what is in it. After anything else, the next try starts over. */
   const onlyRefused = Effect.fn(function* (error: Error & { readonly stdout?: string }) {
@@ -3842,11 +3860,14 @@ const NOT_REVIEWED = "This commit got no review. The next push gets one.";
 /** What the check says if a review waits to be tried again. */
 const CANT_RUN = "The review can't run just now. It is tried again.";
 const CANCELLED = "The review was cancelled.";
+/** What the check and the comment say while a review of the user's own is in the way. */
+const OWN_REVIEW = "Waits for you to submit or discard your own unfinished review on this PR. GitHub allows only one at a time.";
+const NOT_SUBMITTED = "Your own review was unfinished for 7 days, so this one wasn't posted.";
 /** What the check says as long as a security review is owed. */
 const STILL_OWED = "The security review is still to come";
 
 /** Why a review can end early, in words that can be on its check. Any other reason can have anything in it. */
-const REASONS = [CLOSED, REPLACED, MOVED, CHANGED, NOT_TRUSTED, OFF_LIST, STOPPED, NO_MODEL, NO_READER, ALL_OFF];
+const REASONS = [CLOSED, REPLACED, MOVED, CHANGED, NOT_TRUSTED, OFF_LIST, STOPPED, NO_MODEL, NO_READER, ALL_OFF, NOT_SUBMITTED];
 
 /** One that has reviewed: what it said, without the paths of this computer, and as it said it. */
 type Did = { readonly value: any; readonly said: any; readonly by: string };
@@ -4222,7 +4243,7 @@ const review = workflow(
       const end = Date.now() + MINUTE;
       return Effect.whileLoop({ while: () => Date.now() < end, body: () => Effect.sleep("1 second"), step: () => {} });
     });
-    /** Shows on GitHub that the review waits for usage, or that it goes on. */
+    /** Shows on GitHub what the review waits for, or that it goes on. */
     const showWait = Effect.fn(function* (waits: string | undefined) {
       let isIts = false;
       yield* setStatus(pr.id, (last) => {
@@ -4231,6 +4252,48 @@ const review = workflow(
       });
       if (isIts) yield* showStatus(pr, { isOn: true });
       else if (pr.shows) yield* showCheck(pr, "pending", waits ?? "Reviewing");
+    });
+    /**
+     * Does a step that posts on GitHub. While a review of the user's own is in the way, it says so there, and tries again soon
+     * after that one is submitted or discarded.
+     */
+    const posting = Effect.fn(function* <A>(name: string, returns: Schema.Codec<A, any>, work: Effect.Effect<A, Error, any>) {
+      const says = Effect.gen(function* () {
+        const before = Option.getOrUndefined(yield* stuckOf(run.id).get);
+        const { status } = Option.getOrElse(yield* stateOf(pr.id).get, (): Partial<State> => ({}));
+        // It stays there, but for when this was paused since, or GitHub didn't take it.
+        if (before?.isOwn !== true || before.paused || (status?.failed?.notBefore ?? Infinity) <= Date.now()) yield* showWait(OWN_REVIEW);
+        yield* stuckOf(run.id).set({ since: before?.isOwn ? before.since : Date.now(), why: `${label}: ${OWN_REVIEW}`, paused: false, isOwn: true });
+        return null;
+      });
+      for (let round = 1; ; round++) {
+        const nth = round === 1 ? "" : ` ${round}`;
+        const did = yield* step(
+          `${name}${nth}`,
+          { returns: Schema.NullOr(returns) },
+          Effect.catch(Effect.tap(work, () => stuckOf(run.id).delete), (error) => (error instanceof OwnReview ? says : Effect.fail(error))),
+        );
+        if (did !== null) return did;
+        // T3 Code goes over all steps of a run after each sleep, and so many short ones would add up. So one step waits for an hour.
+        const isOver = yield* step(
+          `${name}: wait${nth} until you submit or discard your own review`,
+          { returns: Schema.Boolean },
+          Effect.gen(function* () {
+            const end = Date.now() + 60 * MINUTE;
+            for (let next = Date.now() + ASK_OWN_REVIEW_EVERY; Date.now() < end; ) {
+              yield* Effect.sleep("1 second");
+              if (Date.now() < next) continue;
+              // If GitHub can't tell just now, the next look does.
+              if (!(yield* Effect.orElseSucceed(hasOwnReview(pr.id), () => true))) return false;
+              yield* Effect.ignore(says);
+              next = Date.now() + ASK_OWN_REVIEW_EVERY;
+            }
+            const stuck = Option.getOrUndefined(yield* stuckOf(run.id).get);
+            return stuck !== undefined && Date.now() - stuck.since >= GIVE_UP;
+          }),
+        );
+        if (isOver) return yield* stop(NOT_SUBMITTED);
+      }
     });
     /**
      * Has a job done. Once all models have failed at it, they are tried again every hour, or once the first of them has usage
@@ -4569,9 +4632,9 @@ const review = workflow(
       /** Without those on GitHub if someone else opened the PR, who has the answer there. */
       const forThread = (all: typeof rulings) => all.filter(({ comment }) => !isTheirs || comment === null);
       const inThread = insisted.filter(({ comment }) => comment === null);
-      const gone = yield* step(
+      const gone = yield* posting(
         "answer",
-        { returns: Schema.String },
+        Schema.String,
         answerOn(
           pr,
           run.id,
@@ -4881,9 +4944,9 @@ const review = workflow(
 
     const verdicts = open.map((one) => ({ ...one, ...(earlier[one.name] ?? { is: "still needed", reason: "" }) }));
     const noted = isLate ? {} : yield* noting();
-    const gone = yield* step(
+    const gone = yield* posting(
       "answer",
-      { returns: Schema.String },
+      Schema.String,
       answerOn(
         pr,
         run.id,
@@ -4900,9 +4963,9 @@ const review = workflow(
     const post =
       posted.length === 0
         ? { url: pr.url, gone: "", loose: [] }
-        : yield* step(
+        : yield* posting(
             "post",
-            { returns: Posted },
+            Posted,
             Effect.gen(function* () {
               const diff = yield* disk(() => readFile(files.diff, "utf8"));
               // On a public repo, nobody is told that there was a security review.
@@ -5326,7 +5389,7 @@ const OPTIONAL: ReadonlyArray<string> = ["private", "readers", "default"] satisf
 
 /** Warns once a day while something keeps failing, or just once about models, usage and what someone may do without, and takes it back once it works. */
 const reportTrouble = Effect.fn(function* (
-  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}` | `${typeof USAGE}${string}`,
+  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "devices" | "effort" | "own" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}` | `${typeof USAGE}${string}`,
   problem: string,
   details: ReadonlyArray<string>,
   wait = TROUBLE_WAIT,
@@ -5429,7 +5492,7 @@ const knownPrs = (open: ReadonlyMap<string, Pr>) =>
   );
 /**
  * Tells the user about reviews that can't go on, here and on the PR. They are tried again until they can. One that only
- * waits for usage has said so on the PR itself, and isn't stuck.
+ * waits for usage, or for the user's own review, has said so on the PR itself, and isn't stuck.
  */
 const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
   const now = Date.now();
@@ -5444,6 +5507,8 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
   const details: Array<string> = [];
   /** What those that wait for usage say, once for each thing that they wait for. */
   const waits = new Map<string, string>();
+  /** Those that wait for a review of the user's own. */
+  const own: Array<string> = [];
   for (const { key, value } of yield* store.entries(STUCK, Stuck)) {
     const id = key.slice(STUCK.length);
     if (value.paused && !paused.some((run) => run.id === id)) {
@@ -5452,6 +5517,10 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     }
     if (value.waits !== undefined && !value.paused) {
       waits.set(value.waits.for, value.waits.says);
+      continue;
+    }
+    if (value.isOwn && !value.paused) {
+      own.push(value.why);
       continue;
     }
     if (now - value.since < TROUBLE_WAIT) continue;
@@ -5472,6 +5541,7 @@ const reportStuck = Effect.fn(function* (open: ReadonlyMap<string, Pr>) {
     if (!waits.has(its)) yield* reportTrouble(`${USAGE}${its}`, its, []);
   }
   for (const [its, says] of waits) yield* reportTrouble(`${USAGE}${its}`, says, ["There is nothing to do. The reviews that wait are on the Workflows page."], 0);
+  yield* reportTrouble("own", "PR reviews wait for you to submit or discard your own.", own);
   yield* reportTrouble("stuck", "PR reviews are stuck. You can resume or cancel them on the Workflows page.", details, 0);
 });
 
@@ -6165,7 +6235,11 @@ const look = Effect.fn(function* () {
     for (const run of yield* runs({ workflow: review, status })) active.set(run.key.split("@")[0]!, run);
   }
   let going = 0;
-  for (const [id, { key, status }] of active) going += status === "paused" ? 0 : seatsOf(key, repoOf(states.get(id)?.url ?? ""));
+  for (const [id, { id: run, key, status }] of active) {
+    // One that only waits for the user's own review has no reviewer at it any more.
+    const isIdle = status === "paused" || Option.getOrUndefined(yield* stuckOf(run).get)?.isOwn === true;
+    going += isIdle ? 0 : seatsOf(key, repoOf(states.get(id)?.url ?? ""));
+  }
   /** Those of others only start when there is room, so that none is ahead of the user's own. */
   const hasRoom = (isOthers: boolean) => !isOthers || going < SETTINGS.reviewsAtOnce;
   /** Notes a PR that gets no review as seen, and stops the one it was getting. A message that is left for a thread still goes there. */
