@@ -6817,22 +6817,24 @@ const having = (checks: Readonly<Record<string, Check>>, needed: ReadonlyArray<s
     ...Object.entries(checks).flatMap(([name, check]) => (value[name] === undefined && !needed.includes(name) ? [] : check(value[name], at === CALL ? name : `${at}.${name}`))),
   ];
 };
-/** What a repo with "!" has, which is nothing, as nobody would read it. */
-const nothing: Check = (value, at) =>
-  isObject(value) && Object.values(value).every((one) => one === undefined || (Array.isArray(one) && one.length === 0))
-    ? []
+/** For a repo with "!". What is right elsewhere is wrong there if it sets anything, as nobody would read it. */
+const nothing = (checks: Readonly<Record<string, Check>>): Check => (value, at) => {
+  const problems = having(checks)(value, at);
+  return problems.length > 0 || Object.values(value as object).every((one) => one === undefined || (Array.isArray(one) && one.length === 0))
+    ? problems
     : [`\`${at}\` has settings, but "!" only leaves a repo out, and nothing in it counts. It has to be {}. What all other repos get goes under "*".`];
-/** An object with this for each repo. */
-const byRepo = (example: string, check: Check): Check => (value, at) =>
+};
+/** An object with these for each repo. */
+const byRepo = (example: string, checks: Readonly<Record<string, Check>>, needed?: ReadonlyArray<string>): Check => (value, at) =>
   !isObject(value)
     ? [`\`${at}\` is ${shown(value)}. It has to be an object, such as { ${example} }.`]
-    : Object.entries(value).flatMap(([repo, its]) => [...(isRepo(repo) ? [] : [`\`${at}\` has ${shown(repo)} as a repo. ${REPO_RULE}`]), ...(repo.startsWith("!") ? nothing : check)(its, `${at}[${shown(repo)}]`)]);
+    : Object.entries(value).flatMap(([repo, its]) => [...(isRepo(repo) ? [] : [`\`${at}\` has ${shown(repo)} as a repo. ${REPO_RULE}`]), ...(repo.startsWith("!") ? nothing(checks) : having(checks, needed))(its, `${at}[${shown(repo)}]`)]);
 
 const use = must("a whole number from 1 up, or Infinity for all, without quotes", wholeFrom(1));
 const CALL = "t3rabbit({ … })";
 const CHECKS: Readonly<Record<keyof Settings, Check>> = {
   review: repos,
-  alsoReview: byRepo('"owner/*": { full: ["team"] }', having({ full: people(""), readOnly: people('"*" for everybody, ') })),
+  alsoReview: byRepo('"owner/*": { full: ["team"] }', { full: people(""), readOnly: people('"*" for everybody, ') }),
   reviewOnComment: repos,
   reviewOnRequest: repos,
   readOnlyADay: must("a whole number from 0 up, or Infinity for no limit, without quotes", wholeFrom(0)),
@@ -6841,8 +6843,8 @@ const CHECKS: Readonly<Record<keyof Settings, Check>> = {
   postOnOtherRepos: repos,
   checkEverySeconds: must("a number above 0, without quotes", (value) => typeof value === "number" && value > 0),
   reviewsAtOnce: must("a whole number from 1 up, or Infinity for no limit, without quotes", wholeFrom(1)),
-  reviewers: byRepo('"*": { from: ["astra", "opus"] }', having({ use, from: models }, ["from"])),
-  securityReviewers: byRepo('"*": { from: ["neon", "opus"] }', having({ use, from: models, always: must("true or false, without quotes", (value) => typeof value === "boolean") }, ["from"])),
+  reviewers: byRepo('"*": { from: ["astra", "opus"] }', { use, from: models }, ["from"]),
+  securityReviewers: byRepo('"*": { from: ["neon", "opus"] }', { use, from: models, always: must("true or false, without quotes", (value) => typeof value === "boolean") }, ["from"]),
   defaultEffort: must(`${LEVELS.map((level) => `"${level}"`).join(", ")} or "default"`, (value) => typeof value === "string" && levelOf(value) !== undefined),
 };
 
