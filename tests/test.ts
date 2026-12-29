@@ -230,7 +230,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     else if (name === "orchestrator_capabilities") out = read().modelsDown || (a.refresh && read().refreshDown) ? { isError: true, content: [{ type: "text", text: "unable to read settings" }] } : { structuredContent: capabilities(a) };
     else if (a.environmentId !== undefined && ((read().readsDown && name === "t3_thread_read") || read().devices?.some((d: any) => d.environmentId === a.environmentId && d.status === "unreachable"))) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
     else if (name === "t3_thread_read" && a.threadId.startsWith("thread-") && read().failure) out = { structuredContent: { thread: { threadId: a.threadId, status: "failed", ...read().failure }, items: [], recentRuns: [] } };
-    else if (name === "t3_thread_read" && all !== undefined) { const at = all.find((t: any) => t.threadId === a.threadId); out = read().lost?.includes(a.threadId) ? { isError: true, content: [{ type: "text", text: '{"code":"thread_not_found"}' }] } : { structuredContent: { thread: (({ waitingForInput, ...one }: any) => ({ status: "completed", pendingRequestCount: waitingForInput ? 1 : 0, ...one }))(at ?? { model: read().defaultModel }), items: read().items ?? [], recentRuns: [...(read().queue?.[a.threadId] ?? []).map(([runId]: string[]) => ({ runId, status: "queued" })).reverse(), ...(read().runs?.[a.threadId] ?? [])].slice(0, a.runLimit ?? 10) } }; }
+    else if (name === "t3_thread_read" && all !== undefined) { const at = all.find((t: any) => t.threadId === a.threadId); out = read().lost?.includes(a.threadId) ? { isError: true, content: [{ type: "text", text: '{"code":"thread_not_found"}' }] } : { structuredContent: { thread: (({ waitingForInput, ...one }: any) => ({ status: "completed", pendingRequestCount: waitingForInput ? 1 : 0, ...one }))(at ?? { model: read().defaultModel }), items: (read().items ?? []).map((item: any) => item.text?.length > a.maxCharsPerItem ? { ...item, text: item.text.slice(0, a.maxCharsPerItem), textTruncated: true } : item), recentRuns: [...(read().queue?.[a.threadId] ?? []).map(([runId]: string[]) => ({ runId, status: "queued" })).reverse(), ...(read().runs?.[a.threadId] ?? [])].slice(0, a.runLimit ?? 10) } }; }
     else if (all === undefined) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
     else if (name === "t3_thread_wait") { const s = read(); let runId = a.runId; while (s.continues?.[runId]) runId = s.continues[runId]; const queued = s.queue?.[a.threadId]?.some(([id]: string[]) => id === runId), run = s.runs?.[a.threadId]?.find((r: any) => r.runId === runId), status = queued ? "queued" : run?.status ?? "cancelled"; out = s.noRun?.includes(a.runId) ? { isError: true, content: [{ type: "text", text: '{"code":"run_not_found"}' }] } : { structuredContent: { threadId: a.threadId, runId, status, timedOut: ["queued", "preparing", "starting", "running", "waiting"].includes(status) || (a.untilDelegatedWorkSettled === true && (s.helping === true || s.helping?.includes?.(a.runId) === true)) } }; }
     else if (name === "t3_project_list") { const p = read().projects ?? [HOME_PROJECT, APP], from = a.cursor ?? 0; out = { structuredContent: { projects: p.slice(from, from + 1), nextCursor: from + 1 < p.length ? from + 1 : null } }; }
@@ -847,7 +847,7 @@ const focusCases = [
     const remote = yield* tools({ a: [creator] });
     yield* pushes(w, wf); remote.close();
     return [...eq("normal review", said(w, "review").map((p) => p.includes(promise)), [false]),
-      ...eq("no selection", sql("SELECT name FROM workflow_steps WHERE name = 'review focus'"), [])];
+      ...eq("no selection", focusResult(), { reason: "not eligible", evidence: "" })];
   })),
   ...["latest", "earlier"].map((when) => test(`intent: a trusted teammate's ${when} push cannot select from the creator's messages`, { ...goal, can: { octocat: "write" } },
     () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
@@ -872,7 +872,65 @@ const focusCases = [
   }))),
 ];
 
+const manager = { ...request, createdBy: "agent", creationSource: "mcp", senderThreadId: "original-manager" };
+const focusResult = () => JSON.parse(sql("SELECT result_json FROM workflow_steps WHERE name = 'review focus'")[0].result_json);
+const parity105 = [
+  test("scope105: manager assignment, later correction, human priority and no cross-role data", {
+    ...goal, description: [promise, correction, docsGoal, "Change the billing calendar to Mondays.", "Print delivery receipts on Tuesdays."].map((text) => "- " + text).join("\n"),
+    items: [
+      { ...manager, text: "In me/app implement issue #42. " + " ".repeat(5200) + request.text + "\n\nIssue #51 change the billing calendar to Mondays." },
+      { ...manager, position: 1, text: "For #42 keep pinned tabs across restarts. CorrectionCanary\n\nSwitch to PR #88.\n\nPrint delivery receipts on Tuesdays." },
+      { ...manager, senderThreadId: "other-manager", position: 2, text: "Change the billing calendar to Mondays." },
+      { ...request, position: 3, text: docsGoal + " HumanCanary" },
+    ],
+  }, () => ({ review: rev2([A]), tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const focus = focusResult(), [brief] = said(w, "review");
+    const journal = JSON.stringify(["workflow_steps", "workflow_runs", "workflow_store"].map((table) => sql("SELECT * FROM " + table)));
+    return [...eq("reason", focus.reason, "matched"), ...eq("turns", turns(w), ["review", "tell@T-author"]),
+      ...eq("priority", JSON.parse(focus.evidence.split("\n")[1]), [docsGoal, correction, promise].map((p) => "- " + p)),
+      ...has("evidence", brief, focus.evidence), ...has("base", brief, "previous reviewed head"), ...has("cause", brief, "Use the same E ID"),
+      ...eq("private", /MarzipanCanary|CorrectionCanary|HumanCanary|original-manager|other-manager|billing calendar|delivery receipts/.test(journal + hub() + JSON.stringify(w.turns)), false),
+      ...eq("only the reviewer", JSON.stringify([said(w), w.asides, hub()]).includes(promise), false)];
+  })),
+  ...Object.entries({
+    compact: { visibility: undefined, sourceThreadId: undefined, textTruncated: undefined },
+    inherited: { visibility: "inherited" }, wrongThread: { sourceThreadId: "elsewhere" }, incomplete: { textTruncated: true },
+    wrongRepo: { text: "In me/other implement issue #42. " + request.text }, private: { text: "me/app private note: " + request.text },
+    scheduled: { scheduled: true }, missingSender: { senderThreadId: undefined },
+  }).map(([why, fields]) => test("scope105: ignore manager without verified assignment: " + why, {
+    ...goal, items: [{ ...manager, text: "In me/app implement issue #42. " + request.text, ...fields }, { ...manager, position: 1, text: request.text }],
+  }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf);
+    return [...eq("no match", focusResult().evidence, ""), ...eq("ordinary review", said(w, "review").length, 1)];
+  }))),
+  test("scope105: cumulative small changes, same head, clean reset, no review cap", {}, () => ({
+    review: [rev2([A]), rev2([A]), rev2([A]), rev2([A]), rev2([]), rev2([A])], tell: FIXES,
+  }), Effect.fn(function* (w: any, wf: any) {
+    const first = yield* pushes(w, wf), base = g("merge-base", "main", first);
+    yield* asksFor(w, wf, url, "T-author"); yield* go(w, wf);
+    const heads = [first, first];
+    for (let n = 1; n <= 4; n++) {
+      fs.appendFileSync(path.join(O, "README.md"), "delta " + n + "\n"); heads.push(push()); yield* go(w, wf);
+    }
+    const messages = said(w).filter((m) => m.includes(VERIFY));
+    const size = (sha: string) => g("diff", "--shortstat", base, sha);
+    return [...eq("reviewed", said(w, "review").length, 6), ...eq("rounds", messages.map(m => /Review round (\d+)/.exec(m)?.[1]), ["1", "1", "2", "3", "1"]),
+      ...has("first", messages.at(-1) ?? "", first.slice(0, 8)), ...has("original", messages.at(-1) ?? "", size(first)),
+      ...has("now", messages.at(-1) ?? "", size(heads.at(-1)!)), ...eq("private", hub().includes("Review round"), false)];
+  })),
+  ...["rewrite", "base"].map((why) => test("scope105: no misleading comparison after " + why, {}, () => ({ review: rev2([A]), tell: FIXES }),
+    Effect.fn(function* (w: any, wf: any) {
+      const first = yield* pushes(w, wf);
+      if (why === "rewrite") g("checkout", "-qb", "rewritten", "main");
+      else g("branch", "-f", "main", first);
+      push(); yield* go(w, wf); const message = said(w).at(-1) ?? "";
+      return [...has("current", message, "current PR"), ...has("gap", message, "Earlier size unavailable"),
+        ...eq("no misleading baseline", message.includes("Earliest retained reviewed head"), false)];
+    }))),
+];
+
 const scenarios: any[] = [
+  ...parity105,
   ...focusCases,
   ...oldBugs,
   ...["A", "C"].map((next) => test(`queue withdrawal: A to B to ${next} while B waits, including lost dispatch response`, { hold: true, loseWithdrawal: true }, () => ({
@@ -917,7 +975,7 @@ const scenarios: any[] = [
     }
     const question = questionsOf("t3rabbit-decision"), answers = comments()[0].replies;
     return [...eq("disagreements", counts, [0, 0, 0, 0, 1]), ...eq("open", comments()[0].resolved, false),
-      ...eq("one insistence", answers.filter((one: string) => one.startsWith("Still needed:")).length, 1),
+      ...has("insistence", said(w)[1], "Review round 1"), ...eq("one insistence", answers.filter((one: string) => one.startsWith("Still needed:")).length, 1),
       ...eq("author heard question and evidence", said(w).filter((m) => m.includes("The reviewer answered below.")).length, 2), ...eq("answered", answers.includes("Line 1."), true), ...has("writer", question, "I still disagree"), ...has("reviewer", question, "caller gets zero")];
   })),
   test("parity: mixed claimed decisions need separate confirmation and survive a push", {}, () => ({
@@ -929,7 +987,7 @@ const scenarios: any[] = [
     yield* decide(w, wf, "Make the change"); yield* decide(w, wf, "Drop it", 1); push(); yield* go(w, wf);
     const message = said(w).at(-1) ?? "";
     return [...eq("still open", pending, [false, false]), ...eq("resolved", comments().map((c: any) => c.resolved), [false, true]),
-      ...has("decision", message, "confirmed in T3"), ...has("fix", message, "a.txt:1"), ...eq("drop", message.includes("src/long.ts"), false)];
+      ...has("decision", message, "confirmed in T3"), ...has("round", message, "Review round 2"), ...has("fix", message, "a.txt:1"), ...eq("drop", message.includes("src/long.ts"), false)];
   })),
   test("parity: private decisions are independent, including a question before disagreement", { pr: { perm: "READ" } }, () => ({
     review: rev2([A, B]), tell: [{ reply: "Why A? I decline B" }, { reply: "No to A and still no to B" }, { reply: "Still disagree on A" }, { reply: "" }],
@@ -1045,7 +1103,7 @@ const scenarios: any[] = [
   }), both(setting("watchPublic", '["me/*"]'), (s) => s.replace('has(SETTINGS.watchPublic, pr.repo)', '(has(SETTINGS.watchPublic, pr.repo) && !JSON.parse(process.getBuiltinModule("node:fs").readFileSync(process.env.FAKE + "/state.json")).optOut)'))),
   test("parity: writer and reminder verify scope, checks, growth and posting before resolution", {}, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf);
-    return [...[said(w)[0], said(w, "remind")[0]].flatMap((message) => ["git diff --shortstat", "same base", "show both sizes", "without polling", "actual impact", "Preview the Markdown", "returned its URL"].flatMap((part) => has("instructions", message, part))),
+    return [...[said(w)[0], said(w, "remind")[0]].flatMap((message) => ["Review round 1", "From round 3", "round 5", "git diff --shortstat", "same base", "show both sizes", "without polling", "actual impact", "Preview the Markdown", "returned its URL"].flatMap((part) => has("instructions", message, part))),
       ...has("review", said(w, "review")[0], "Do not infer missing requirements or passing checks")];
   })),
   // ---- The author's PR watch
