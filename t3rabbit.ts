@@ -12,6 +12,7 @@ export default t3rabbit({
   // reviewOnRequest: ["owner/repo"],
   // Public comments can wake the agent even after switching back to checks. Use Unwatch to stop them.
   // watchPublic: ["owner/repo"],
+  // fileIssues: ["owner/repo"],
 
   // Where reviews are posted on GitHub: on repos you're an admin of, on those you can push to, and on all others.
   // postOnMyRepos: ["*", "!owner/repo"],

@@ -154,7 +154,10 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
     result: Effect.fn("gradeWorkflow.agents.result")(function* (turn) {
       const said: any = agent(asked.get(turn.turnId)!);
       if (said.hang) return yield* Effect.never;
-      while (said.held?.()) yield* Effect.sleep(100);
+      while (said.held?.()) {
+        if ((agent as any).withdrawn?.(turn.turnId)) return { ending: "stopped" as const, detail: "cancelled", reply: "" };
+        yield* Effect.sleep(100);
+      }
       const why = said.lost?.();
       if (why) lost.set(turn.turnId, typeof why === "string" ? why : "unreachable");
       if (lost.has(turn.turnId)) return yield* new WorkflowAgentError({ reason: `Environment a refused t3_thread_wait: ${lost.get(turn.turnId)}` });

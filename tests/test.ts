@@ -203,6 +203,18 @@ const makeHome = () => {
 };
 /** T3 Code's workflows in this test, and the runs that T3Rabbit had it resume. */
 let engine: any; const resumed: string[] = [];
+const withdrawTurn = (threadId: string, runId: string, environment?: string) => {
+  let ok = false;
+  edit((s) => {
+    (s.withdrawals ??= []).push({ threadId, runId, environment });
+    if (s.startsOnCancel) { s.queue[threadId] = []; s.runs = { [threadId]: [{ runId, status: "running" }] }; }
+    if (!s.queue?.[threadId]?.some(([id]) => id === runId)) return;
+    s.queue[threadId] = s.queue[threadId].filter(([id]) => id !== runId);
+    (s.withdrawn ??= []).push(runId);
+    ok = true;
+  });
+  return ok;
+};
 const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise(async () => {
   const calls: any[] = [];
   const server = http.createServer((q, r) => { let b = ""; q.on("data", (d) => b += d).on("end", async () => {
@@ -221,6 +233,7 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
     else if (all === undefined) out = { isError: true, content: [{ type: "text", text: "unreachable" }] };
     else if (name === "t3_thread_wait") { const s = read(); let runId = a.runId; while (s.continues?.[runId]) runId = s.continues[runId]; const queued = s.queue?.[a.threadId]?.some(([id]: string[]) => id === runId), run = s.runs?.[a.threadId]?.find((r: any) => r.runId === runId), status = queued ? "queued" : run?.status ?? "cancelled"; out = s.noRun?.includes(a.runId) ? { isError: true, content: [{ type: "text", text: '{"code":"run_not_found"}' }] } : { structuredContent: { threadId: a.threadId, runId, status, timedOut: ["queued", "preparing", "starting", "running", "waiting"].includes(status) || (a.untilDelegatedWorkSettled === true && (s.helping === true || s.helping?.includes?.(a.runId) === true)) } }; }
     else if (name === "t3_project_list") { const p = read().projects ?? [HOME_PROJECT, APP], from = a.cursor ?? 0; out = { structuredContent: { projects: p.slice(from, from + 1), nextCursor: from + 1 < p.length ? from + 1 : null } }; }
+    else if (name === "t3_queue" && a.action === "cancel") out = a.environmentId && withdrawTurn(a.threadId, a.queuedRunId, a.environmentId) ? { structuredContent: { ok: true } } : { isError: true };
     else if (name === "t3_queue" && read().queueDown) out = { isError: true, content: [{ type: "text", text: "queue unavailable" }] };
     else if (name === "t3_queue") { const q = read().queue?.[a.threadId] ?? [], from = a.cursor ?? 0, to = from + Math.min(a.limit ?? 20, 100); out = { structuredContent: { items: q.slice(from, to).map(([id, text]: string[]) => ({ queuedRunId: id, text: text!.slice(0, 1000), truncated: text!.length > 1000 })), nextCursor: to < q.length ? to : null } }; }
     else if (name === "t3_thread_list" && a.environmentId === undefined && read().listDown > 0) { edit((s) => { s.listDown--; }); out = { isError: true, content: [{ type: "text", text: "can't list threads" }] }; }
@@ -241,6 +254,11 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]);
     if (m.tag === V2.ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
       const command = Schema.decodeUnknownSync(V2.OrchestrationV2Command)(m.payload);
+      if (command.type === "queued-run.cancel") {
+        const ok = withdrawTurn(command.threadId, command.runId);
+        if (read().loseWithdrawal) return socket.close();
+        return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: ok ? "Success" : "Failure" } }));
+      }
       if (!read().refuseWatch) applyWatch(command);
       if (read().dropReply) return socket.close();
       return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().refuseWatch ? { _tag: "Failure" } : { _tag: "Success" } }));
@@ -373,7 +391,7 @@ const going = () => sql(`SELECT r.run_id AS id, r.workflow, r.status, r.detail F
   return `its ${workflow} is ${status}${detail ? `: ${detail}` : ""}, after ${steps.join("; ")}`.replace(/\s+/g, " ").slice(0, 15_000);
 });
 const test = (name: string, setup: any, answers: () => Record<string, any>, check: any, change?: (source: string) => string) => {
-  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { unreachable: (t: any) => t.thread === undefined && !hasHome(t.project) ? `No project is registered at ${t.project}.` : stepOf(t) === "tell" ? refusal(t) ?? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(Effect.suspend(() => { engine = wf; resumed.length = 0; return check(w, wf); }), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
+  let agent: any; return { name, change, agent: Object.assign((t: any) => (agent ??= by(answers()))(t), { withdrawn: (id: string) => read().withdrawn?.includes(id), unreachable: (t: any) => t.thread === undefined && !hasHome(t.project) ? `No project is registered at ${t.project}.` : stepOf(t) === "tell" ? refusal(t) ?? read().noAnswer === true : (read().offHere?.includes(t.model?.instanceId) && `Provider instance "${t.model?.instanceId}" is disabled for project scratch.`) }), check: (w: any) => { agent = undefined; reset(typeof setup === "function" ? setup() : setup); return w.server((wf: any) => Effect.map(Effect.suspend(() => { engine = wf; resumed.length = 0; return check(w, wf); }), (wrong: any) => wrong.length === 0 ? wrong : [...wrong, ...going()])); } };
 };
 const MOVED = path.join(F, "data/Acme T3");
 /** Has T3 Code keep its data in `folder`, started with this T3CODE_HOME and these arguments. Nothing answers in the old ~/.t3. */
@@ -683,7 +701,134 @@ const applyWatch = (command: any) => {
   db.close(); edit((s) => (s.watches ??= []).push(until));
 };
 
+const BUG = { title: "Counter resets on refresh", where: "src/long.ts:5", evidence: "Refreshing in line 5 resets a saved counter to zero on the base.", fix: "Restore the saved value.", verified: true, publishable: true };
+const fileIt = { action: "file", verifiedSafe: true, reason: "Reproduced on base at line 5." };
+const choose = (decisions: object = { B1: fileIt }) => ({ output: { decisions } });
+const summaryOf = (w: any) => said(w, "existing summary").join("\n");
+const oldBugs = [
+  test("incidental: boundaries on a read-only push keep the summary private after denial", {
+    can: { mallory: "none" }, reads: { codex: { points: [], existing: [BUG] }, claude: { points: [], existing: [BUG] } },
+  }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* settled(w, wf, 0, "mallory");
+    const [run] = runsOf("t3rabbit-existing"), prompt = questionsOf("t3rabbit-existing");
+    if (run?.status === "waiting") yield* wf.signal({ runId: run.id, wait: "private summary" }, { choice: "Don't" }, { id: "deny" });
+    yield* go(w, wf, 2);
+    return [...has("private evidence", prompt, BUG.evidence), ...eq("no publication or agent data", [read().issues, summaryOf(w), said(w, "choose issues"), said(w).join("").includes(BUG.title)], [undefined, "", [], false])];
+  }), READS),
+  ...[true, false].map((manual) => test(`incidental: boundaries on ${manual ? "an explicit request" : "a teammate's PR"} allow only private reporting`,
+    manual ? {} : THEIRS, () => ({ review: rev2([], { existing: [BUG] }), "existing summary": { reply: "OK" } }),
+    Effect.fn(function* (w: any, wf: any) {
+      yield* on(w, wf);
+      if (manual) yield* asksFor(w, wf, url, "T-author");
+      else yield* theirPush(w, wf);
+      yield* go(w, wf, 5);
+      return [...has("reported", manual ? summaryOf(w) : details(), BUG.evidence), ...eq("no choice or write", [said(w, "choose issues"), read().issues], [[], undefined])];
+    }), TEAM)),
+
+  ...[false, true].map((lostIssue) => test(`incidental: admin review with a declined bug and a sensitive bug, lost reply=${lostIssue}`, { lostIssue }, () => ({
+    review: rev2([], { existing: [BUG, { ...BUG, where: "README.md:1", title: "Wrong build command" }, { ...BUG, where: "a.txt:1", title: "Do not publish", publishable: false }] }),
+    "choose issues": choose({ B1: fileIt, B2: { action: "decline", verifiedSafe: false, reason: "Already scheduled." } }),
+    "existing summary": { reply: "OK" },
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); yield* go(w, wf, 3); const issues = read().issues ?? [], summary = summaryOf(w);
+    return [...eq("one issue", issues.length, 1), ...has("evidence", issues[0]?.body ?? "", BUG.evidence), ...has("fix", issues[0]?.body ?? "", BUG.fix),
+      ...eq("no private content", JSON.stringify(issues).includes("Do not publish"), false), ...eq("PR unchanged", [comments(), posted(), checks().at(-1)], [[], [], "success: Nothing left to fix"]),
+      ...["/issues/50", "Already scheduled.", "Do not publish", "Private"].flatMap((part) => has("summary", summary, part)), ...eq("no private data on PR", hub().includes(BUG.title), false)];
+  }))),
+  ...["WRITE", "MAINTAIN", "TRIAGE", "READ", "UNKNOWN"].map((perm) => test(`incidental: no issue with ${perm} even when posting is allowed`, { pr: { perm } }, () => ({
+    review: rev2([], { existing: [BUG] }), "choose issues": choose(), "existing summary": { reply: "OK" },
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); yield* go(w, wf, 2);
+    return [...eq("no issue", read().issues, undefined), ...has("evidence", summaryOf(w), BUG.evidence), ...has("reason", summaryOf(w), "admin")];
+  }), both(setting("postOnTeamRepos", '["*"]'), setting("postOnOtherRepos", '["*"]')))),
+  ...["closed", "permission changed", "account changed", "repository changed", "fork", "stale", "issue list changed", "ambiguous", "no answer", "disabled", "unavailable"].map((why) => test(`incidental: skip ${why}`, {
+    pr: why === "fork" ? { fork: "other/app" } : {}, issues: why === "closed" ? [{ number: 22, title: BUG.title, body: "", state: "CLOSED" }] : [], issueDown: why === "unavailable",
+  }, () => ({
+    review: rev2([], { existing: [BUG] }), "choose issues": () => {
+      if (why === "issue list changed") edit((s) => { s.issues.push({ number: 24, title: "Refresh loses progress", body: "Stored values disappear." }); });
+      if (why === "no answer") return { ending: "stopped" };
+      if (why === "account changed") edit((s) => { s.account = "other"; });
+      if (why === "repository changed") edit((s) => { s.baseId = "moved"; });
+      if (why === "permission changed") edit((s) => { s.prs[0].perm = "WRITE"; });
+      if (why === "stale") edit((s) => { s.tip = "new-base"; });
+      return why === "ambiguous" ? { reply: "sure" } : choose();
+    }, "existing summary": { reply: "OK" },
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); yield* go(w, wf, 2);
+    return [...eq("no new issue", read().issues.length, why === "closed" || why === "issue list changed" ? 1 : 0), ...has("summary", summaryOf(w) || details(), why === "closed" ? "/issues/22" : BUG.evidence)];
+  }), setting("fileIssues", why === "disabled" ? "[]" : '["*"]'))),
+  test("incidental: no author means a private workflow notice", { threads: [] }, () => ({ review: rev2([], { existing: [BUG] }) }), Effect.fn(function* (w: any, wf: any) {
+    yield* opens(w, wf); yield* goesAt(w, wf, 25, 28);
+    return [...eq("no issues", read().issues, undefined), ...has("private notice", details(), BUG.evidence)];
+  })),
+  test("incidental: all reviewers and a reply can discover a bug without adding a PR finding", { threads: [SONNET] }, () => ({
+    review: rev2([A], { existing: [BUG], needsSecurityReview: true }), security: { output: { points: [], existing: [{ ...BUG, title: "Private concern", where: "README.md:1" }] } },
+    replies: { output: { ...OK.output, existing: [{ ...BUG, title: "Build breaks", where: "src/long.ts:4" }] } },
+    "choose issues": choose({ B1: { ...fileIt, action: "decline" } }), "existing summary": { reply: "OK" },
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); yield* go(w, wf, 2); reply(0, "Intentional"); yield* go(w, wf, 4);
+    return [...[BUG.title, "Private concern", "Build breaks"].flatMap((word) => has("summary", summaryOf(w), word)),
+      ...has("scope", said(w, "security")[0], "For each security problem, identify what this PR introduces or materially worsens. Exclude unchanged background behavior unless it risks serious harm. Flag serious risks even when rare, and say clearly if they predate this PR."),
+      ...eq("only PR change", [comments().length, comments()[0]?.resolved], [1, true]), ...eq("no issue", read().issues, undefined)];
+  })),
+  test("incidental: a pending choice cannot delay a newer push or authorize a stale issue", { hold: true }, () => ({
+    review: [rev2([], { existing: [BUG] }), rev2([])], "choose issues": { ...choose(), held: () => read().hold }, "existing summary": { reply: "OK" },
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w).length === 1);
+    yield* tick2(w, wf); yield* until(() => said(w, "choose issues").length === 1); push(); yield* tick2(w, wf);
+    yield* until(() => runsOf()[1]?.status === "completed"); const states = runsOf().map(r => r.status);
+    edit(s => { s.hold = false; }); yield* go(w, wf);
+    return [...eq("both done", states, ["completed", "completed"]), ...eq("no issue", read().issues, undefined), ...has("unfiled", summaryOf(w), BUG.title)];
+  })),
+  test("incidental: simultaneous PRs in an admin-managed organization share one issue", () => {
+    const make = (number: number) => ({ number, repo: "acme/app", url: `https://github.com/acme/app/pull/${number}`, title: "Change", sha: "", state: "OPEN", threads: [], reviews: [] });
+    const prs = [make(7), make(8)];
+    return { prs, threads: prs.map(p => thread({ threadId: "T" + p.number, pullRequests: [{ url: p.url, source: "created" }] })) };
+  }, () => {
+    const ready = meet(2);
+    return { review: rev2([], { existing: [BUG] }), "choose issues": (t: any) => ready(t, choose()), "existing summary": { reply: "OK" } };
+  }, Effect.fn(function* (w: any,wf: any) {
+    edit(s => { for (const p of s.prs) p.sha = g("rev-parse", "HEAD"); }); yield* on(w, wf); push(0); push(1);
+    for (let i = 0; i < 6 && said(w, "choose issues").length < 2; i++) { yield* tick2(w, wf); yield* Effect.sleep(400); }
+    yield* until(over); yield* go(w, wf);
+    return [...eq("issue", read().issues?.map(i => i.repository.id), ["R acme/app"]), ...eq("two summaries", said(w, "existing summary").length,2), ...has("duplicate", summaryOf(w), "Already tracked")];
+  })),
+
+];
+
 const scenarios: any[] = [
+  ...oldBugs,
+  ...["A", "C"].map((next) => test(`queue withdrawal: A to B to ${next} while B waits, including lost dispatch response`, { hold: true, loseWithdrawal: true }, () => ({
+    review: [rev2([A]), rev2([], E1("still needed"))], tell: [{ reply: "", held: () => read().hold }, FIXES],
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* queued(w, wf); const first = pr().sha, old = w.turns.at(-1).key;
+    yield* tick2(w, wf); const same = read().withdrawals; const middle = push(); edit((s) => { s.pushesDown = "offline"; });
+    yield* tick2(w, wf); const during = stored("t3rabbit/pr/")[0];
+    const last = next === "A" ? first : push(); edit((s) => { s.prs[0].sha = last; delete s.pushesDown; s.hold = false; });
+    yield* go(w, wf, 5);
+    return [...eq("same head", same, undefined), ...eq("only old", read().withdrawn, [old]), ...eq("pending", during.next?.sha, middle),
+      ...eq("fresh review", runsOf().map((r: any) => r.key.split("@")[1].split("#")[0]), [first, last]),
+      ...eq("no retry", afterStart().length, 2), ...has("in full", said(w)[1] ?? "", "Wrong value")];
+  }))),
+  test("queue withdrawal: an author that starts during dispatch is never interrupted", { hold: true, startsOnCancel: true }, () => ({
+    review: [rev2([A]), rev2([], E1("fixed"))], tell: [{ reply: "", held: () => read().hold }, FIXES],
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* queued(w, wf); const key = w.turns.at(-1).key; push(); yield* tick2(w, wf);
+    const waiting = afterStart()[0].status; edit((s) => { s.hold = false; }); yield* go(w, wf);
+    return [...eq("tried exact turn", read().withdrawals, [{ threadId: "T-author", runId: key }]), ...eq("still active", [waiting, read().withdrawn], ["waiting", undefined]),
+      ...eq("completed normally", afterStart()[0].status, "skipped")];
+  })),
+  test("queue withdrawal: offline linked author leaves the queue untouched until reachable", { ...HERE, hold: true }, () => ({
+    review: [rev2([A]), rev2([], E1("fixed"))], tell: [{ reply: "", held: () => read().hold }, FIXES],
+  }), Effect.fn(function* (w: any, wf: any) {
+    const remote = yield* tools({ a: [thread({ threadId: "linked" })] });
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w).length === 1);
+    const key = w.turns.at(-1).key;
+    edit((s) => { s.queue = { linked: [[key, "x"], ["another", "other"]] }; s.devices[0].status = "unreachable"; });
+    push(); yield* tick2(w, wf); const before = read().withdrawals;
+    edit((s) => { s.devices[0].status = "reachable"; }); yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* go(w, wf); remote.close();
+    return [...eq("offline", before, undefined), ...eq("destination", read().withdrawals, [{threadId:"linked", runId:key, environment:"a"}]), ...eq("preserved", read().queue.linked, [["another","other"]])];
+  })),
   test("parity: questions, acknowledgments and evidence after an insistence leave a second disagreement for T3", {}, () => ({
     review: rev2([A]), replies: ["still needed", "question", "acknowledgment", "evidence", "still needed"].map((is) =>
       ({ output: { rulings: { E1: { is, reason: is === "question" ? "Line 1." : "The caller gets zero at line 1." } } } })),
@@ -1024,7 +1169,7 @@ const scenarios: any[] = [
   }))),
   test("the user's PR is merged while the reminder waits in the queue: the thread that asked got the message, so it gets no report", { threads: [thread()], hold: true }, () => ({ review: rev2([A]), remind: { reply: "", held: () => read().hold === true } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); yield* asksFor(w, wf, url, "T-author"); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w, "remind").length === 1); edit((s) => { s.queue = { "T-author": [[w.turns.at(-1).key, "x"]] }; s.prs[0].state = "MERGED"; });
-    yield* tick2(w, wf); const ended = runsOf("t3rabbit-message").map((r: any) => r.status); edit((s) => { s.hold = false; s.queue = {}; }); yield* go(w, wf); return [...eq("taken back", ended, ["cancelled"]), ...eq("turns", turns(w), ["review", "tell@T-author", "remind@T-author"]), ...eq("left", stored("t3rabbit/untold"), [])];
+    yield* tick2(w, wf); const ended = read().withdrawn; edit((s) => { s.hold = false; s.queue = {}; }); yield* go(w, wf); return [...eq("taken back", ended, [w.turns.at(-1).key]), ...eq("turns", turns(w), ["review", "tell@T-author", "remind@T-author"]), ...eq("left", stored("t3rabbit/untold"), [])];
   })),
   ...[1, 4].map((times) => test(`the user's PR is merged while a review waits to find out who gets it, as T3 Code can't list its threads ${times === 1 ? "for a moment" : "for long"}: the thread that asked still gets a report, once`, { threads: [thread()], hold: true }, () => ({ review: { ...rev2([A]), held: () => read().hold === true } }), Effect.fn(function* (w: any, wf: any) {
     // The clock only moves once the review noted how long it waits, or it would count from the later time.
@@ -1325,7 +1470,7 @@ const scenarios: any[] = [
   })),
   test("only once in full: a push while the reminder waits in the queue: the thread still has what it was told before that", {}, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: [{ reply: "" }, FIXES], remind: () => ({ reply: "", held: () => true }) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w, "remind").length === 1); const key = w.turns.at(-1).key; edit((s) => { s.queue = { "T-author": [[key, "x"]] }; }); push(); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 2); yield* until(over);
-    return [...eq("runs", afterStart().map((one: any) => one.status), ["cancelled", "skipped"]), ...has("second", said(w)[1] ?? "", `${NEW}${told(1, TOLD_B)}\n\n${KNOWN}${named("Wrong value", "a.txt:1")}`)];
+    return [...eq("runs", afterStart().map((one: any) => one.status), ["skipped", "skipped"]), ...has("second", said(w)[1] ?? "", `${NEW}${told(1, TOLD_B)}\n\n${KNOWN}${named("Wrong value", "a.txt:1")}`)];
   })),
   test("only once in full: a new thread pushes before T3Rabbit has looked whether it is done: the next message only names what it has", { threads: [] }, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); let back = later(61_000); yield* go(w, wf, 2); back(); back = later(12 * 60_000); yield* go(w, wf, 1); back(); const back2 = later(13 * 60_000), early = said(w).length; push(); yield* go(w, wf, 3); back2();
@@ -1876,12 +2021,12 @@ const scenarios: any[] = [
   test("a new push takes back the queued start notice before the old review ends", { hold: true, newsHeld: true }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => w.starts.length === 1 && said(w, "review").length === 1);
     edit((s) => { s.queue = { "T-author": [[w.starts[0].key, "x"]] }; }); const sha = push(); yield* tick2(w, wf);
-    const first = runsOf("t3rabbit-message")[0].status; edit((s) => { s.hold = s.newsHeld = false; s.queue = {}; }); yield* until(over); yield* go(w, wf);
-    return [...eq("taken back", first, "cancelled"), ...eq("new notice", w.starts.map((t: any) => t.prompt.includes(sha)), [false, true]), ...eq("results", said(w).length, 1)];
+    const first = read().withdrawn; edit((s) => { s.hold = s.newsHeld = false; s.queue = {}; }); yield* until(over); yield* go(w, wf);
+    return [...eq("taken back", first, [w.starts[0].key]), ...eq("new notice", w.starts.map((t: any) => t.prompt.includes(sha)), [false, true]), ...eq("results", said(w).length, 1)];
   })),
   test("news that waits in the queue is taken back once the review is done", { pr: { perm: "READ" } }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
     edit((s) => { s.hold = true; s.newsHeld = true; }); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => w.starts.length === 1 && said(w, "review").length === 1); const key = w.starts[0].key; edit((s) => { s.queue = { "T-author": [[key, "x"]] }; s.hold = false; }); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(over); edit((s) => { s.newsHeld = false; });
-    return [...eq("runs", runsOf("t3rabbit-message").map((r: any) => r.status), ["cancelled", "skipped"]), ...eq("messages", said(w).length, 1)];
+    return [...eq("runs", runsOf("t3rabbit-message").map((r: any) => r.status), ["skipped", "skipped"]), ...eq("messages", said(w).length, 1)];
   })),
   test("no news for a thread on a device that is off", { pr: { perm: "READ" }, threads: [], devices: [device("a")] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* on(w, wf); yield* go(w, wf, 1); edit((s) => { s.devices[0].status = "unreachable"; }); yield* go(w, wf, 1); push(); yield* go(w, wf, 2); t3.close(); return [...eq("reviews", said(w, "review").length, 1), ...eq("starts", w.starts, []), ...eq("news", news(w), [])]; })),
   test("a message that a review leaves while threads are listed isn't lost", { threads: [] }, () => ({ review: rev2([A]), replies: () => ({ output: { rulings: { E1: { is: "still needed", reason: "x" } } }, held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
@@ -2066,7 +2211,7 @@ const scenarios: any[] = [
   test("the user stops the agent: it isn't sent again", {}, () => ({ review: rev2([A]), tell: { ending: "stopped", detail: "The turn was stopped." } }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); const back = later(2 * 60 * 60_000); yield* go(w, wf, 2); back(); return eq("messages", said(w).length, 1); })),
   test("an older message that still waits in the queue is taken back", {}, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: [() => ({ reply: "", held: () => true }), FIXES] }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w).length === 1); const key = w.turns.at(-1).key; edit((s) => { s.queue = { "T-author": [[key, "x"]] }; }); push(); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 2); yield* until(over);
-    return [...eq("runs", afterStart().map((r: any) => r.status), ["cancelled", "skipped"]), ...has("message", said(w)[1]!, ": 2 findings. This review left [1 major comment]"), ...has("all of it, as the thread has had none", said(w)[1]!, `${ONLY}\n\n${NEW}${told(1, TOLD_B)}\n\n${OLD}${told(0, TOLD_A)}`)];
+    return [...eq("runs", afterStart().map((r: any) => r.status), ["skipped", "skipped"]), ...has("message", said(w)[1]!, ": 2 findings. This review left [1 major comment]"), ...has("all of it, as the thread has had none", said(w)[1]!, `${ONLY}\n\n${NEW}${told(1, TOLD_B)}\n\n${OLD}${told(0, TOLD_A)}`)];
   })),
   test("an agent at work on an older message is not stopped", {}, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: [() => ({ reply: "", held: () => read().busy }), FIXES] }), Effect.fn(function* (w: any, wf: any) {
     edit((s) => { s.busy = true; }); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 1); push(); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 2); edit((s) => { s.busy = false; }); yield* until(over);
@@ -3660,7 +3805,7 @@ const scenarios: any[] = [
     const isLate = when.includes("right") || when.includes("asks"); if (when.includes("asks")) sql("UPDATE workflow_store SET value_json = json_set(value_json, '$.sent', json('{\"threadId\":\"T-author\",\"arrived\":false}')) WHERE key LIKE 't3rabbit/untold%'");
     if (isLate) { edit((s) => { s.viewThen = { left: when.includes("asks") ? 1 : 0, pr: { ...NEW_NAME, threads: JSON.parse(JSON.stringify(s.prs[0].threads).replaceAll(url, NEW_NAME.url)) } }; }); yield* tick2(w, wf); yield* until(over); } else edit((s) => { s.prs = prs; s.queueDown = when.includes("at first"); });
     yield* tick2(w, wf); if (when.includes("at first")) { edit((s) => { s.queueDown = false; }); yield* tick2(w, wf); } edit((s) => { s.hold = false; s.queue = {}; }); yield* goesAt(w, wf, 3, 5); const fixes = said(w, "tell").filter((p) => p.includes(FIX)), its = isLate ? "me/new" : "me/old";
-    return [...eq("links", fixes.map((p) => [p.includes(url), p.includes(`${its}/pull/7`)]), [...(when.includes("queue") ? [[true, false]] : []), [false, true]]), ...eq("report", said(w, "tell").filter((p) => p.includes("as the PR was closed or moved since.")).length, 1), ...eq("queued one", runsOf("t3rabbit-message").filter((one: any) => one.status === "cancelled").length, when.includes("queue") ? 1 : 0), ...eq("left", stored("t3rabbit/untold"), [])];
+    return [...eq("links", fixes.map((p) => [p.includes(url), p.includes(`${its}/pull/7`)]), [...(when.includes("queue") ? [[true, false]] : []), [false, true]]), ...eq("report", said(w, "tell").filter((p) => p.includes("as the PR was closed or moved since.")).length, 1), ...eq("queued one", (read().withdrawn ?? []).length, when.includes("queue") ? 1 : 0), ...eq("left", stored("t3rabbit/untold"), [])];
   }))),
   test("as new: a repo gets another name while T3Rabbit reads which comments are still open: the agent isn't reminded of them by the old links", { threads: [thread()] }, () => ({ review: [rev2([A]), rev2([], E1("still needed"))], tell: [() => { edit((s) => { s.failOn = [{ on: "reviewThreads(first: 100", left: 0, pr: { ...NEW_NAME, threads: JSON.parse(JSON.stringify(s.prs[0].threads).replaceAll(url, NEW_NAME.url)) } }]; }); return { reply: "" }; }, { reply: "" }] }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* goesAt(w, wf, 3, 5, 7); return [...eq("changed", [read().failOn, pr().repo], [[], "me/new"]), ...eq("told", said(w).map((p) => p.includes(url)), [true, false]), ...eq("reminded", said(w, "remind").map((p) => p.includes(url)), [false])];
@@ -3681,9 +3826,9 @@ const scenarios: any[] = [
   ...["late", "hours late", "late, and its database can't be read for a while,"].map((how) => test(`as new: T3 Code is ${how} with the cleanup of a cancelled review: what the new one says stays, and an old message goes without waiting for it`, { threads: [thread()], hold: true }, () => ({ review: [rev2([A]), { ...rev2([]), held: () => true }, rev2([], E1("fixed"))], tell: [{ reply: "", held: () => read().hold === true }, { reply: "" }] }), Effect.fn(function* (w: any, wf: any) {
     yield* queued(w, wf); const sha = push(); let back = later(3 * 60_000); yield* tick2(w, wf); yield* tick2(w, wf); back(); yield* until(() => said(w, "review").length === 2);
     const { id } = runsOf()[1], cleaned = () => sql(`SELECT status FROM workflow_steps WHERE run_id = '${id}' AND name = 'onEnd'`)[0]?.status, isDue = (ended: string) => sql(`UPDATE workflow_steps SET status = 'failed', attempts = 1, ended_at = ${ended} WHERE run_id = '${id}' AND name = 'onEnd'`), isLate = how === "hours late", file = path.join(t3Folder, "userdata/statev2.sqlite");
-    yield* wf.cancel(id, "x"); yield* until(() => cleaned() === "completed"); isDue(`'${new Date(Date.now() + DAY).toISOString()}'`); renamed("me/new"); const message = () => afterStart()[0].status, before = message(); back = later(4 * 60_000); yield* tick2(w, wf); yield* tick2(w, wf); if (how.includes("database")) { fs.renameSync(file, `${file}.away`); yield* tick2(w, wf); fs.renameSync(`${file}.away`, file); } back();
+    yield* wf.cancel(id, "x"); yield* until(() => cleaned() === "completed"); isDue(`'${new Date(Date.now() + DAY).toISOString()}'`); renamed("me/new"); const message = () => read().withdrawn?.length, before = message(); back = later(4 * 60_000); yield* tick2(w, wf); yield* tick2(w, wf); if (how.includes("database")) { fs.renameSync(file, `${file}.away`); yield* tick2(w, wf); fs.renameSync(`${file}.away`, file); } back();
     const during = [message(), runsOf().length]; edit((s) => { s.hold = false; s.queue = {}; }); if (isLate) yield* goesAt(w, wf, 65, 67); const was = isLate ? [lastOn(sha), stored("t3rabbit/pr/")] : []; isDue("NULL"); yield* wf.sweep; yield* until(() => cleaned() === "completed"); const then = isLate ? [lastOn(sha), stored("t3rabbit/pr/")] : []; yield* goesAt(w, wf, ...(isLate ? [69, 71] : [5, 7]));
-    return [...eq("before the cleanup is done", [before, ...during], ["waiting", "cancelled", 2]), ...eq("cleaned", cleaned(), "completed"), ...eq("changed by it", then, was), ...eq("reviews", runsOf().map((one: any) => one.status), ["completed", "cancelled", "completed"]), ...eq("last", lastOn(sha), ["me/new", "success: Nothing left to fix"])];
+    return [...eq("before the cleanup is done", [before, ...during], [1, 1, 2]), ...eq("cleaned", cleaned(), "completed"), ...eq("changed by it", then, was), ...eq("reviews", runsOf().map((one: any) => one.status), ["completed", "cancelled", "completed"]), ...eq("last", lastOn(sha), ["me/new", "success: Nothing left to fix"])];
   }))),
   test("as new: a report that no thread asked for is in a thread's queue, the repo gets another name, and someone asks there: it still gets there", { ...STRANGER, threads: [thread()], hold: true, pr: { by: "octocat", perm: "READ" }, reads: { codex: { points: [A] } } }, () => ({ tell: { reply: "", held: () => read().hold === true } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); talks(COMMENT); yield* goesAt(w, wf, 0, 6); yield* allow(w, wf); let back = later(8 * 60_000); yield* tick2(w, wf); yield* until(() => said(w).length === 1); edit((s) => { s.queue = { "T-author": [[w.turns.at(-1).key, "x"]] }; }); const saved = sql("SELECT input_json AS v FROM workflow_runs WHERE workflow = 't3rabbit-message'").map((one: any) => { const { isReport, to = null } = JSON.parse(one.v); return [isReport, to]; });
@@ -3693,7 +3838,7 @@ const scenarios: any[] = [
   test("the user's PR is merged while its message waits in the queue, and 500 newer messages wait too: it is taken back", { threads: [thread()], hold: true }, () => ({ review: rev2([A]), tell: { reply: "", held: () => read().hold === true } }), Effect.fn(function* (w: any, wf: any) {
     yield* queued(w, wf); edit((s) => { s.prs[0].state = "MERGED"; }); const names = sql("SELECT name FROM pragma_table_info('workflow_runs')").map((one: any) => one.name), as: Record<string, string> = { run_id: "'fake' || n", idempotency_key: "'PR_x@' || n || ' T-x'", started_at: "'2099-01-01T00:00:00.000Z'" };
     sql(`WITH RECURSIVE many(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM many WHERE n < 500) INSERT INTO workflow_runs (${names.join(", ")}) SELECT ${names.map((one: string) => as[one] ?? `r.${one}`).join(", ")} FROM workflow_runs r, many WHERE r.workflow = 't3rabbit-message' AND r.status = 'waiting'`);
-    const many = afterStart().filter((one: any) => one.status === "waiting").length; yield* tick2(w, wf); sql("DELETE FROM workflow_runs WHERE run_id LIKE 'fake%'"); const now = afterStart().map((one: any) => one.status); edit((s) => { s.hold = false; }); return [...eq("waiting", many, 501), ...eq("then", now, ["cancelled"])];
+    const many = afterStart().filter((one: any) => one.status === "waiting").length; yield* tick2(w, wf); sql("DELETE FROM workflow_runs WHERE run_id LIKE 'fake%'"); const now = read().withdrawn; edit((s) => { s.hold = false; }); return [...eq("waiting", many, 501), ...eq("then", now, [w.turns.at(-1).key])];
   })),
   ...["was shown before", "wasn't shown yet"].map((how) => test(`as new: T3 Code gets to the cleanup of a cancelled review that ${how} after more than an hour, and GitHub takes long to answer that: the new one only starts after it, so what that says stays`, {}, () => ({ review: [{ ...rev2([]), held: () => true }, rev2([])] }), Effect.fn(function* (w: any, wf: any) {
     const gate = path.join(F, "gate"), stands = () => fs.existsSync(`${gate}.at`); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); const back = later(61_000); yield* tick2(w, wf); back(); yield* until(() => said(w, "review").length === 1);
@@ -3718,8 +3863,8 @@ const scenarios: any[] = [
     return [...eq("stood still", stood, true), ...eq("meanwhile", during, ["running", "reviewing"]), ...eq("then", [cleaned(), its().is, its().failed ?? null], ["completed", "ended", null]), ...eq("last", lastOn(sha), ["me/app", "error: The review was cancelled."])];
   }), (s) => s.replace("      const off = whyOff(pr, now);\n      const isWaiting", (is) => `      yield* Effect.promise(async () => { const fs = await import("node:fs"), gate = process.env.FAKE + "/gate"; if (!fs.existsSync(gate) || fs.existsSync(gate + ".at")) return; fs.writeFileSync(gate + ".at", ""); while (fs.existsSync(gate)) await new Promise((go) => setTimeout(go, 20)); });\n${is}`)),
   test("as new: a fix for a teammate's PR waits in a thread's queue, the repo gets a name that nobody follows, and someone asks for a review there, all before a look: that look takes the fix back, and the ask counts", { ...THEIRS, threads: [thread()], hold: true, pr: { by: "octocat", private: false } }, () => ({ review: [rev2([{ ...A, isSecurity: true }]), rev2([])], tell: { reply: "", held: () => read().hold === true } }), Effect.fn(function* (w: any, wf: any) {
-    yield* queued(w, wf); const before = afterStart()[0]?.status, isFix = said(w)[0]?.includes(FIX_HERE); renamed("you/new"); const back = later(12 * 60_000); talks(COMMENT, { url: "https://github.com/you/new/pull/7", pr: "PR_0" }); yield* tick2(w, wf); back(); const its = stored("t3rabbit/pr/")[0], then = [afterStart()[0]?.status, its.asks?.length, its.closed ?? null]; edit((s) => { s.hold = false; s.queue = {}; }); yield* goesAt(w, wf, 14, 25);
-    return [...eq("before", [before, isFix], ["waiting", true]), ...eq("after that look", then, ["cancelled", 1, null]), ...eq("reviews", runsOf().length, 2), ...eq("refused", runsOf("t3rabbit-no-review").length, 0)];
+    yield* queued(w, wf); const before = afterStart()[0]?.status, isFix = said(w)[0]?.includes(FIX_HERE); renamed("you/new"); const back = later(12 * 60_000); talks(COMMENT, { url: "https://github.com/you/new/pull/7", pr: "PR_0" }); yield* tick2(w, wf); back(); const its = stored("t3rabbit/pr/")[0], then = [read().withdrawn?.length, its.asks?.length, its.closed ?? null]; edit((s) => { s.hold = false; s.queue = {}; }); yield* goesAt(w, wf, 14, 25);
+    return [...eq("before", [before, isFix], ["waiting", true]), ...eq("after that look", then, [1, 1, null]), ...eq("reviews", runsOf().length, 2), ...eq("refused", runsOf("t3rabbit-no-review").length, 0)];
   }), TEAM),
   test("as new: GitHub can't tell yet whether someone is on the team, the repo gets a name that nobody follows, and someone asks for a review there: it gets one", { threads: [ASKER], reads: { codex: { points: [] } } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); opensPr(8, { by: "octocat", id: "PR_8" }); yield* tick2(w, wf); const its = () => stored("t3rabbit/pr/").find((one: any) => one.id === "PR_8"), was = its()?.isOthers; edit((s) => { for (const p of s.prs) Object.assign(p, { repo: "you/new", movedFrom: "me/app", url: `https://github.com/you/new/pull/${p.number}` }); }); yield* goesAt(w, wf, 3); const back = later(4 * 60_000); yield* asksFor(w, wf, "https://github.com/you/new/pull/8", "T-asks"); yield* go(w, wf); back(); yield* goesAt(w, wf, 15, 25);
@@ -4108,7 +4253,7 @@ scenarios.push(
 
 // ---- settings in t3rabbit.ts, and the code in the folder next to it
 /** What the README says about each. */
-const DEFAULTS = { review: ["*"], alsoReview: {}, reviewOnComment: ["*"], reviewOnRequest: [], watchPublic: [], readOnlyADay: 10, postOnMyRepos: ["*"], postOnTeamRepos: [], postOnOtherRepos: [], checkEverySeconds: 15, computers: 2, reviewsAtOnce: Infinity, reviewers: { "*": { use: 1, from: ["astra", "opus", "neon", "default"] } }, securityReviewers: { "*": { use: 1, from: ["neon", "astra", "opus", "default"] } }, defaultEffort: "high" };
+const DEFAULTS = { review: ["*"], alsoReview: {}, reviewOnComment: ["*"], reviewOnRequest: [], watchPublic: [], fileIssues: ["*"], readOnlyADay: 10, postOnMyRepos: ["*"], postOnTeamRepos: [], postOnOtherRepos: [], checkEverySeconds: 15, computers: 2, reviewsAtOnce: Infinity, reviewers: { "*": { use: 1, from: ["astra", "opus", "neon", "default"] } }, securityReviewers: { "*": { use: 1, from: ["neon", "astra", "opus", "default"] } }, defaultEffort: "high" };
 /** A settings file with this in it. */
 const top = (its: string) => `import { t3rabbit } from "./t3rabbit/main.ts";\n\nexport default t3rabbit(${its});\n`;
 /** Runs a test with T3Rabbit in a workflows folder that T3 Code watches. The test gets that folder and what T3 Code's editor uses, as `dir` and `files`. */
@@ -4164,7 +4309,7 @@ scenarios.push(
     for (const [its, ...says] of [
       ["null", "`t3rabbit({ … })` is null. It has to be an object, such as { review: … }."], ['["*"]', "`t3rabbit({ … })` is a list. It has to be an object"],
       ['{ reviewrs: {} }', `\`t3rabbit({ … })\` has \`reviewrs\` in it, which is no setting. ${NAMES}`], ["{ REVIEW: [] }", "has `REVIEW` in it, which is no setting."], ["{ toString: 1 }", "has `toString` in it, which is no setting."],
-      ...["review", "reviewOnComment", "reviewOnRequest", "watchPublic", "postOnMyRepos", "postOnTeamRepos", "postOnOtherRepos"].flatMap((name) => [[`{ ${name}: "*" }`, `\`${name}\` is "*". ${LIST}`], [`{ ${name}: ["*", "octocat"] }`, `\`${name}\` has "octocat" in its list. ${REPOS}`]]),
+      ...["review", "reviewOnComment", "reviewOnRequest", "watchPublic", "fileIssues", "postOnMyRepos", "postOnTeamRepos", "postOnOtherRepos"].flatMap((name) => [[`{ ${name}: "*" }`, `\`${name}\` is "*". ${LIST}`], [`{ ${name}: ["*", "octocat"] }`, `\`${name}\` has "octocat" in its list. ${REPOS}`]]),
       ["{ review: null }", `\`review\` is null. ${LIST}`], ["{ review: {} }", `\`review\` is an object. ${LIST}`], ["{ review: [7] }", "`review` has 7 in its list."], ["{ review: [, '*'] }", "`review` has an empty place in its list."], ...['""', '"!"', '"**"', '"my-company*"', '"!my-company*"', '"*app"', '"me/"', '" me/app"', '"me/app/pull/7"', '"https://github.com/me/app"', '"me app/*"'].map((one) => [`{ review: [${one}] }`, `\`review\` has ${one} in its list. ${REPOS}`]),
       ["{ alsoReview: [] }", '`alsoReview` is a list. It has to be an object, such as { "owner/*": { full: ["team"] } }.'], ['{ alsoReview: { octocat: {} } }', `\`alsoReview\` has "octocat" as a repo. ${REPOS}`], ['{ alsoReview: { "*": ["team"] } }', '`alsoReview["*"]` is a list. It has to be an object, such as { full: … }.'], ['{ alsoReview: { "*": { readonly: ["*"] } } }', '`alsoReview["*"]` has `readonly` in it, which is no setting. It can have `full` and `readOnly`.'],
       ['{ alsoReview: { "*": { full: "team" } } }', '`alsoReview["*"].full` is "team". It has to be a list, such as ["team"].'], ['{ alsoReview: { "*": { full: ["@octocat"] } } }', `\`alsoReview["*"].full\` has "@octocat" in its list. ${PEOPLE}bots such as`], ['{ alsoReview: { "*": { readOnly: ["acme/core", true] } } }', `\`alsoReview["*"].readOnly\` has "acme/core" in its list. ${PEOPLE}"*" for everybody, bots such as`, '`alsoReview["*"].readOnly` has true in its list.'],

@@ -43,6 +43,16 @@ Answers to replies say "AI reply by" there. Where no model is named, it says "Au
 - **What others write:** Only comments by you and whoever opened the PR count, without what they quote from others. The messages to your agent have all it needs, and tell it not to go by the comments on the PR. A thread gets each finding in full once. While it stays open, later messages there only have its place, title and link, and what was said to it since.
 - **Paths:** No path of anyone's computer goes on GitHub or to your threads. A file in the PR has its path in the repo, and of any other file only the name stays. What the PR's own code has can stay, if it isn't in someone's home folder.
 
+### Bugs that were already there
+
+If a reviewer spots an actionable bug while reviewing a change or a reply, it can report that the bug already exists on the base and the PR doesn’t make it worse. This includes build failures and incorrect documentation. There’s no extra search for bugs. These reports stay out of PR comments, checks, fix requests and disputes.
+
+After the review, a separate workflow asks the author’s agent to verify each eligible bug and choose whether to file it. A decline with a short reason ends the discussion. Only an explicit decision to file verified, non-sensitive text allows publication. T3Rabbit checks open and closed issues, then rechecks the PR, account, repository, head, base and permissions before writing. It skips filing if the list is incomplete, has over 1,000 issues or changes during verification. It also skips possible duplicates and unconfirmed earlier submissions.
+
+- Automatic filing is enabled by default for your own trusted automatic reviews of same-repository PRs, with posting enabled and verified GitHub admin access. This includes organization repos you administer. Write and maintain access don’t qualify. A fine-grained token needs Issues read and write access for this feature.
+- Set `fileIssues: []` to turn filing off, or use a list such as `fileIssues: ["owner/repo"]`. Review settings and GitHub permissions still apply.
+- The closing summary in T3 includes evidence, issue links or the reason each bug stayed unfiled. Security and potentially sensitive reports stay private. Read-only summaries require your permission to reach an agent. If the author can’t be reached, look under **Needs you** in Workflows. The PR never waits on issue decisions.
+
 ## What it needs
 
 - T3 Code, running on a Mac or Linux computer that stays on. So far it has only been tried on a Mac.
@@ -154,6 +164,7 @@ If a name is misspelled or a value is wrong, T3 Code says which one it is and wh
 | `reviewOnComment` | Repos where the comment `t3rabbit review` [asks for a review](#asking-for-a-review) | All |
 | `reviewOnRequest` | Repos where a PR gets a review when someone [asks you on GitHub](#asking-for-a-review) to review it | None |
 | `watchPublic` | Public repos where T3Rabbit may watch your own PRs. Anyone’s comments can wake the agent even after opting out. Use Unwatch to stop notifications | None |
+| `fileIssues` | Repos where an author may approve issues for verified pre-existing bugs. Requires admin access and posting enabled | All |
 | `readOnlyADay` | How many reviews and answers one PR gets in 24 hours from the [`readOnly` reviewer](#the-reviewer-that-can-only-read) | 10 |
 | `postOnMyRepos` | Comment on repos you're an admin of | All |
 | `postOnTeamRepos` | Comment on repos you can push to | None |
@@ -295,7 +306,7 @@ Duplicate matching asks for `low` if the model offers it. Otherwise it keeps the
 
 #### Security reviews
 
-`securityReviewers` works the same way. They go to other models than the normal review, if there are any. A security review looks for every security problem, however rare. It says how each could happen, who could be harmed, how badly and the smallest safe fix. A failure or a wrong setting alone doesn't make it a security problem.
+`securityReviewers` works the same way. They go to other models than the normal review, if there are any. A security review identifies what the PR introduces or materially worsens. Serious risks still count even when rare or pre-existing, and the reviewer identifies which predate the PR. It says how each could happen, who could be harmed, how badly and the smallest safe fix. A failure or a wrong setting alone doesn't make it a security problem.
 
 Each reviewer is first asked whether the PR needs a security review. If one says yes, it starts right then, while the others go on. A reviewer can also ask for one at the end.
 
@@ -371,6 +382,8 @@ No test can get to the real GitHub: they have no sign-in and no way to go online
 Run the full suite locally before opening a PR. On PRs, GitHub checks syntax and whitespace without downloading T3 Code. The Tests workflow runs the full suite daily and on request against both T3 Code's latest release and its `main` branch.
 
 T3 Code has no way yet for a workflow to delete the threads it made, or to take back a message that still waits. For those two, T3Rabbit [uses parts of T3 Code](https://github.com/daveycodez/t3rabbit/issues/12) that can change with any update. If they aren't as it knows them, it leaves old threads and messages where they are, and that stops no review.
+
+When a new commit supersedes a queued review result, reminder or start notice, T3Rabbit checks the exact turn and asks T3 Code to remove it only if it is still queued. It leaves a started turn alone. If the device is offline or the queue can’t be checked, a later look tries again. Explicit reports stay available.
 
 To change a PR watch, T3Rabbit uses the app's connection. It reads the thread and the receipt of its own request to check that nobody asked for the watch again. If it can't tell, it leaves the watch alone and reviews go on.
 
