@@ -124,12 +124,15 @@ if (a.join(" ") === "api user") {
   } else if (q.includes("unfinished:")) {
     say({ node: { state: mine.state, unfinished: { nodes: (mine.reviews ?? []).filter((r) => r.state === "PENDING").map(({ id }) => ({ id })) } } });
   } else if (q.includes("drafts:")) {
-    const all = mine.reviews ?? [], threads = mine.threads ?? [], to = v.before ? +v.before : threads.length, from = Math.max(0, to - 100); say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}` }, reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, reviewThreads: { pageInfo: { hasPreviousPage: from > 0, startCursor: String(from) }, nodes: threads.slice(from, to).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map(written) } })) } } });
+    const all = mine.reviews ?? [], threads = mine.threads ?? [], to = v.before ? +v.before : threads.length, from = Math.max(0, to - 100); say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}` }, reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, reviewThreads: { pageInfo: { hasPreviousPage: from > 0, startCursor: String(from) }, nodes: threads.slice(from, to).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map((c) => ({ id: `C ${t.id} 0`, ...written(c) })) } })) } } });
   } else if (q.includes("reviewThreads(")) {
     const from = v.after ? +v.after : 0, to = from + (s.page ?? 3), all = mine.threads ?? [];
     say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}` }, reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) }, reviewThreads: { pageInfo: { hasNextPage: to < all.length, endCursor: String(to) }, nodes: all.slice(from, to).map((t) => ({ id: t.id, isResolved: t.resolved, viewerCanResolve: isMine(mine) || ["ADMIN", "MAINTAIN", "WRITE"].includes(mine.perm ?? "ADMIN"), path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map((c, i) => ({ id: `C ${t.id} ${i}`, ...written(c) })) } })) } } });
   } else if (q.includes("reviews(last: 100)")) {
     say({ node: { reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) } } });
+  } else if (q.includes("on PullRequestReview {")) {
+    const threads = s.prs.flatMap((p) => p.threads ?? []).filter((t) => t.review === v.id);
+    say({ node: { comments: { nodes: threads.map((t) => ({ id: `C ${t.id} 0`, ...written(t.comments[0]) })) } } });
   } else if (q.includes("addPullRequestReview(")) {
     // It also answers so to what it takes for spam.
     if (s.unclear !== undefined) { s.unclear++; save(); answer(JSON.stringify({ message: "Validation Failed", errors: [{ resource: "PullRequestReview", code: "custom", message: "has a first line that was refused" }] }), { status: "422 Unprocessable Entity" }); die("gh: Validation Failed (HTTP 422)"); }
@@ -137,7 +140,7 @@ if (a.join(" ") === "api user") {
     // One that is wrong is enough for none of it to be taken.
     if (v.threads.some((t) => s.noLines || !has(p, t.path, t.line) || (t.startLine !== undefined && (t.startLine >= t.line || !has(p, t.path, t.startLine))))) refuse("Line could not be resolved");
     const r = id("PRR"); (p.reviews ??= []).push({ id: r, state: "COMMENTED", body: v.body, url: `${p.url}#${r}`, commit: v.commit, createdAt: now() });
-    for (const { body, ...at } of v.threads) { const t = id("T"); (p.threads ??= []).push({ id: t, ...at, resolved: false, comments: [{ body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); }
+    for (const { body, ...at } of v.threads) { const t = id("T"); (p.threads ??= []).push({ id: t, review: r, ...at, resolved: false, comments: [{ body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); }
     save(); if (s.thenFull) fill(10, { posts: 100 }); if (!after) say({ addPullRequestReview: { pullRequestReview: { url: p.reviews.at(-1).url, comments: { nodes: v.threads.map((t, i) => ({ id: `C ${p.threads.at(i - v.threads.length).id} 0`, body: t.body })) } } } });
   } else if (q.includes("addPullRequestReviewThreadReply(")) {
     const p = byThread(v.thread), state = p.reviews?.some((r) => r.state === "PENDING") ? "PENDING" : "SUBMITTED"; p.threads.find((t) => t.id === v.thread).comments.push({ body: v.body, url: `${p.url}#r`, createdAt: now(), state, by: "me" }); if (state === "SUBMITTED") (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); say({ addPullRequestReviewThreadReply: { comment: { id: "x", state } } });
