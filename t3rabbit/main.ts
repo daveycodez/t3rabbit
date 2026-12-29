@@ -6915,7 +6915,7 @@ const seeChanges = Effect.fn(function* (prs: ReadonlyArray<Pr>) {
 
 // Only the one watcher changes PR watches. A review can end while a newer push, or the answer to a finding, waits.
 const WATCHES = "t3rabbit/watch/";
-const Watched = Schema.Struct({ id: Schema.String, threadId: Schema.String, url: Schema.String, command: Schema.String });
+const Watched = Schema.Struct({ id: Schema.String, threadId: Schema.String, url: Schema.String, command: Schema.String, release: Schema.optional(Schema.Boolean) });
 type Watched = typeof Watched.Type;
 
 /** The tools don't say who last asked for a watch. Even asking for the same one again changes requestedAt. */
@@ -6985,8 +6985,10 @@ const releaseWatches = Effect.fn(function* (runId: string, since: number, plan: 
     const { id, threadId, url } = value;
     const state = Option.getOrUndefined(yield* stateOf(id).get);
     const left = Option.getOrUndefined(yield* untoldOf(id).get);
-    if (plan.get(id) !== "release" && !state?.strangers && !left?.careful &&
-        state?.url === url && state.closed === undefined && state.author?.threadId === threadId && state.author.environment === undefined) {
+    // A failed command must be retried even if the next look no longer checks who pushed.
+    const release = plan.get(id) === "release" || state?.strangers || left?.careful;
+    if (release && !value.release) yield* store.entry(key, Watched).set({ ...value, release: true });
+    if (!release && !value.release && state?.url === url && state.closed === undefined && state.author?.threadId === threadId && state.author.environment === undefined) {
       if (plan.get(id) === "wait" || state.unread || state.next) continue;
       if (left?.finds && !left.isReport && !left.refused && since - left.since < GIVE_UP) continue;
       const keyPrefix = `${id}@`;
@@ -7007,9 +7009,11 @@ const releaseWatches = Effect.fn(function* (runId: string, since: number, plan: 
 /** Looks at GitHub once: starts the reviews that are due, and sends what earlier ones left for their threads. */
 const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
   const { prs, repos, asking, unseen } = yield* openPrs();
+  for (const { pr } of prs) if (!pr.isPrivate) plan.set(pr.id, "release");
   const now = Date.now();
   yield* noteRepos(prs.filter(({ isOn }) => isOn).map(({ pr }) => pr), now);
   const busy = yield* seeChanges(prs.map(({ pr }) => pr));
+  for (const id of busy) plan.set(id, "release");
   // The first look only notes what is there, so turning this on reviews no old PRs.
   const began = yield* turnedOn.get;
   if (Option.isNone(began)) {
@@ -7027,7 +7031,7 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
   const startReview = Effect.fn(function* (pr: Reviewing & { author: Author | null; of: "push" | "replies" | "security"; shows: boolean }, key: string, isOff = false) {
     const { runId: id } = yield* alone(pr.id, start(review, pr, { key, subject: pr.url }));
     const { author } = pr;
-    if (pr.isAsked || !author || isOff) return id;
+    if (pr.isAsked || !author || isOff || pr.reviewer !== "full") return id;
     const own = mine.has(pr.id);
     // Passing checks can wake the agent even with a watch. The review picks its models later, after checkout.
     if (pr.of === "push" && (own || (pr.by === undefined && !pr.checks))) {
@@ -7041,7 +7045,7 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
       );
     }
     // T3 Code can wake a watched thread with comments that T3Rabbit wouldn't send it.
-    if (own && pr.isPrivate && pr.reviewer === "full" && author.environment === undefined) {
+    if (own && pr.isPrivate && author.environment === undefined) {
       const item = { id: pr.id, threadId: author.threadId, url: pr.url, command: `t3rabbit:watch:${id}` };
       yield* Effect.ignoreCause(Effect.timeout(watchAuthor(runId, item), "10 seconds"));
     }
@@ -7107,7 +7111,6 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
   const noteStart = (pr: Reviewing) =>
     pr.reviewer === "full" ? Effect.void : note(pr.id, (last) => ({ ...last, readOnly: [...startsOf(last), now] }));
   for (const { pr, opener, head, permission, latest, isOthers, isOn: isListed, bySettings } of prs) {
-    if (!pr.isPrivate) plan.set(pr.id, "release");
     if (busy.has(pr.id)) continue;
     const state = states.get(pr.id);
     // It can be followed only since this look read the comment that asks for it.
@@ -7442,8 +7445,10 @@ const keepLooking = Effect.fn(function* (runId: string) {
     // If the clock was put back, the last look says nothing.
     if ((yield* isBusy) || (began >= lastLook.began && began < lastLook.began + lastLook.wait)) return started;
     const plan: WatchPlan = new Map();
-    started = (started ?? 0) + (yield* Effect.ensuring(look(runId, plan), Effect.ignore(noteLook(began))));
-    yield* Effect.ignoreCause(releaseWatches(runId, began, plan));
+    started = (started ?? 0) + (yield* Effect.ensuring(
+      look(runId, plan),
+      Effect.andThen(Effect.ignore(noteLook(began)), Effect.ignoreCause(releaseWatches(runId, began, plan))),
+    ));
     const now = Date.now();
     const next = Math.max(began + Math.max(every, lastLook.wait), now);
     if (next + (now - began) > end) return started;
@@ -7465,7 +7470,7 @@ const watch = workflow(
       Effect.gen(function* () {
         // The next look tries again.
         yield* Effect.ignore(wakeLost(run.id));
-        if (looked.outcome === "failed" || looked.value === null) yield* Effect.ignoreCause(releaseWatches(run.id, Date.now(), new Map()));
+        if (looked.outcome !== "failed" && looked.value === null) yield* Effect.ignoreCause(releaseWatches(run.id, Date.now(), new Map()));
         // Another T3 Code on this computer can be the one that found out that a block is over.
         if (!(yield* Effect.orElseSucceed(counts((db) => blockIn(db) !== undefined), () => true))) yield* reportTrouble("blocked", "", []);
         // All that follows asks GitHub too, so it comes as often as a look does.

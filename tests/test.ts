@@ -710,6 +710,17 @@ const scenarios: any[] = [
   test("PR watch: a refusal leaves the usual messages and review", { refuseWatch: true, pr: { perm: "READ" } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
     yield* watching(); yield* pushes(w, wf); return [...eq("notice", w.starts.length, 1), ...eq("result", said(w).length, 1), ...eq("left", stored("t3rabbit/watch/"), [])];
   })),
+  ...["made public", "a stranger pushes"].map((how) => test(`PR watch: switch to checks while the review still runs when ${how}`, { hold: true, pr: { perm: "READ" } }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(); yield* on(w, wf); const before = push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1);
+    if (how === "made public") {
+      // Another PR needs a thread lookup, which fails after the change in visibility was seen.
+      opensPr(8); edit((s) => { s.prs[0].private = false; s.listDown = 1; });
+    } else {
+      const after = push(); edit((s) => { s.prs[0].activity = [{ by: "mallory", before, after }, { type: "branch_creation", by: "me", after: before }]; });
+    }
+    yield* tick2(w, wf); const during = watches(); edit((s) => { s.hold = false; }); yield* until(over);
+    return eq("before the reviewer finished", during, ["merged", "checks"]);
+  }))),
   ...["cancelled", "stopped", "unlinked", "closed", "checks requested"].map((how) => test(`PR watch: ${how} during review`, { hold: true }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
     yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1);
     const change = (to: string) => sql(`UPDATE orchestration_v2_projection_threads SET payload_json = ${to}`);
@@ -944,7 +955,7 @@ const scenarios: any[] = [
     const waiting = () => runsOf("t3rabbit-permission").filter((r: any) => r.status === "waiting"), say = Effect.fn(function* (one: any, choice: string) { yield* wf.signal({ runId: one.id, wait: "may it?" }, { choice }, { id: `m${++k}` }); yield* w.reaches(wf, one.id, ...ENDS); }), tells = () => turns(w).filter((one: string) => one.startsWith("tell"));
     yield* watching(); yield* on(w, wf); const { sha: was, activity } = pr(), sha = push(); edit((s) => { s.prs[0].activity = [{ by: "mallory", before: was, after: sha }, ...(activity ?? [{ type: "branch_creation", by: "me", after: was }])]; }); yield* asksFor(w, wf, url, "T-asks"); const back = later(6 * 60_000); yield* go(w, wf); const both2 = waiting(), isFor = (one: any) => one.key.endsWith(" T-asks");
     yield* say(both2.find((one: any) => !isFor(one)), "Don't"); yield* go(w, wf, 1); const still = waiting().map(isFor); yield* say(waiting()[0], "Send it"); edit((s) => { s.threads[1].archived = true; }); yield* go(w, wf, 2); const early = tells(), again = waiting(); yield* say(again[0], "Send it"); yield* go(w, wf, 2); back();
-    return [...eq("no watch", watches(), []), ...eq("no findings in the notice", w.starts.map((t: any) => [t.thread, t.prompt.includes("Wrong value")]), [["T-author", false]]), ...eq("asked", both2.map(isFor).sort(), [false, true]), ...eq("after the no", still, [true]), ...eq("asked again", again.length, 1), ...eq("told", [early, tells()], [[], ["tell@T-author"]]), ...eq("makes the changes", fixers(w), []), ...eq("left", stored("t3rabbit/untold"), [])];
+    return [...eq("no watch", watches(), []), ...eq("no start notice", w.starts, []), ...eq("asked", both2.map(isFor).sort(), [false, true]), ...eq("after the no", still, [true]), ...eq("asked again", again.length, 1), ...eq("told", [early, tells()], [[], ["tell@T-author"]]), ...eq("makes the changes", fixers(w), []), ...eq("left", stored("t3rabbit/untold"), [])];
   }), READS),
   test("a stranger pushed to the user's PR, another thread asks, and only older findings are open: the report has nothing of theirs and needs no yes, also after a no to the other message", { can: { mallory: "none" }, threads: [thread(), ASKER], reads: { codex: [{ points: [A] }, { points: [], ...E1("still needed") }] } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); yield* settled(w, wf, 0, "mallory"); yield* allow(w, wf, "Don't"); yield* asksFor(w, wf, url, "T-asks"); const back = later(20 * 60_000); yield* go(w, wf); const asked2 = mayIt(); yield* allow(w, wf, "Don't"); yield* go(w, wf, 2); back();
