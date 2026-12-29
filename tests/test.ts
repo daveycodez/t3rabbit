@@ -721,16 +721,17 @@ const scenarios: any[] = [
     yield* tick2(w, wf); const during = watches(); edit((s) => { s.hold = false; }); yield* until(over);
     return eq("before the reviewer finished", during, ["merged", "checks"]);
   }))),
-  ...["cancelled", "stopped", "unlinked", "closed", "checks requested"].map((how) => test(`PR watch: ${how} during review`, { hold: true }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
+  ...["cancelled", "stopped", "unwatched", "unlinked", "closed", "checks requested"].map((how) => test(`PR watch: ${how} during review`, { hold: true }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
     yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1);
     const change = (to: string) => sql(`UPDATE orchestration_v2_projection_threads SET payload_json = ${to}`);
     if (how === "stopped") change("json_remove(json_set(payload_json, '$.pullRequests[0].endedWatch', json_set(json_extract(payload_json, '$.pullRequests[0].watch'), '$.stoppedAt', '2026-01-01T00:00:00.000Z')), '$.pullRequests[0].watch')");
+    if (how === "unwatched") change("json_remove(json_set(payload_json, '$.pullRequests[0].endedWatch', json_extract(payload_json, '$.pullRequests[0].watch')), '$.pullRequests[0].watch')");
     if (how === "unlinked") change("json_remove(payload_json, '$.pullRequests[0]')");
     if (how === "checks requested") change("json_remove(payload_json, '$.pullRequests[0].watch.until')");
     if (how === "cancelled") yield* wf.cancel(runsOf()[0].id);
     if (how === "closed") edit((s) => { s.prs[0].state = "CLOSED"; });
     edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
-    if (how === "stopped") { push(); yield* go(w, wf); }
+    if (how === "stopped" || how === "unwatched") { push(); yield* go(w, wf); }
     return [...eq("watches", watches(), how === "cancelled" || how === "closed" ? ["merged", "checks"] : ["merged"]), ...eq("left", stored("t3rabbit/watch/"), [])];
   }))),
   // ---- Someone asks for a review
