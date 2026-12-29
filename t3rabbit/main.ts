@@ -2390,6 +2390,8 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
         one.author?.id === viewer.id && one.lastEditedAt === null && one.state === "COMMENTED" && one.body.trimEnd().endsWith(tag),
       );
       if (!found) return yield* Effect.fail(did);
+      // Remember the original comments before an edit during the wait for the next batch can hide them.
+      if (some.length > 0) yield* readComments(pr);
       return { url: found.url as string, gone: "", loose: nths };
     }
     if (did.gone !== "") return { url: "", gone: (gone = did.gone), loose: [] };
