@@ -1242,8 +1242,8 @@ const tooMuchIn = (answer: string) => {
 };
 
 /**
- * Sends one request once the limits have room for it. If GitHub refuses it as there was too much, nothing goes out until that
- * is over, and the user hears of it once. Then one is tried, and the others only follow if GitHub takes that. A post always
+ * Sends one request once the limits have room for it. If only the hour's limit of its API is used up, the other API goes on.
+ * If GitHub refuses it for anything else that was too much, nothing goes out until that is over, and the user hears of it once. Then one is tried, and the others only follow if GitHub takes that. A post always
  * has to be part of `whenRoom`, as what it goes by is asked again if it has to wait.
  */
 const send = (api: Api, posts: number, work: Effect.Effect<string, Error & { readonly stdout?: string }>) =>
@@ -1267,15 +1267,18 @@ const send = (api: Api, posts: number, work: Effect.Effect<string, Error & { rea
         });
         if (id === null) return { wait };
         const did = yield* Effect.match(work, { onSuccess: (answer) => ({ answer, stdout: answer }), onFailure: (error) => ({ error, stdout: error.stdout ?? "" }) });
-        /** Until when GitHub blocks the account, if it refused this. All is noted at once, so that another T3 Code sends nothing before it knows of a block. */
+        const refusal = "answer" in did ? null : tooMuchIn(did.stdout);
+        const { head } = partsOf(did.stdout);
+        /** Whether only the hour's limit of this API is used up. GitHub says so in these words, and the other one still works. */
+        const isHours = refusal !== null && isSpent(head) && headerIn(head, "retry-after") === undefined && /"message":\s*"API rate limit (?:already )?exceeded/.test(did.stdout);
+        /** Until when nothing goes out if GitHub refused this, to this API or to both. All is noted at once, so that another T3 Code sends nothing before it knows of a block. */
         const until = yield* counts((db) => {
           const now = Date.now();
           const cost = Number(/"rateLimit":\s*\{\s*"cost":\s*(\d+)/.exec(did.stdout)?.[1] ?? (api === "rest" ? 1 : COST));
           db.prepare("UPDATE sent SET at = ?, ms = ?, cost = ?, isOver = 1 WHERE id = ?").run(now, Math.min(MINUTE, Math.max(0, now - began)), cost, id);
-          const { head } = partsOf(did.stdout);
           if (isSpent(head)) db.prepare("INSERT OR REPLACE INTO spent VALUES (?, ?)").run(api, resetIn(head) > now ? resetIn(head) : now + BLOCK_WAIT);
+          if (isHours) return spentUntil(db, api);
           const block = blockIn(db);
-          const refusal = "answer" in did ? null : tooMuchIn(did.stdout);
           if (refusal !== null) {
             const { since = now, wait = 0, isPost = 0 } = block ?? {};
             const growing = now + Math.min(HOUR, Math.max(BLOCK_WAIT, 2 * wait));
@@ -1291,7 +1294,7 @@ const send = (api: Api, posts: number, work: Effect.Effect<string, Error & { rea
         });
         if ("answer" in did) return { answer: did.answer };
         if (until === null) return { error: did.error };
-        yield* reportTrouble(
+        if (!isHours) yield* reportTrouble(
           "blocked",
           "GitHub blocks your account for a while, as it got too much from it in a short time.",
           [
@@ -2648,9 +2651,9 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, seen, found 
       if (Option.isNone(after) || after.value.status === undefined || isSame(after.value.status)) return onPr;
     }
   });
-  // The watcher leaves a PR alone while a review goes on, so this tries once more itself.
+  // The watcher leaves a PR alone while a review goes on, so this tries once more itself, but not what GitHub refused.
   // What was `seen` stays, as that tells whether this was ever shown.
-  return yield* Effect.catch(Effect.retry(show, { times: 1, while: (error) => !(error instanceof NotNow) }), (error) =>
+  return yield* Effect.catch(Effect.retry(show, { times: 1, while: (error) => !(error instanceof NotNow) && !/HTTP 4\d\d/.test(error.message) }), (error) =>
     Effect.as(note(pr.id, ({ status, ...state }) => (status === undefined ? state : { ...state, status: { ...status, failed: failedOf(status.failed?.tries ?? 0, error) } })), undefined),
   );
 });
@@ -4637,13 +4640,14 @@ const review = workflow(
 
     const files = yield* within("t3rabbit-checkout", { limit: 1 }, step("checkout", { returns: CheckedOut }, checkOut(pr, run.id)));
     if (files.gone !== "") return yield* skip(files.gone);
-    if (pr.shows) {
+    // A review of a push says so once it knows who reviews.
+    if (pr.shows && pr.of !== "push") {
       yield* step(
         "show that it started",
         { returns: Schema.Void },
         Effect.gen(function* () {
-          // The comment only changes once this is done, but it goes by this one now. The one of a push says who reviews first.
-          const state = pr.of === "push" ? Option.none() : yield* setStatus(pr.id, (last) => last && { ...last, run: run.id });
+          // The comment only changes once this is done, but it goes by this one now.
+          const state = yield* setStatus(pr.id, (last) => last && { ...last, run: run.id });
           // One that comes after the rest is said to be still to come. The PR can have been closed in between.
           if (pr.of === "security") return void (yield* showStatus(pr));
           // Someone replied to a comment of long ago, and nothing is known of any review since. So its commit gets no check either.
