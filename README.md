@@ -267,7 +267,7 @@ If you mistype a level after a colon, T3 Code shows a warning, and the model run
 
 #### Security reviews
 
-`securityReviewers` works the same way. They go to other models than the normal review, if there are any.
+`securityReviewers` works the same way. They go to other models than the normal review, if there are any. A security review only reports security problems, however rare. The normal review looks for all kinds, and says what leads to the unusual ones.
 
 Each reviewer is first asked whether the PR needs a security review. If one says yes, it starts right then, while the others go on. A reviewer can also ask for one at the end.
 
