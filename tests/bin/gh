@@ -69,7 +69,7 @@ if (a.join(" ") === "api user") {
   const its = prNow();
   its.baseRepository.id = s.baseId ?? "R " + its.baseRepository.nameWithOwner;
   its.baseRepository.hasIssuesEnabled = s.issuesEnabled !== false;
-  if (v.query.includes(" body")) { if (s.slowFocusGitHub) nap(6500); its.body = s.description ?? ""; }
+  if (v.query.includes(" body")) { if (s.slowFocusGitHub) nap(6500); its.body = s.description ?? ""; its.lastEditedAt = null; Object.assign(its, s.edits); }
   its.baseRefOid = s.tip ?? "base-tip";
   if (its.headRepository) its.headRepository.id = "R " + its.headRepository.nameWithOwner;
   say(v.id ? { viewer: { id: s.account ?? "U1", login: s.viewerLogin ?? "me" }, node: its } : { repository: { pullRequest: its } });
