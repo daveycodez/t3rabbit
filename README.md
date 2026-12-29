@@ -75,7 +75,7 @@ If the old code still runs and T3 Code says nothing, it read the folder while th
 
 ### Remove
 
-Delete `t3rabbit.ts`, and then the `t3rabbit` folder.
+Delete `t3rabbit.ts`, and then the `t3rabbit` folder. The folder `~/.t3rabbit` only has the count of what went [to GitHub](#githubs-limits), and can go too.
 
 ## Usage limits
 
@@ -98,6 +98,19 @@ These [settings](#settings) and habits help:
 - **Fewer at once:** With `reviewsAtOnce: 2`, the others wait their turn. Each reviewer counts, also when several are on the same PR. No PR is skipped. This spreads the usage out, but hardly lowers the total.
 - **Fewer repos:** List only some repos in `review`, such as `["owner/repo"]`. The others get no reviews.
 - **Fewer pushes:** Have your agents push once they are done, not after each commit. Commits that are pushed together get one review.
+
+## GitHub's limits
+
+GitHub blocks an account that posts or asks too much in a short time. Then you and your agents can't comment or open PRs either. So T3Rabbit counts what it sends, for all repos and PRs together, and aims to stay below half of each limit that [GitHub names](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). The rest is for you and your agents.
+
+- **Posts:** At most 20 in a minute and 100 in an hour. A review counts as one, and so does each finding, answer and check. What is over that waits its turn, first come, first served, and nothing is left out. A review with many findings goes up in parts. On a quiet day, a review doesn't wait for this.
+- **The check and the one comment on a PR:** They don't wait in that line. Reviews and answers that wait for room go first. So these two can be out of date for a while, and then say how the PR stands by that time. Your agent gets its message all the same.
+- **Everything it asks GitHub:** One request at a time. With many repos to ask about, it checks less often than `checkEverySeconds` says. GitHub has two APIs, each with its own limit for the hour. If nothing is left for one, only the posts that need it wait, but T3Rabbit looks for new pushes once both have room. GitHub also limits how long it works for you, and that is only known after each answer. So a slow answer can take T3Rabbit a few seconds over its share of that.
+- **After a restart:** The count goes on, as it is kept in `~/.t3rabbit`. All T3 Codes that you run on one computer share it.
+- **Several computers:** They don't know of each other, so each only uses its share. That is set up for two. With more, [set `computers`](#more-than-one-computer).
+- **If GitHub blocks your account anyway:** T3Rabbit sends nothing for as long as GitHub says, or else for 5 minutes. Then it tries one thing. If GitHub still refuses, it waits twice as long, up to an hour. If not, the rest follows. T3 Code tells you once, and there is nothing to do.
+
+T3Rabbit can't see what you and your agents send. Many agents that post a lot can use up GitHub's limit without it.
 
 ## Your own unfinished review
 
@@ -138,6 +151,7 @@ If a name is misspelled or a value is wrong, T3 Code says which one it is and wh
 | `postOnTeamRepos` | Comment on repos you can push to | None |
 | `postOnOtherRepos` | Comment on any other repo | None |
 | `checkEverySeconds` | How often it checks GitHub | 15 |
+| `computers` | On how many computers T3Rabbit runs with your GitHub account, up to 5. Each gets its share of [GitHub's limits](#githubs-limits) | 2 |
 | `reviewsAtOnce` | How many reviewers run at once | No limit |
 | `reviewers` | [The models that review](#reviewers), best first, and how many of them | One of Astra, Opus, Neon, your default model |
 | `securityReviewers` | The same for [security reviews](#security-reviews) | One of Neon, Astra, Opus, your default model |
@@ -312,6 +326,7 @@ review: ["auth-ts/*"],
 ```
 
 - Split `reviewOnComment` and `reviewOnRequest` the same way, or both computers review a PR that you ask for.
+- If T3Rabbit runs on more than two computers with the same GitHub account, set `computers` to how many, on each of them. They share [GitHub's limits](#githubs-limits), and can't know of each other. With only one, `computers: 1` lets it ask GitHub more often.
 - If a computer is off, its repos wait until it is back.
 - Threads on another computer only get messages if it is linked, in most cases [with full access](#threads-on-another-computer).
 - If T3Rabbit sees that another computer reviews the same repo, it says so in T3 Code, once per repo. Both go on reviewing until you leave the repo out on one of them.
@@ -340,6 +355,8 @@ They run against T3 Code's real workflow engine, with GitHub and the agents fake
 tests/run.sh              # everything
 tests/run.sh "a new PR"   # tests with this in their name
 ```
+
+No test can get to the real GitHub: they have no sign-in and no way to go online. The ones named "limits" count all that the fake GitHub gets, and check it against half of each real limit.
 
 Run the full suite locally before opening a PR. On PRs, GitHub checks syntax and whitespace without downloading T3 Code. The Tests workflow runs the full suite daily and on request against both T3 Code's latest release and its `main` branch.
 
