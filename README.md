@@ -1,6 +1,6 @@
 # T3Rabbit
 
-Reviews your pull requests with the AI subscriptions you already use in [T3 Code](https://t3.codes), and has the agent that wrote the code fix what it finds.
+Reviews your pull requests with the AI subscriptions you already use in [T3 Code](https://t3.codes), and asks the agent that wrote the code to check what it finds.
 
 *An independent community project. Not affiliated with or endorsed by T3 Tools, Inc. or CodeRabbit.*
 
@@ -12,8 +12,12 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 1. You or your agent open a PR, or push to one.
 2. A second model reviews it. It isn't the model that wrote the code, if T3Rabbit can tell which one did. You can have [several](#reviewers) review it at the same time.
 3. Each finding becomes a review comment on the PR, posted from your GitHub account. Its first line says that it is from an AI.
-4. The T3 Code thread that wrote the PR gets a message with the findings. Its agent fixes them, or replies with why not.
+4. The agent that wrote the PR checks each finding against the code. It makes the smallest safe fix and checks that it works, or replies with why it disagrees.
 5. The next push gets reviewed too, and T3Rabbit resolves what is fixed.
+
+Reviewers look for real bugs, broken callers and changes that miss the point of the PR. They also flag code and tests the PR can do without. To ask for a test, they have to say what could break and why the checks you have would miss it.
+
+The agent is asked to decline nits in one line, and to stop and check with you if review fixes start making the PR much bigger. Rare cases and a bare “add a test” count as nits. A real security problem or risk of serious harm never does.
 
 What it posts on GitHub starts with a line like this:
 
@@ -267,7 +271,7 @@ If you mistype a level after a colon, T3 Code shows a warning, and the model run
 
 #### Security reviews
 
-`securityReviewers` works the same way. They go to other models than the normal review, if there are any. A security review only reports security problems, however rare. The normal review looks for all kinds, and says what leads to the unusual ones.
+`securityReviewers` works the same way. They go to other models than the normal review, if there are any. A security review looks for every security problem, however rare. It says how each could happen, who could be harmed, how badly and the smallest safe fix. A failure or a wrong setting alone doesn't make it a security problem.
 
 Each reviewer is first asked whether the PR needs a security review. If one says yes, it starts right then, while the others go on. A reviewer can also ask for one at the end.
 
@@ -345,4 +349,4 @@ Reviews themselves use one such part: T3Rabbit reads T3 Code's settings the way 
 
 ## License
 
-[MIT](LICENSE). `tests/grade.ts` is adapted from T3 Code, and [`tests/grade.LICENSE`](tests/grade.LICENSE) is T3 Code's license for it.
+[MIT](LICENSE). Some review instructions are adapted from [tstack](https://github.com/t3dotgg/tstack) (Copyright (c) 2026 Theo Browne), under the same [MIT license](LICENSE). `tests/grade.ts` is adapted from T3 Code, and [`tests/grade.LICENSE`](tests/grade.LICENSE) is T3 Code's license for it.
