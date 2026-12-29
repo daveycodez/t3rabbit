@@ -706,6 +706,16 @@ const fileIt = { action: "file", verifiedSafe: true, reason: "Reproduced on base
 const choose = (decisions: object = { B1: fileIt }) => ({ output: { decisions } });
 const summaryOf = (w: any) => said(w, "existing summary").join("\n");
 const oldBugs = [
+  ...["Publish", "Keep private"].map((choice) => test(`incidental: public issue needs exact approval: ${choice}`, { pr: { private: false } }, () => ({
+    review: rev2([], { existing: [{ ...BUG, title: "Author name lost" }, { ...BUG, where: "a.txt:1", title: "A" }, { ...BUG, where: "a.txt:2", title: "B", publishable: false }] }),
+    "choose issues": choose(), "existing summary": { reply: "OK" },
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); const [run] = runsOf("t3rabbit-existing"), prompt = questionsOf("t3rabbit-existing"), before = read().issues;
+    yield* wf.signal({ runId: run.id, wait: "publish B1" }, { choice }, { id: "publish" }); yield* until(over);
+    const [brief] = said(w, "choose issues");
+    return [...eq("held", before, undefined), ...has("preview", prompt, BUG.evidence), ...has("offline", brief, "Do not read GitHub issues"),
+      ...eq("same file withheld", brief.includes("a.txt"), false), ...eq("filed", read().issues?.map((i) => i.title) ?? [], choice === "Publish" ? ["Author name lost"] : [])];
+  }))),
   test("incidental: boundaries on a read-only push keep the summary private after denial", {
     can: { mallory: "none" }, reads: { codex: { points: [], existing: [BUG] }, claude: { points: [], existing: [BUG] } },
   }, () => ({}), Effect.fn(function* (w: any, wf: any) {
@@ -3285,9 +3295,12 @@ const scenarios: any[] = [
   }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf, 6); resolveAll(); yield* go(w, wf);
     const waiting = runsOf("t3rabbit-decision")[0].status;
+    const deadline = sql("SELECT deadline FROM workflow_waits WHERE name = 'decide'")[0]?.deadline;
     if (choice !== "pending") yield* decide(w, wf, choice);
-    yield* go(w, wf); const status = three(w)[0]; push(); yield* go(w, wf);
-    return [...eq("still waiting", waiting, "waiting"), ...eq("before push", status, choice === "pending" ? "1 finding, 1 needs your decision" : choice === "Drop it" ? "nothing left to fix" : "1 finding"),
+    yield* go(w, wf); const status = three(w)[0], before = comments()[0]; push(); yield* go(w, wf);
+    return [...eq("still waiting", [waiting, deadline], ["waiting", null]),
+      ...(choice === "pending" ? [] : has("confirmed on GitHub", before.replies.at(-1), choice === "Drop it" ? "Dropped: The user declined this change." : "The user confirmed this change in T3.")),
+      ...eq("reopened for fix", before.resolved, choice !== "Make the change"), ...eq("before push", status, choice === "pending" ? "1 finding, 1 needs your decision" : choice === "Drop it" ? "nothing left to fix" : "1 finding"),
       ...eq("verified", three(w), Array(3).fill("nothing left to fix"))];
   }))),
   test("one comment: a finding that only got to the thread is up to the user: the message says so", { pr: { perm: "READ" } }, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: { reply: "No" }, replies: { output: { rulings: { E1: { is: "still needed", reason: "It crashes" } } } } }), Effect.fn(function* (w: any, wf: any) {
