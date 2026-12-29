@@ -1179,10 +1179,14 @@ const whenRoom = <A, E, R>(when: "waits" | "now", posts: number, work: Effect.Ef
       const ms = tries === 0 ? TAKES : share(60_000) * FOR_READS;
       const room = counts((db) => {
         const at = Date.now();
-        return Math.max(when === "now" && waiting.length > 0 ? nextPost - at : 0, waitToPost(db, at, most), ...[...its.needs].flatMap((api) => [spentUntil(db, api) - at, waitForRoom(sentIn(db, at), at, api, 1, ms)]));
+        const spent = Math.max(...[...its.needs].map((api) => spentUntil(db, api) - at));
+        return { spent, wait: Math.max(spent, when === "now" && waiting.length > 0 ? nextPost - at : 0, waitToPost(db, at, most), ...[...its.needs].map((api) => waitForRoom(sentIn(db, at), at, api, 1, ms))) };
       });
-      for (let wait: number; (wait = yield* room) > 0; ) {
-        if (when === "now" || wait > MINUTE) return yield* Effect.fail(Object.assign(new NotNow("There is no room for a post on GitHub just now."), { until: Date.now() + wait }));
+      for (;;) {
+        const { spent, wait } = yield* room;
+        if (wait <= 0) break;
+        // The others may not need an API that has nothing left.
+        if (when === "now" || spent > 0 || wait > MINUTE) return yield* Effect.fail(Object.assign(new NotNow("There is no room for a post on GitHub just now."), { until: Date.now() + wait }));
         yield* moment(wait);
       }
       turn = { of, since: Date.now(), its };
@@ -2592,6 +2596,8 @@ const putComment = Effect.fn(function* (pr: Pr, read: Read, { id, posting, run }
   return addComment.commentEdge.node.id as string;
 });
 
+/** Whether GitHub answered that it doesn't take something, so that the same right after that is for nothing. */
+const isRefused = (error: Error & { readonly stdout?: string }) => /HTTP 4\d\d|"type":\s*"(?:FORBIDDEN|UNPROCESSABLE)"/.test(`${error.message} ${error.stdout ?? ""}`);
 /** What a status says, without how that got to GitHub. */
 const contentOf = ({ id: _, posting: __, check: ___, seen: ____, open: _____, failed: ______, ...content }: Status) => JSON.stringify(content);
 /** Changes what a PR's check and comment have to say. `showStatus` puts it on GitHub. */
@@ -2652,9 +2658,10 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, seen, found 
       const mayPost = !changed && now.open && (isReview || status.id === undefined || status.posting !== undefined);
       // Someone can have taken a finding off GitHub since it was read, and its title is in there.
       const isFresh = Effect.suspend(() => (Date.now() - (onPr ?? NOTHING_ON_PR).at < 5 * MINUTE ? Effect.void : Effect.fail(new Error(NOT_AS_READ))));
-      if (isAllowed) yield* Effect.flatMap(whenRoom("now", 1, Effect.andThen(isFresh, putComment(pr, now, status, comment, mayPost))), (id) =>
-        note(pr.id, (state) => (state.status === undefined || id === undefined ? state : { ...state, status: { ...state.status, id, posting: undefined } })));
-      if (noCheck !== null) return yield* Effect.fail(noCheck);
+      const noComment = !isAllowed ? null : yield* Effect.match(Effect.flatMap(whenRoom("now", 1, Effect.andThen(isFresh, putComment(pr, now, status, comment, mayPost))), (id) =>
+        note(pr.id, (state) => (state.status === undefined || id === undefined ? state : { ...state, status: { ...state.status, id, posting: undefined } }))), { onSuccess: () => null, onFailure: (error): Error => error });
+      const failed = [noCheck, noComment].filter((error) => error !== null);
+      if (failed.length > 0) return yield* Effect.fail(failed.find(isRefused) ?? failed[0]!);
       const after = yield* note(pr.id, (state) => {
         if (state.status === undefined || !isSame(state.status)) return state;
         const { failed: _, ...rest } = state.status;
@@ -2665,7 +2672,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, seen, found 
   });
   // The watcher leaves a PR alone while a review goes on, so this tries once more itself, but not what GitHub refused.
   // What was `seen` stays, as that tells whether this was ever shown.
-  return yield* Effect.catch(Effect.retry(show, { times: 1, while: (error) => !(error instanceof NotNow) && !/HTTP 4\d\d/.test(error.message) }), (error) =>
+  return yield* Effect.catch(Effect.retry(show, { times: 1, while: (error) => !(error instanceof NotNow) && !isRefused(error) }), (error) =>
     Effect.as(note(pr.id, ({ status, ...state }) => (status === undefined ? state : { ...state, status: { ...status, failed: failedOf(status.failed?.tries ?? 0, error) } })), undefined),
   );
 });
