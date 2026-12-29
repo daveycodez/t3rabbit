@@ -6,14 +6,9 @@ on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
-  pull_request:
 
 permissions:
   contents: read
-
-concurrency:
-  group: tests-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
 
 jobs:
   # Once for all shares, so that they all test the same T3 Code, also if it gets a commit meanwhile.
