@@ -153,7 +153,7 @@ If a name is misspelled or a value is wrong, T3 Code says which one it is and wh
 | `alsoReview` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
 | `reviewOnComment` | Repos where the comment `t3rabbit review` [asks for a review](#asking-for-a-review) | All |
 | `reviewOnRequest` | Repos where a PR gets a review when someone [asks you on GitHub](#asking-for-a-review) to review it | None |
-| `watchPublic` | Public repos where T3Rabbit may watch your own PRs | None |
+| `watchPublic` | Public repos where T3Rabbit may watch your own PRs. Anyone’s comments can wake the agent even after opting out. Use Unwatch to stop notifications | None |
 | `readOnlyADay` | How many reviews and answers one PR gets in 24 hours from the [`readOnly` reviewer](#the-reviewer-that-can-only-read) | 10 |
 | `postOnMyRepos` | Comment on repos you're an admin of | All |
 | `postOnTeamRepos` | Comment on repos you can push to | None |
