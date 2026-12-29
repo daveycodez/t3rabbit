@@ -3710,7 +3710,7 @@ const clocked = (setup: any, answers: () => Record<string, any>, name: string, l
     for (const live of lives) yield* w.server((wf: any) => Effect.as(live(w, wf), [])); return check(w);
   }), Effect.sync(() => { Date.now = real; })) };
 };
-const moveOn = (ms: number) => { const L = path.join(F, "lock"); try { fs.mkdirSync(L); } catch { return false; } try { const at = path.join(F, "clock"); fs.writeFileSync(`${at}.new`, String(Number(fs.readFileSync(at, "utf8")) + ms)); fs.renameSync(`${at}.new`, at); } finally { fs.rmdirSync(L); } return true; };
+const moveOn = (ms: number) => { const L = path.join(F, "lock"); try { fs.mkdirSync(L); } catch { return false; } try { const at = path.join(F, "clock"); fs.writeFileSync(`${at}.new`, String(Number(fs.readFileSync(at, "utf8")) + ms)); fs.renameSync(`${at}.new`, at); } finally { fs.rmSync(L, { recursive: true, force: true }); } return true; };
 /** Lets time go by until this is so, and has T3Rabbit look at GitHub every so often, for so long at most. Returns how long that took. */
 const goesOn = Effect.fn(function* (wf: any, every: (passed: number) => number, isDone: () => boolean, most = 24 * HOUR, step = 15_000) {
   const began = Date.now();

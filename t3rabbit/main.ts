@@ -1102,8 +1102,8 @@ const untilNext = (began: number) =>
     const cost = sentIn(db, Date.now()).reduce((sum, one) => sum + (one.at >= began ? hourly(one) : 0), 0);
     return (cost * HOUR) / (share(5000) * LOOKS);
   });
-/** When the watcher may look again. */
-let nextLook = 0;
+/** When the watcher last looked, and for how long it leaves GitHub alone after that. */
+let lastLook = { began: 0, wait: 0 };
 
 /** Has work wait for what came before it, first come, first served. `isNext` puts it right after what is first by now. */
 const inLine = <A, E, R>(line: Array<object>, work: Effect.Effect<A, E, R>, waits: Effect.Effect<unknown, E, R> = Effect.void, isNext = false): Effect.Effect<A, E, R> =>
@@ -2292,7 +2292,7 @@ const postNow = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runI
 /** Writes a comment on a PR itself, once for each run. */
 const commentOn = Effect.fn(function* (pr: { readonly id: string; readonly repo: string; readonly number: number }, says: string, runId: string) {
   const { viewer, repository } = yield* graphql(
-    "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } viewer { id issueComments(first: 20, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { body } } } }",
+    "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } viewer { id issueComments(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { body } } } }",
     { owner: inRepo(pr).owner, name: inRepo(pr).name },
   );
   const its = mark(runId, "note", yield* computerIn(repository, viewer));
@@ -7205,12 +7205,14 @@ const keepLooking = Effect.fn(function* (runId: string) {
   const every = Number(process.env.T3RABBIT_LOOK_EVERY_MS ?? SETTINGS.checkEverySeconds * 1000);
   const end = Date.now() + (Option.isNone(yield* turnedOn.get) ? 0 : 58_000);
   for (let started = 0; ; ) {
-    if ((yield* isBusy) || Date.now() < nextLook) return started;
     const began = Date.now();
+    // If the clock was put back, the last look says nothing.
+    if ((yield* isBusy) || (began >= lastLook.began && began < lastLook.began + lastLook.wait)) return started;
     started += yield* look(runId);
-    nextLook = began + (yield* untilNext(began));
+    const wait = yield* untilNext(began);
+    lastLook = { began, wait };
     const now = Date.now();
-    const next = Math.max(began + every, nextLook, now);
+    const next = Math.max(began + Math.max(every, wait), now);
     if (next + (now - began) > end) return started;
     yield* Effect.sleep(next - now);
   }
