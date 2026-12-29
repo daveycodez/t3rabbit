@@ -3772,6 +3772,23 @@ scenarios.push(
   clocked(many(1), () => ({ review: rev2(points(1)), replies: () => { edit((s) => { s.blocks = { after: 1200, until: Date.now() + 20 * 60_000 }; }); return { output: { rulings: { E1: { is: "still needed", reason: "It is" } } } }; }, tell: { reply: "" }, remind: { reply: "" } }), "limits: the user resolves a comment while an answer to it waits until GitHub's block is over: it gets none", [
     Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(60), isQuietNow); pushesAll(); yield* goesOn(wf, looksEach(60), () => over() && areShown()); reply(0, "No need"); yield* goesOn(wf, looksEach(60), () => read().blocks !== undefined && got().some((one) => one.refused)); yield* goesOn(wf, looksEach(60), () => false, 5 * 60_000); const early = comments()[0]?.replies.length; resolveAll(); edit((s) => { s.before = early; }); yield* goesOn(wf, looksEach(60), () => over() && areShown() && blockWarnings()[0] === "cancelled", 3 * HOUR); }),
   ], () => [...eq("while it waits", read().before, 1), ...eq("then", [comments()[0]?.replies, comments()[0]?.resolved], [["No need"], true]), ...eq("runs", runsOf().map((one: any) => one.status), ["completed", "completed"])]),
+  clocked({ ...many(1), failOn: Array(3).fill({ on: "addPullRequestReview(", left: 0, after: true, resource: true }) }, () => ({ review: rev2(points(50).map((p, i) => ({ ...p, isSecurity: i === 0 }))), tell: FIXES }), "limits: GitHub takes each part of a review with 50 findings but says the query was too much: the author hears of each finding once", [
+    Effect.fn(function* (w: any, wf: any) {
+      yield* goesOn(wf, looksEach(60), isQuietNow); pushesAll();
+      yield* goesOn(wf, looksEach(60), () => runsOf()[0]?.status === "paused" || posted().length === 2, 15 * 60_000);
+      if (posted().length !== 2) return;
+      edit((s) => { Object.assign(s.prs[0].threads[0].comments[0], { body: "Finding 51", edited: "mallory" }); });
+      yield* goesOn(wf, looksEach(60), () => runsOf()[0]?.status === "paused" || (over() && areShown() && said(w).length > 0), 15 * 60_000);
+    }),
+  ], (w) => {
+    const [message = ""] = said(w), items = message.match(/Finding \d+/g) ?? [];
+    return [...eq("errors left", read().failOn, []), ...eq("parts tried", asked("addPullRequestReview"), 3), ...eq("PR", standing(), [[50, 50, 3, "success", 1, true]]), ...eq("run", runsOf().map((r: any) => r.status), ["completed"]), ...eq("turns", turns(w), ["review", "tell@T1"]),
+      ...eq("findings", items.sort(), points(50).map((p) => p.title).sort()), ...has("link", message, pr().reviews?.at(-1)?.url ?? "missing review"), ...within()];
+  }),
+  test("limits: GitHub says the query was too much without taking the second part: the first part doesn't count for it", { failOn: [{ on: "addPullRequestReview(", left: 1, resource: true }] }, () => ({ review: rev2(points(50)) }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "paused");
+    return [...has("why", runsOf()[0].detail, "Resource limits for this query exceeded"), ...eq("posted", [posted().length, comments().length], [1, 19]), ...eq("told", said(w), [])];
+  })),
   clocked(many(1), () => ({ review: rev2(points(130)), tell: { reply: "" }, remind: { reply: "" } }), "limits: a review with more findings than an hour has room for is posted in parts, each finding once, also if T3 Code restarts and one was edited", [
     Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(60), isQuietNow); pushesAll(); yield* goesOn(wf, looksEach(60), () => (read().prs[0].threads ?? []).length > 19); edit((s) => { Object.assign(s.prs[0].threads[3].comments[0], { body: "Taken out", edited: "me" }); }); }),
     Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(300), () => over() && areShown()); }),

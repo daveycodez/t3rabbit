@@ -2272,6 +2272,8 @@ const Posted = Schema.Struct({ url: Schema.String, gone: Schema.String, loose: S
  * fails with `OwnReview`.
  */
 const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
+  const fields = "id body state lastEditedAt author { ... on User { id } }";
+  const reviews = `reviews(last: 100) { nodes { url ${fields} } }`;
   const threads: Array<any> = [];
   let found: any;
   // A review can have more than 100 comments by itself.
@@ -2281,9 +2283,9 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
         viewer { id }
         node(id: $id) { ... on PullRequest {
           baseRepository { id }
-          reviews(last: 100) { nodes { url body state lastEditedAt author { ... on User { id } } } }
+          ${reviews}
           drafts: reviews(last: 1, states: PENDING) { nodes { id } }
-          reviewThreads(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { comments(first: 1) { nodes { body lastEditedAt author { ... on User { id } } } } } }
+          reviewThreads(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { comments(first: 1) { nodes { ${fields} } } } }
         } }
       }`,
       { id: pr.id, before: found?.node.reviewThreads.pageInfo.startCursor ?? null },
@@ -2292,16 +2294,22 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   } while (found.node.reviewThreads.pageInfo.hasPreviousPage);
   const { viewer, node } = found;
   const computer = yield* computerIn(node.baseRepository, viewer);
+  /** Before anyone else can edit it. */
+  const keep = (comments: ReadonlyArray<{ readonly id: string; readonly body: string }>) =>
+    note(pr.id, (state) => ({ ...state, posted: { ...state.posted, ...Object.fromEntries(comments.map(({ id, body }) => [id, wordsOf(body)])) } }));
   // Others can copy a note, and edit what it is on.
-  const posts = [...node.reviews.nodes, ...threads.map((thread) => thread.comments.nodes[0])].filter((one) => one?.author?.id === viewer.id && one.lastEditedAt === null);
+  const intact = (one: any) =>
+    one?.author?.id === viewer.id && one.lastEditedAt === null && one.state !== "PENDING" &&
+    MARK.exec(one.body)?.[2]?.startsWith(`${runId}#`) && COMPUTER.exec(one.body)?.[1] === computer;
+  const comments = threads.map((thread) => thread.comments.nodes[0]).filter((one) => intact(one) && MARK.exec(one.body)?.[1] === "comment");
+  if (comments.length > 0) yield* keep(comments);
   /** The note of the review itself. It also says which points got no comment, as their comments can't be told apart later. */
   const reviewNote = (nths: ReadonlyArray<number>) => mark(`${runId}#${nths.join(",")}`, "review", computer);
   const noteOf = (nth: number) => mark(`${runId}#${nth}`, "comment", computer);
   /** Those that a review in between has. Their own notes don't count once they are edited. */
   const inParts = new Set<number>();
-  for (const { url, body } of posts) {
+  for (const { url, body } of node.reviews.nodes.filter(intact)) {
     const [, kind, run = ""] = MARK.exec(body) ?? [];
-    if (!run.startsWith(`${runId}#`) || COMPUTER.exec(body)?.[1] !== computer) continue;
     const nths = run.slice(runId.length + 1).split(",").filter(Boolean).map(Number);
     // It is posted already.
     if (kind === "review") return { url: url as string, gone: "", loose: nths };
@@ -2319,9 +2327,6 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
     if (yield* hasOwnReview(pr.id)) return yield* inTheWay;
     if (!isMisplaced(error.stdout ?? "")) return yield* Effect.fail(error);
   });
-  /** Before anyone else can edit it. */
-  const keep = (comments: ReadonlyArray<{ readonly id: string; readonly body: string }>) =>
-    note(pr.id, (state) => ({ ...state, posted: { ...state.posted, ...Object.fromEntries(comments.map(({ id, body }) => [id, wordsOf(body)])) } }));
 
   const files = changedIn(diff);
   const own = yield* pathsOf(pr.id);
@@ -2346,7 +2351,7 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   const onLines: Array<{ readonly nth: number; readonly path: string; readonly named: string; readonly thread: { readonly path: string; readonly body: string; readonly line: number; readonly startLine?: number | null } }> = [];
   for (const [nth, { where: at, problem, by }] of points.entries()) {
     // It was posted before this was cut off.
-    if (inParts.has(nth) || posts.some(({ body }) => body.trim().endsWith(noteOf(nth).trim()))) continue;
+    if (inParts.has(nth) || comments.some(({ body }) => body.trim().endsWith(noteOf(nth).trim()))) continue;
     const where = cutTo(at, 1000);
     const words = cutTo(problem, COMMENT_ROOM);
     const bodyOf = (says: string) => `${labeled(by)}${says}${noteOf(nth)}`;
@@ -2363,22 +2368,42 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   /** Posts a review with some of them. All that it takes has its note, so this goes on from there if it is cut off. */
   const post = Effect.fn(function* (some: typeof onLines, isLast = true) {
     if (gone !== "") return { url: "", gone, loose: [] };
+    const nths = loose.map(({ nth }) => nth);
+    const tag = isLast ? reviewNote(nths) : mark(`${runId}#${some.map(({ nth }) => nth).join(",")}`, "part", computer);
     const body = isLast
-      ? `${cutTo([says, ...loose.map((one) => one.says)].join("\n\n"), COMMENT_ROOM)}${reviewNote(loose.map(({ nth }) => nth))}`
-      : `${SIGNATURE.exec(says)?.[0] ?? ""}Some of the findings. The others follow.${mark(`${runId}#${some.map(({ nth }) => nth).join(",")}`, "part", computer)}`;
-    const did = yield* postIf(pr, graphql(
+      ? cutTo([says, ...loose.map((one) => one.says)].join("\n\n"), COMMENT_ROOM)
+      : `${SIGNATURE.exec(says)?.[0] ?? ""}Some of the findings. The others follow.`;
+    const submit = graphql(
       `mutation($pr: ID!, $commit: GitObjectID!, $body: String!, $threads: [DraftPullRequestReviewThread!]) {
         addPullRequestReview(input: { pullRequestId: $pr, commitOID: $commit, event: COMMENT, body: $body, threads: $threads }) {
-          pullRequestReview { url comments(first: 100) { nodes { id body } } }
+          pullRequestReview { url comments(first: ${Math.max(1, some.length)}) { nodes { id body } } }
         }
       }`,
-      { pr: pr.id, commit: pr.sha, body, threads: some.map(({ thread }) => thread) },
+      { pr: pr.id, commit: pr.sha, body: body + tag, threads: some.map(({ thread }) => thread) },
       own,
-    ), postsIn(some.length));
+    );
+    const did = yield* Effect.catch(postIf(pr, submit, postsIn(some.length)), Effect.succeed);
+    if (did instanceof Error) {
+      if (!did.message.includes("Resource limits for this query exceeded")) return yield* Effect.fail(did);
+      // GitHub can take the review and fail to return its comments. Check outside postIf so a wait here never repeats the post.
+      const { node } = yield* graphql(
+        `query($id: ID!) { node(id: $id) { ... on PullRequest { ${reviews} } } }`,
+        { id: pr.id },
+      );
+      const found = node?.reviews.nodes.find((one: any) => intact(one) && one.state === "COMMENTED" && one.body.trimEnd().endsWith(tag));
+      if (!found) return yield* Effect.fail(did);
+      // Remember the original comments before an edit during the wait for the next batch can hide them.
+      if (some.length > 0) {
+        const { node: review } = yield* graphql(`query($id: ID!) { node(id: $id) { ... on PullRequestReview { comments(first: ${some.length}) { nodes { ${fields} } } } } }`, { id: found.id });
+        if (!review) return yield* Effect.fail(did);
+        yield* keep(review.comments.nodes.filter(intact));
+      }
+      return { url: found.url as string, gone: "", loose: nths };
+    }
     if (did.gone !== "") return { url: "", gone: (gone = did.gone), loose: [] };
     const { url, comments } = did.its.addPullRequestReview.pullRequestReview;
     yield* keep(comments.nodes);
-    return { url: url as string, gone: "", loose: loose.map(({ nth }) => nth) };
+    return { url: url as string, gone: "", loose: nths };
   });
   // One review can't be more posts than fit in a minute.
   for (const most = postsAMinute() - postsIn(0); onLines.length > most; ) {
