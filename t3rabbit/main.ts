@@ -5774,6 +5774,8 @@ const tellThread = workflow(
       author: Author,
       /** Whether it only says that a review has started, waits or goes on. */
       isNews: Schema.Boolean,
+      /** A start notice is only useful while its review is still going. */
+      isStart: Schema.optional(Schema.Boolean),
       /** The access of the link to the thread's computer, as it was before this is sent. */
       access: Schema.optional(Schema.String),
     }),
@@ -5787,7 +5789,14 @@ const tellThread = workflow(
      * PR can have by now. If not, it gets a new review, and a message by that.
      */
     const isStill = (name: string) =>
-      step(name, { returns: Schema.Boolean }, Effect.map(prNow(id), ({ open, sha, repo }) => open && sha === told.sha && repo === told.repo));
+      step(name, { returns: Schema.Boolean }, Effect.gen(function* () {
+        // Don't pause and retry a start notice long after the review if GitHub can't confirm the commit.
+        const now = yield* told.isStart ? Effect.orElseSucceed(prNow(id), () => null) : prNow(id);
+        if (!now?.open || now.sha !== told.sha || now.repo !== told.repo) return false;
+        if (!told.isStart) return true;
+        const [latest] = yield* runs({ workflow: "t3rabbit", keyPrefix: `${id}@`, limit: 1 });
+        return latest?.id === told.about && latest.endedAt === null;
+      }));
     const hasMovedOn = Effect.fn(function* (name: string) {
       if (told.isReport || (yield* isStill(name))) return false;
       if (told.ifClosed !== undefined) {
@@ -6570,7 +6579,7 @@ const stopReview = Effect.fn(function* (id: string, why: string) {
  * Takes back what still waits in the queue of a thread for a PR that is closed or has another address now. Each look does
  * this, as a device can be out of reach for a while, and then nobody can tell whether an agent is at it already.
  */
-const takeBack = Effect.fn(function* (repoNow: ReadonlyMap<string, string>) {
+const takeBack = Effect.fn(function* (repoNow: ReadonlyMap<string, string>, open: ReadonlyMap<string, Pr>) {
   const waiting: Array<Listed> = [];
   for (let page: ReadonlyArray<Listed> | undefined; page === undefined || page.length === 500; waiting.push(...page)) {
     page = yield* runs({ workflow: MESSAGE, status: "waiting", limit: 500, before: page?.at(-1)?.id });
@@ -6580,6 +6589,14 @@ const takeBack = Effect.fn(function* (repoNow: ReadonlyMap<string, string>) {
     const id = message.key.split("@")[0]!;
     const state = Option.getOrUndefined(yield* stateOf(id).get);
     const isOpen = state !== undefined && state.closed === undefined;
+    if (message.key.endsWith("/started")) {
+      const [latest] = yield* runs({ workflow: review, keyPrefix: `${id}@`, limit: 1 });
+      const pr = open.get(id);
+      if (latest?.endedAt !== null || (pr && !message.key.startsWith(`${id}@${pr.sha}`))) {
+        if (yield* isQueued(message)) yield* cancel(message.id, "The review is over or there is a newer push.");
+        continue;
+      }
+    }
     // Its title starts with the repo that its links go to. The state can still have the address from before.
     if ((isOpen && message.title.startsWith(`${repoNow.get(id) ?? repoOf(state.url)}#`)) || !(yield* isQueued(message))) continue;
     const told = yield* Effect.option(messageOf(message));
@@ -6951,15 +6968,13 @@ const setReviewWatch = Effect.fn(function* (runId: string, item: Watched, before
 
 const watchAuthor = Effect.fn(function* (runId: string, item: Watched) {
   const link = yield* watchLink(item);
-  if (!link) return false;
-  if (link.merged) return true;
+  if (!link || link.merged) return;
   // A later choice of checks or a stop stands through the rest of this review, including its replies.
   const entry = store.entry(`${WATCHES}${item.id}/${item.threadId}`, Watched);
-  if (Option.isSome(yield* entry.get)) return false;
+  if (Option.isSome(yield* entry.get)) return;
   // Remember it first, even if T3 Code restarts or the answer never comes.
   yield* entry.set(item);
-  yield* Effect.ignore(setReviewWatch(runId, item, link, "merged"));
-  return (yield* watchLink(item))?.merged === true;
+  yield* setReviewWatch(runId, item, link, "merged");
 });
 
 /** Wait for a look that began after both the review and its fixes ended, so a push by either gets its turn first. */
@@ -7006,12 +7021,27 @@ const look = Effect.fn(function* (runId: string, pending: Set<string>) {
   const open = new Map(prs.map(({ pr }) => [pr.id, pr]));
   /** Start first, so a failure to watch can't hold up the review. Only automatic reviews of the user's own PRs do this. */
   const mine = new Set(prs.filter(({ opener }) => opener.isUser).map(({ pr }) => pr.id));
-  const startReview = Effect.fn(function* (pr: Reviewing & { author: Author | null; of: "push" | "replies" | "security"; shows: boolean }, key: string) {
+  const startReview = Effect.fn(function* (pr: Reviewing & { author: Author | null; of: "push" | "replies" | "security"; shows: boolean }, key: string, isOff = false) {
     const { runId: id } = yield* alone(pr.id, start(review, pr, { key, subject: pr.url }));
-    if (pr.isAsked || !mine.has(pr.id) || !pr.author || pr.author.environment !== undefined) return { id, watched: false };
-    const item = { id: pr.id, threadId: pr.author.threadId, url: pr.url, command: `t3rabbit:watch:${id}` };
-    const watched = yield* Effect.catchCause(Effect.timeout(watchAuthor(runId, item), "10 seconds"), () => Effect.succeed(false));
-    return { id, watched };
+    const { author } = pr;
+    if (pr.isAsked || !author || isOff) return id;
+    const own = mine.has(pr.id);
+    // Passing checks can wake the agent even with a watch. The review picks its models later, after checkout.
+    if (pr.of === "push" && (own || (pr.by === undefined && !pr.checks))) {
+      const message = own
+        ? `> **${NAME}** has started reviewing [PR #${pr.number}](${pr.url}) at [${pr.sha.slice(0, 7)}](${pr.url}/commits/${pr.sha}). Wait for the review result before declaring it ready or stopping the watch, even if CI passes.`
+        : `${signed(null)}Started reviewing ${linkTo(pr)}.`;
+      yield* start(
+        tellThread,
+        { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, about: id, since: now, tries: 0, notBefore: 0, id: pr.id, url: pr.url, repo: pr.repo, author, isNews: true, isStart: true },
+        { key: `${pr.id}@${pr.sha}/started`, subject: pr.url },
+      );
+    }
+    if (own && author.environment === undefined) {
+      const item = { id: pr.id, threadId: author.threadId, url: pr.url, command: `t3rabbit:watch:${id}` };
+      yield* Effect.ignoreCause(Effect.timeout(watchAuthor(runId, item), "10 seconds"));
+    }
+    return id;
   });
   /** The repo that each PR is in, as far as this look knows. One that isn't listed and has another name now has none here. */
   const repoNow = new Map(prs.map(({ pr }) => [pr.id, pr.repo]));
@@ -7038,7 +7068,7 @@ const look = Effect.fn(function* (runId: string, pending: Set<string>) {
     } else if (now - state.closed > KEEP_REVIEWS_DAYS * DAY) yield* forgetPr(id);
   }
 
-  yield* takeBack(repoNow);
+  yield* takeBack(repoNow, open);
 
   /** Also while a review notes something of its own. */
   const change = (id: string, to: Partial<State>) => note(id, (last) => ({ ...last, ...to }));
@@ -7251,17 +7281,8 @@ const look = Effect.fn(function* (runId: string, pending: Set<string>) {
     // The one that made it may still have to be linked.
     if (!pr.isAsked && author === null && now - since < LINK_WAIT) continue;
     const key = pr.isAsked ? `${pr.id}@${pr.sha}${ASKED}${asks[0]!.id} ${states.get(pr.id)?.again ?? ""}` : `${pr.id}@${pr.sha}#${since}`;
-    const { id, watched } = yield* startReview({ ...pr, shows: pr.posts, author, of: "push" }, key);
+    const id = yield* startReview({ ...pr, shows: pr.posts, author, of: "push" }, key, author !== null && all.isOff(author));
     yield* noteStart(pr);
-    // A watch shows that work goes on without starting another turn.
-    if (!watched && !pr.isAsked && pr.by === undefined && !pr.checks && author !== null && !all.isOff(author)) {
-      const message = `${signed(null)}Started reviewing ${linkTo(pr)}.`;
-      yield* start(
-        tellThread,
-        { sha: pr.sha, number: pr.number, message, asks: false, finds: 0, about: id, since: now, tries: 0, notBefore: 0, id: pr.id, url: pr.url, repo: pr.repo, author, isNews: true },
-        { key: `${key}/started`, subject: pr.url },
-      );
-    }
     yield* changeAsks(pr.id, (last) => last.map((ask) => (isStill(asks, ask) ? { ...ask, run: id } : ask)));
     yield* note(pr.id, ({ next: _, ...last }) => ({ ...last, sha: pr.sha, latest, ...(author === null ? {} : { author }) }));
     started++;
