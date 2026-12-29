@@ -18,6 +18,9 @@ const { WebSocketServer } = createRequire(import.meta.url)(fs.globSync(path.join
 
 // GitHub's computers have a user name that says nothing about whose they are.
 { const own = createRequire(import.meta.url)("node:os"), user = own.userInfo(); own.userInfo = () => ({ ...user, username: "mona-tester" }); syncBuiltinESMExports(); }
+/** How many `gh` go online for T3Rabbit right now, the most there were at once, and when the last one was done. */
+const online = { now: 0, most: 0, last: 0 };
+{ const own = createRequire(import.meta.url)("node:child_process"), { execFile } = own; own.execFile = (command: string, args: string[], options: any, done: any) => { if (command !== "gh" || args[0] !== "api") return execFile(command, args, options, done); online.most = Math.max(online.most, ++online.now); return execFile(command, args, options, (...all: any[]) => { online.now--; online.last = performance.now(); done(...all); }); }; syncBuiltinESMExports(); }
 const D = import.meta.dirname, SHARD = process.argv[2] ?? "0/1", F = path.join(D, `fake-${SHARD.replace("/", "-")}`);
 const FILE = process.env.WF ?? path.join(import.meta.dirname, "../t3rabbit.ts");
 /** The file with all the code, which an update replaces. */
@@ -26,6 +29,9 @@ const CODE = path.join(path.dirname(FILE), "t3rabbit/main.ts");
 const BETWEEN = "\n// ---- t3rabbit/main.ts\n", bothFiles = () => fs.readFileSync(FILE, "utf8") + BETWEEN + fs.readFileSync(CODE, "utf8");
 /** Puts them in a folder, as T3Rabbit is installed. */
 const install = (folder: string, text = bothFiles()) => { const [top, code] = text.split(BETWEEN); fs.mkdirSync(path.join(folder, "t3rabbit"), { recursive: true }); fs.writeFileSync(path.join(folder, "t3rabbit/main.ts"), code!); fs.writeFileSync(path.join(folder, "t3rabbit.ts"), top!); return path.join(folder, "t3rabbit.ts"); };
+// Nothing here may get to the real GitHub. If anything ever ran the real `gh` or `git`, it would have no sign-in, and nowhere to go online.
+for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]) { process.env[name] = process.env[name.toLowerCase()] = "http://127.0.0.1:9"; } process.env.NO_PROXY = process.env.no_proxy = "127.0.0.1,localhost";
+process.env.GH_CONFIG_DIR = path.join(F, "no-sign-in"); for (const name of ["GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]) delete process.env[name];
 process.env.FAKE = F; process.env.HOME = path.join(F, "home"); delete process.env.T3CODE_HOME; process.env.PATH = `${D}/quick:${D}/bin:${process.env.PATH}`;
 delete process.env.CLAUDE_CONFIG_DIR; delete process.env.CODEX_HOME; process.env.T3RABBIT_LOOK_EVERY_MS = "60000"; delete process.env.GH_TOKEN; delete process.env.GITHUB_TOKEN; process.env.GIT_CONFIG_GLOBAL = path.join(D, "gitconfig");
 // Put there whole, as all parts write it, and use it at once.
@@ -282,13 +288,15 @@ const reset = (o: any = {}) => {
   if (t3Folder !== USUAL_FOLDER) { answersAt(1, USUAL_FOLDER); }
   const { pr: its, ...rest } = o;
   fs.writeFileSync(S, JSON.stringify({ defaultModel: "claude-sonnet-5-6", threads: [thread()], prs: [{ url, number: 7, title: "Add it", repo: "me/app", sha, state: "OPEN", ...its }], ...rest }));
-  answersAt(usual); lastPush = "";
+  answersAt(usual); lastPush = ""; countsIn(rest.keepsCount === true).close();
   if (!rest.isFresh) fs.mkdirSync(homeAt(), { recursive: true });
   fs.mkdirSync(path.join(process.env.HOME!, ".codex")); fs.writeFileSync(path.join(process.env.HOME!, ".codex/auth.json"), "made up");
   // Where T3 Code has its database. What T3Rabbit looks up there are the steps of the engine under test.
   fs.symlinkSync(process.env.STEPS_DB!, path.join(t3Folder, "userdata/statev2.sqlite"));
   return sha;
 };
+/** What T3Rabbit counts in. Most tests do in seconds what takes hours, so there nothing stays counted. */
+const countsIn = (keeps: boolean) => { const dir = path.join(process.env.HOME!, ".t3rabbit"); fs.mkdirSync(dir, { recursive: true }); const db = new DatabaseSync(path.join(dir, "github.sqlite")); db.exec("CREATE TABLE IF NOT EXISTS sent (id INTEGER PRIMARY KEY, at INTEGER, api TEXT, cost INTEGER, points INTEGER, posts INTEGER, ms INTEGER, isOver INTEGER); DROP TRIGGER IF EXISTS forget"); if (!keeps) db.exec("CREATE TRIGGER forget AFTER INSERT ON sent BEGIN DELETE FROM sent; END"); return db; };
 const url8 = "https://github.com/me/app/pull/8";
 const A = { where: "a.txt:1", title: "T.", problem: "Wrong value", severity: "minor", isSecurity: false }, B = { where: "src/long.ts:50", title: "T.", problem: "Bad word", severity: "major", isSecurity: false }, C = { where: "README.md:1", title: "T.", problem: "Say so", severity: "minor", isSecurity: false };
 const rev2 = (points: any[], o: any = {}) => ({ output: { points: points.map((p) => ({ isSecurity: false, severity: "minor", title: "T", ...p })), needsSecurityReview: false, securityReason: "no", ...o } });
@@ -1288,7 +1296,7 @@ const scenarios: any[] = [
     return [...eq("comments", comments().length, 1), ...eq("in time", performance.now() - from < 30_000, true)];
   })),
   test("nothing goes to GitHub but through the one place that cleans it", {}, () => ({}), Effect.fn(function* () {
-    const source = fs.readFileSync(CODE, "utf8"); yield* Effect.void; return [...eq("calls of gh", [...source.matchAll(/["'`]gh["'`], \[(["'`]\w+["'`])/g)].map(([, one]) => one), ['"api"', '"api"', '"api"', '"repo"', '"api"']), ...eq("the last one only reads", source.split('sh("gh", ["api", "-i", "user"])').length, 2), ...eq("other ways", /api\.github\.com|"(?:pr|issue)", "(?:comment|review|create|edit)"/.test(source), false)];
+    const source = fs.readFileSync(CODE, "utf8"); yield* Effect.void; return [...eq("calls of gh", [...source.matchAll(/["'`]gh["'`], \[(["'`]\w+["'`])/g)].map(([, one]) => one), ['"api"', '"repo"']), ...eq("what goes there", source.split('sh("gh", ["api", path, "-i",').length, 2), ...eq("other ways", /api\.github\.com|"(?:pr|issue)", "(?:comment|review|create|edit)"/.test(source), false)];
   })),
 
   // ---- one at a time, and what gets in the way
@@ -3680,9 +3688,92 @@ const scenarios: any[] = [
   }))),
 ];
 
+// ---- GitHub's limits
+/** All that GitHub names as a limit: what counts, for how long, and how much of it is allowed. */
+type Got = { at: number; ms: number; api: "graphql" | "rest"; cost: number; points: number; posts: number; refused: boolean };
+const HOUR = 3_600_000, LIMITS: [string, number, number, (one: Got) => number][] = [
+  ["posts a minute", 60_000, 80, (one) => one.posts], ["posts an hour", HOUR, 500, (one) => one.posts],
+  ["GraphQL points an hour", HOUR, 5000, (one) => one.api === "graphql" ? one.cost : 0], ["REST requests an hour", HOUR, 5000, (one) => one.api === "rest" ? 1 : 0],
+  ["GraphQL points a minute", 60_000, 2000, (one) => one.api === "graphql" ? one.points : 0], ["REST points a minute", 60_000, 900, (one) => one.api === "rest" ? one.points : 0],
+  ["seconds of GraphQL a minute", 60_000, 60, (one) => one.api === "graphql" ? one.ms / 1000 : 0], ["seconds of all a minute", 60_000, 90, (one) => one.ms / 1000],
+];
+const got = (): Got[] => fs.existsSync(path.join(F, "sent.log")) ? fs.readFileSync(path.join(F, "sent.log"), "utf8").trim().split("\n").map((one) => JSON.parse(one)) : [];
+/** The most of each that GitHub got in any stretch that long. */
+const mostOf = (all: Got[]) => LIMITS.map(([name, ms, limit, of]): [string, number, number] => { let most = 0, sum = 0, from = 0; for (const one of all) { sum += of(one); while (one.at - all[from]!.at >= ms) sum -= of(all[from++]!); most = Math.max(most, sum); } return [name, limit, Math.round(most * 10) / 10]; });
+/** Has a test go by a clock of its own, which GitHub has too. It only moves on while nothing is sent, so that hours take seconds. The test ends with the usual clock. */
+const clocked = (setup: any, answers: () => Record<string, any>, name: string, lives: ((w: any, wf: any) => Effect.Effect<any, any>)[], check: (w: any) => string[], change = (source: string) => source) => {
+  let agent: any; const real = Date.now, at = path.join(F, "clock");
+  return { name, change: (source: string) => change(source).replaceAll("Math.min(wait, 1000)", "Math.min(wait, 10)").replace("yield* Effect.sleep(20);", "yield* Effect.sleep(2);"), agent: (t: any) => (agent ??= by(answers()))(t), check: (w: any) => Effect.ensuring(Effect.gen(function* () {
+    agent = undefined; reset({ keepsCount: true, page: 100, ...setup }); Object.assign(online, { now: 0, most: 0 }); fs.writeFileSync(at, "0"); let known = 0; Date.now = () => { try { known = Number(fs.readFileSync(at, "utf8")) || known; } catch {} return real() + known; };
+    for (const live of lives) yield* w.server((wf: any) => Effect.as(live(w, wf), [])); return check(w);
+  }), Effect.sync(() => { Date.now = real; })) };
+};
+const moveOn = (ms: number) => { const L = path.join(F, "lock"); try { fs.mkdirSync(L); } catch { return false; } try { const at = path.join(F, "clock"); fs.writeFileSync(`${at}.new`, String(Number(fs.readFileSync(at, "utf8")) + ms)); fs.renameSync(`${at}.new`, at); } finally { fs.rmdirSync(L); } return true; };
+/** Lets time go by until this is so, and has T3Rabbit look at GitHub every so often, for so long at most. Returns how long that took. */
+const goesOn = Effect.fn(function* (wf: any, every: (passed: number) => number, isDone: () => boolean, most = 24 * HOUR, step = 15_000) {
+  const began = Date.now();
+  for (let next = 0; Date.now() - began < most && !isDone(); ) {
+    const passed = Date.now() - began;
+    if (passed >= next) { next = passed + every(passed); yield* wf.start("t3rabbit-watch", { scheduledAt: new Date(Date.now()).toISOString() }, { idempotencyKey: `t${++k}` }); }
+    yield* Effect.sleep(10); if (online.now === 0 && performance.now() - online.last > 25) moveOn(Math.min(every(passed) / 10, step));
+  }
+  return Date.now() - began;
+});
+const looksEach = (seconds: number) => () => seconds * 1000;
+/** So many PRs in four repos, each with a thread. */
+const many = (count: number) => ({ prs: Array.from({ length: count }, (_, i) => ({ url: `https://github.com/me/app${i % 4}/pull/${i + 1}`, number: i + 1, title: `Add ${i + 1}`, repo: `me/app${i % 4}`, sha: fresh.sha, state: "OPEN" })), threads: Array.from({ length: count }, (_, i) => thread({ threadId: `T${i + 1}`, pullRequests: [{ url: `https://github.com/me/app${i % 4}/pull/${i + 1}` }] })) });
+const pushesAll = () => { const sha = commit(); edit((s) => { for (const p of s.prs) p.sha = sha; }); return sha; };
+const points = (count: number) => Array.from({ length: count }, (_, i) => ({ ...A, where: `src/new.ts:${i % 5 + 1}`, title: `Finding ${i + 1}`, problem: `Wrong ${i + 1}` }));
+/** What each PR has: how many findings, each once, how many reviews, and what its check and its comment say. */
+const standing = () => read().prs.map((p: any, i: number) => { const says = (p.threads ?? []).map((t: any) => /Finding \d+/.exec(t.comments[0].body)?.[0]); return [says.length, new Set(says).size, posted(i).length, (read().statuses ?? []).filter((one: any) => one.repo === p.repo && one.link.includes(p.url)).at(-1)?.state, (p.talk ?? []).length, /Reviewed `/.test(p.talk?.[0]?.body ?? "")]; });
+const areShown = () => stored("t3rabbit/pr/").every((one: any) => one.status?.is === "reviewed" && one.status.seen !== undefined && one.status.failed === undefined);
+const sentPosts = () => got().reduce((sum, one) => sum + (one.refused ? 0 : one.posts), 0);
+const blockWarnings = () => runsOf("t3rabbit-warning").filter((one: any) => one.title.startsWith("GitHub blocks your account")).map((one: any) => one.status);
+/** Each limit, what one of two computers may use of it, and what was used. */
+const within = (all = got()) => mostOf(all).flatMap(([name, limit, most]) => most <= limit / 4 ? [] : [`${name}: ${most} of ${limit}`]);
+
+scenarios.push(
+  clocked(many(40), () => ({ review: rev2(points(10)), tell: { reply: "" }, remind: { reply: "" } }), "limits: 40 PRs get a review with 10 findings at the same moment, and T3 Code restarts halfway: no limit of GitHub is used by half, and all is posted once", [
+    // It looks more often here than it ever would, for the first hours.
+    Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(20), () => runsOf("t3rabbit-watch").at(-1)?.status === "skipped"); pushesAll(); yield* goesOn(wf, looksEach(20), () => sentPosts() >= 200); }),
+    Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, (passed) => passed < HOUR / 2 ? 20_000 : 300_000, () => runsOf().length === 40 && over() && areShown()); }),
+  ], () => {
+    const all = got(), hours = (all.at(-1)!.at - all[0]!.at) / HOUR; console.log([`${all.length} requests in ${hours.toFixed(1)} hours, ${online.most} at once`, ...mostOf(all).map(([name, limit, most]) => `${name}: limit ${limit}, half ${limit / 2}, used ${most}`)].join("\n"));
+    return [...within(all), ...mostOf(all).slice(0, 2).flatMap(([name, , most], i) => most <= [20, 100][i]! ? [] : [`${name}: ${most}`]), ...eq("at once", online.most, 1), ...eq("PRs", standing().filter((one: any) => JSON.stringify(one) !== JSON.stringify([10, 10, 1, "success", 1, true])), []), ...eq("warned", blockWarnings(), [])];
+  }),
+  clocked(many(1), () => ({ review: rev2(points(10)), tell: { reply: "" }, remind: { reply: "" } }), "limits: a single review on a quiet day doesn't wait for room", [
+    Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(60), () => runsOf("t3rabbit-watch").at(-1)?.status === "skipped"); pushesAll(); yield* goesOn(wf, looksEach(15), () => over() && areShown(), HOUR, 200); }),
+  ], () => { const posts = got().filter((one) => one.posts > 0), after = (one: Got) => one.at - posts[0]!.at, review = after(posts.find((one) => one.posts === 11)!); return [...eq("PR", standing(), [[10, 10, 1, "success", 1, true]]), ...(review < 30_000 ? [] : [`the review took ${review} ms`]), ...(after(posts.at(-1)!) < 120_000 ? [] : [`all took ${after(posts.at(-1)!)} ms`]), ...within()]; }),
+  clocked({ ...many(40), page: 2 }, () => ({}), "limits: a look that asks a lot comes less often, and the looks are spread over the hour", [
+    Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(30), () => false, 40 * 60_000); }),
+  ], () => { const all = got(), longest = Math.max(...all.slice(1).map((one, i) => one.at - all[i]!.at)); return [...(longest < 5 * 60_000 ? [] : [`nothing was asked for ${longest} ms`]), ...(all.length > 200 ? [] : [`only asked ${all.length} times`]), ...within()]; }),
+  clocked(many(1), () => ({ review: rev2(points(130)), tell: { reply: "" }, remind: { reply: "" } }), "limits: a review with more findings than an hour has room for is posted in parts, each finding once", [
+    Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(60), () => runsOf("t3rabbit-watch").at(-1)?.status === "skipped"); pushesAll(); yield* goesOn(wf, looksEach(300), () => over() && areShown()); }),
+  ], () => [...eq("PR", standing(), [[130, 130, 1, "success", 1, true]]), ...within(), ...mostOf(got()).slice(0, 2).flatMap(([name, , most], i) => most <= [20, 100][i]! ? [] : [`${name}: ${most}`])]),
+  clocked(many(1), () => ({ review: rev2(points(3)), tell: { reply: "" }, remind: { reply: "" } }), "limits: what another T3 Code on this computer posted counts too, also from before a restart", [
+    Effect.fn(function* (_w: any, wf: any) {
+      yield* goesOn(wf, looksEach(60), () => runsOf("t3rabbit-watch").at(-1)?.status === "skipped"); const db = countsIn(true); for (let i = 0; i < 5; i++) db.prepare("INSERT INTO sent (at, api, cost, points, posts, ms, isOver) VALUES (?, 'rest', 1, 5, 20, 100, 1)").run(Date.now() - 20 * 60_000); db.close();
+      pushesAll(); yield* goesOn(wf, looksEach(60), () => false, 30 * 60_000); edit((s) => { s.before = sentPosts(); });
+    }), Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(60), () => over() && areShown()); }),
+  ], () => [...eq("posted before there was room", read().before, 0), ...eq("PR", standing(), [[3, 3, 1, "success", 1, true]])]),
+  ...([["doesn't say for how long", { how: "secondary" }, 45], ["says for how long", { how: "secondary", after: 1800 }, 30], ["says when the hour is over, and answers nothing either", { how: "hour", all: true }, 40], ["says that a post came too quickly", { how: "quick" }, 20]] as const).map(([what, blocks, minutes]) =>
+    clocked(many(10), () => ({ review: rev2(points(2)), tell: { reply: "" }, remind: { reply: "" } }), `limits: GitHub blocks the account while 10 reviews wait, and ${what}: one thing is tried at a time, the user hears of it once, and all is posted after it`, [
+      Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(60), () => runsOf("t3rabbit-watch").at(-1)?.status === "skipped"); pushesAll(); edit((s) => { s.blocks = { ...blocks, until: Date.now() + minutes * 60_000 }; }); yield* goesOn(wf, looksEach(60), () => false, 10 * 60_000); edit((s) => { s.warned = blockWarnings(); }); yield* goesOn(wf, looksEach(60), () => over() && areShown()); }),
+    ], () => {
+      const all = got(), refused = all.filter((one) => one.refused), gaps = refused.slice(1).map((one, i) => one.at - refused[i]!.at), until = read().blocks.until;
+      return [...eq("PRs", standing().filter((one: any) => JSON.stringify(one) !== JSON.stringify([2, 2, 1, "success", 1, true])), []), ...(refused.length >= 1 && refused.length <= 5 ? [] : [`refused ${refused.length} times`]), ...("after" in blocks || blocks.how === "hour" ? eq("refused", refused.length, 1) : []), ...gaps.flatMap((ms, i) => ms >= 5 * 60_000 * 2 ** i ? [] : [`tried again after ${ms} ms`]),
+        ...eq("while it lasts", all.filter((one) => one.at > refused[0]!.at && one.at < Math.min(refused[0]!.at + 299_000, until)).length, 0), ...eq("warned meanwhile", read().warned, ["waiting"]), ...eq("warned", blockWarnings(), ["cancelled"]), ...within()];
+    })),
+  test("limits: nothing in these tests can get to the real GitHub", {}, () => ({}), () => Effect.sync(() => {
+    const where = (name: string) => execFileSync("/bin/sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).trim(), fails = (command: string, ...args: string[]) => { try { execFileSync(command, args, { stdio: "pipe", timeout: 20_000 }); return "got through"; } catch (error: any) { return error.code === "ENOENT" ? "isn't there" : /proxy|127\.0\.0\.1|connect|auth login|GH_TOKEN/i.test(String(error.stderr)) ? "stopped" : `ended with ${error.stderr}`; } };
+    const real = (process.env.PATH ?? "").split(":").filter((dir) => !dir.startsWith(D)).concat("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin").map((dir) => path.join(dir, "gh")).find((file) => fs.existsSync(file));
+    return [...eq("gh", where("gh"), path.join(D, "quick/gh")), ...eq("git to GitHub", fails("/usr/bin/git", "ls-remote", "https://github.com/daveycodez/t3rabbit"), "stopped"), ...(real === undefined ? [] : eq("the real gh", fails(real, "api", "rate_limit"), "stopped"))];
+  })),
+);
+
 // ---- settings in t3rabbit.ts, and the code in the folder next to it
 /** What the README says about each. */
-const DEFAULTS = { review: ["*"], alsoReview: {}, reviewOnComment: ["*"], reviewOnRequest: [], readOnlyADay: 10, postOnMyRepos: ["*"], postOnTeamRepos: [], postOnOtherRepos: [], checkEverySeconds: 15, reviewsAtOnce: Infinity, reviewers: { "*": { use: 1, from: ["astra", "opus", "neon", "default"] } }, securityReviewers: { "*": { use: 1, from: ["neon", "astra", "opus", "default"] } }, defaultEffort: "high" };
+const DEFAULTS = { review: ["*"], alsoReview: {}, reviewOnComment: ["*"], reviewOnRequest: [], readOnlyADay: 10, postOnMyRepos: ["*"], postOnTeamRepos: [], postOnOtherRepos: [], checkEverySeconds: 15, computers: 2, reviewsAtOnce: Infinity, reviewers: { "*": { use: 1, from: ["astra", "opus", "neon", "default"] } }, securityReviewers: { "*": { use: 1, from: ["neon", "astra", "opus", "default"] } }, defaultEffort: "high" };
 /** A settings file with this in it. */
 const top = (its: string) => `import { t3rabbit } from "./t3rabbit/main.ts";\n\nexport default t3rabbit(${its});\n`;
 /** Runs a test with T3Rabbit in a workflows folder that T3 Code watches. The test gets that folder and what T3 Code's editor uses, as `dir` and `files`. */
@@ -3728,7 +3819,7 @@ scenarios.push(
   }))),
   installed(test("settings: all that could be set before still can", {}, () => ({}), Effect.fn(function* (_w: any, wf: any) {
     const wrong: string[] = [];
-    for (const its of ['review: []', 'review: ["*/app", "!me/*", "*/api-*", "acme/*public*", "Me/App.js", "me/a_b"]', 'alsoReview: { "*": {}, "!me/app": { full: [] }, "me/*": { full: ["Team", "!octocat", "*"], readOnly: ["*", "*[bot]", "!renovate[bot]", "my-name_corp"] } }', "readOnlyADay: 0", "readOnlyADay: Infinity", "checkEverySeconds: 0.5", "checkEverySeconds: 600", "reviewsAtOnce: 1", "reviewsAtOnce: Infinity", "reviewers: {}", 'reviewers: { "*": { from: ["opus"] }, "!me/app": {} }', 'securityReviewers: { "!me/app": { from: [] } }', 'alsoReview: { "!me/app": { full: [], readOnly: [] } }', 'reviewers: Object.assign(Object.create(null), { "*": { from: ["opus"] } })',
+    for (const its of ['review: []', 'review: ["*/app", "!me/*", "*/api-*", "acme/*public*", "Me/App.js", "me/a_b"]', 'alsoReview: { "*": {}, "!me/app": { full: [] }, "me/*": { full: ["Team", "!octocat", "*"], readOnly: ["*", "*[bot]", "!renovate[bot]", "my-name_corp"] } }', "readOnlyADay: 0", "readOnlyADay: Infinity", "checkEverySeconds: 0.5", "checkEverySeconds: 600", "computers: 1", "computers: 5", "reviewsAtOnce: 1", "reviewsAtOnce: Infinity", "reviewers: {}", 'reviewers: { "*": { from: ["opus"] }, "!me/app": {} }', 'securityReviewers: { "!me/app": { from: [] } }', 'alsoReview: { "!me/app": { full: [], readOnly: [] } }', 'reviewers: Object.assign(Object.create(null), { "*": { from: ["opus"] } })',
       'reviewers: { "!me/app": { from: [] }, "*": { use: Infinity, from: ["astra", " Default ", "opus@claude-work:medium", "opus@claudeAgent: Low", "qwen4:35b@opencode", "omlx/qwen4@opencode", "opus:hihg"] } }', 'securityReviewers: { "*": { from: ["neon"], always: false, use: undefined } }', 'defaultEffort: "default"', 'defaultEffort: " XHigh "']) wrong.push(...eq(its, (yield* wf.files.save("t3rabbit.ts", top(`{ ${its} }`))).problems, []));
     return wrong;
   }))),
@@ -3748,7 +3839,7 @@ scenarios.push(
       ...[["reviewers", '{ from: ["opus"] }'], ["reviewers", "{ use: 2 }"], ["securityReviewers", '{ from: ["neon"], always: true }'], ["securityReviewers", "{ always: true }"], ["securityReviewers", "{ always: false }"], ["alsoReview", '{ full: ["team"] }'], ["alsoReview", '{ readOnly: ["*"] }']].map(([name, its]) => [`{ ${name}: { "!me/app": ${its} } }`, `\`${name}["!me/app"]\` has settings, but "!" only leaves a repo out, and nothing in it counts. It has to be {}.`]),
       ['{ alsoReview: { "!me/app": null } }', '`alsoReview["!me/app"]` is null. It has to be an object'], ['{ alsoReview: { "!me/app": { readonly: [] } } }', '`alsoReview["!me/app"]` has `readonly` in it, which is no setting. It can have `full` and `readOnly`.'], ['{ securityReviewers: { "!me/app": { always: [] } } }', '`securityReviewers["!me/app"].always` is a list. It has to be true or false'], ['{ reviewers: { "!me/app": { use: [] } } }', '`reviewers["!me/app"].use` is a list.'],
       ["new Map([['review', []]])", "`t3rabbit({ … })` is a Map. It has to be"], ['{ securityReviewers: new Map([["*", { from: ["opus"], always: true }]]) }', '`securityReviewers` is a Map. It has to be an object, such as { "*": {'], ['{ reviewers: { "*": new Map([["from", ["opus"]]]) } }', '`reviewers["*"]` is a Map.'], ['{ alsoReview: { "*": new Set(["team"]) } }', '`alsoReview["*"]` is a Set.'],
-      ...["0", "2.5", '"Infinity"', "null", "() => 2"].map((one) => [`{ reviewsAtOnce: ${one} }`, `\`reviewsAtOnce\` is ${one.startsWith("(") ? "a function" : one}. ${ONE} no limit, without quotes.`]), ...["-1", "1.5", "NaN", '"10"'].map((one) => [`{ readOnlyADay: ${one} }`, `\`readOnlyADay\` is ${one}. It has to be a whole number from 0 up, or Infinity for no limit, without quotes.`]), ...["0", "-5", "NaN", '"15"'].map((one) => [`{ checkEverySeconds: ${one} }`, `\`checkEverySeconds\` is ${one}. It has to be a number above 0, without quotes.`]),
+      ...["0", "2.5", '"Infinity"', "null", "() => 2"].map((one) => [`{ reviewsAtOnce: ${one} }`, `\`reviewsAtOnce\` is ${one.startsWith("(") ? "a function" : one}. ${ONE} no limit, without quotes.`]), ...["-1", "1.5", "NaN", '"10"'].map((one) => [`{ readOnlyADay: ${one} }`, `\`readOnlyADay\` is ${one}. It has to be a whole number from 0 up, or Infinity for no limit, without quotes.`]), ...["0", "6", "1.5", '"2"', "Infinity"].map((one) => [`{ computers: ${one} }`, `\`computers\` is ${one}. It has to be a whole number from 1 to 5, without quotes.`]), ...["0", "-5", "NaN", '"15"'].map((one) => [`{ checkEverySeconds: ${one} }`, `\`checkEverySeconds\` is ${one}. It has to be a number above 0, without quotes.`]),
       ...['"lots"', "3", '""'].map((one) => [`{ defaultEffort: ${one} }`, `\`defaultEffort\` is ${one}. It has to be "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra" or "default".`]), ['{ reviewsAtOnce: 0, revew: [], defaultEffort: "lots" }', "`revew`", "`reviewsAtOnce` is 0", '`defaultEffort` is "lots"'],
     ] as string[][]) {
       const { changed, problems } = yield* wf.files.save("t3rabbit.ts", top(its!)), said = problems.map((one: any) => one.message).join("\n");

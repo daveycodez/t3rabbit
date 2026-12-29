@@ -26,11 +26,12 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { realpathSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, hostname, networkInterfaces, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve as fullPath } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { Worker } from "node:worker_threads";
 
@@ -82,8 +83,14 @@ export interface Settings {
   /** The same for all other repos. */
   postOnOtherRepos: Repos;
 
-  /** How often to check for new PRs, commits and replies, in seconds. Below 5 can use up GitHub's hourly limit. */
+  /** How often to check for new PRs, commits and replies, in seconds. It checks less often while GitHub's limits don't leave room for that. */
   checkEverySeconds: number;
+
+  /**
+   * On how many computers T3Rabbit runs with your GitHub account, from 1 to 5. They can't know of each other, so each only
+   * uses its share of what GitHub allows. With more computers than this says, all of them together could use too much.
+   */
+  computers: number;
 
   /** How many reviewers can run at once, such as 2. Infinity is no limit. */
   reviewsAtOnce: number;
@@ -122,6 +129,7 @@ const SETTINGS: Settings = {
   postOnTeamRepos: [],
   postOnOtherRepos: [],
   checkEverySeconds: 15,
+  computers: 2,
   reviewsAtOnce: Infinity,
   reviewers: { "*": { use: 1, from: ["astra", "opus", "neon", "default"] } },
   securityReviewers: { "*": { use: 1, from: ["neon", "astra", "opus", "default"] } },
@@ -194,7 +202,8 @@ const CHECKOUTS = join(T3_HOME, "t3rabbit");
 const PRIVATE = join(CHECKOUTS, "private");
 
 const MINUTE = 60_000;
-const DAY = 24 * 60 * MINUTE;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 /** A thread is linked to its PR a little after the push. Until then nobody knows which model wrote it. */
 const LINK_WAIT = MINUTE;
 /** An agent replies to one comment after another, so its replies are read once the last one is this old. */
@@ -985,19 +994,276 @@ const tidyAll = <A>(what: A, own: ReadonlyArray<string> = []): A =>
   : typeof what === "object" && what !== null ? Object.fromEntries(Object.entries(what).map(([key, one]) => [key, key === "path" ? one : tidyAll(one, own)]))
   : what) as A;
 
+// ---- GitHub's limits ---------------------------------------------------------------------------
+
+// GitHub blocks an account that asks or posts too much, and that stops its user's own work too. So every request goes
+// through `send`, one after another, and a post first waits for its turn in `inTurn`.
+//
+// All of T3Rabbit together uses at most half of any limit that GitHub names. This computer's copies of it count in one file,
+// whatever T3 Code they run in, so a restart doesn't start the count again. Other computers can't be known, so each has a
+// share, by the setting `computers`. The user and their agents have the other half, and T3Rabbit can't see what they use.
+
+/** The part of one of GitHub's limits that this computer may use. */
+const share = (limit: number) => Math.floor(limit / 2 / SETTINGS.computers);
+/** How many posts may go out in a minute and in an hour. GitHub allows 80 and 500, and may count each finding of a review as one. */
+const postsAMinute = () => Math.min(20, share(80));
+const postsAnHour = () => Math.min(100, share(500));
+type Api = "graphql" | "rest";
+/** A request that was made. `at` is when it was over, `cost` is what it takes of the hour's limit, and `points` of the minute's. */
+type Sent = { readonly at: number; readonly api: Api; readonly cost: number; readonly points: number; readonly posts: number; readonly ms: number; readonly isOver: number };
+/** What one may take that isn't over yet: GitHub's answer says what its cost was. */
+const COST = 2;
+const TAKES = 2000;
+/** For how long one counts that nobody ended, as T3 Code was stopped. `gh` is ended after a minute. */
+const LOST = 70_000;
+/** How long GitHub's block is waited for if it doesn't say, and each time that it is still there: twice as long as before. */
+const BLOCK_WAIT = 5 * MINUTE;
+/** The watcher leaves the last quarter of the hour's requests to reviews. Its looks alone get half, spread over the hour. */
+const FOR_LOOKS = 0.75;
+const LOOKS = 0.5;
+
+/** GitHub takes no post now, or there is no room for one. Nothing was posted. */
+class NotNow extends Error {}
+
+/** In the home folder and not in T3 Code's, as another T3 Code on this computer can use the same account. */
+const COUNTS = join(HOME, ".t3rabbit");
+/** Does something with the counts that no other copy can get in between of. If that fails, so does the request. */
+const counts = <A>(work: (db: DatabaseSync) => A) =>
+  Effect.try({
+    try: () => {
+      mkdirSync(COUNTS, { recursive: true });
+      const db = new DatabaseSync(join(COUNTS, "github.sqlite"), { timeout: 5000 });
+      try {
+        db.exec(`BEGIN IMMEDIATE;
+          CREATE TABLE IF NOT EXISTS sent (id INTEGER PRIMARY KEY, at INTEGER, api TEXT, cost INTEGER, points INTEGER, posts INTEGER, ms INTEGER, isOver INTEGER);
+          CREATE TABLE IF NOT EXISTS block (since INTEGER, until INTEGER, tries INTEGER, isPost INTEGER);`);
+        const its = work(db);
+        db.exec("COMMIT");
+        return its;
+      } finally {
+        db.close();
+      }
+    },
+    catch: (error: any) => new Error(`T3Rabbit can't count what it sends to GitHub, so it sends nothing: ${error.message}`),
+  });
+const blockIn = (db: DatabaseSync) => db.prepare("SELECT * FROM block").get() as { readonly since: number; readonly until: number; readonly tries: number; readonly isPost: number } | undefined;
+/** The requests of the last hour. If the clock was put back, some are from later, and those count too. */
+const sentIn = (db: DatabaseSync, now: number) => db.prepare("SELECT * FROM sent WHERE abs(? - at) < ? ORDER BY at DESC").all(now, HOUR) as unknown as ReadonlyArray<Sent>;
+/** How long it takes until there is room for `more` of something under a limit. */
+const waitIn = (sent: ReadonlyArray<Sent>, now: number, window: number, most: number, more: number, of: (one: Sent) => number) => {
+  let left = most - more;
+  for (const one of sent) {
+    if (Math.abs(now - one.at) >= window) continue;
+    left -= of(one);
+    if (left < 0) return one.at + window - now;
+  }
+  return 0;
+};
+/** How long it takes until so many posts have room, and GitHub doesn't block the account any more. */
+const waitToPost = (db: DatabaseSync, now: number, posts: number) => {
+  const sent = sentIn(db, now);
+  const of = (one: Sent) => one.posts;
+  return Math.max(0, (blockIn(db)?.until ?? 0) - now, waitIn(sent, now, HOUR, postsAnHour(), posts, of), waitIn(sent, now, MINUTE, postsAMinute(), posts, of));
+};
+/** The same for a request, whatever it does. */
+const waitToSend = (db: DatabaseSync, now: number, api: Api, posts: number) => {
+  const sent = sentIn(db, now);
+  const its = (what: "cost" | "points") => (one: Sent) => (one.api === api ? one[what] : 0);
+  const lastPost = posts === 0 ? undefined : sent.find((one) => one.posts > 0);
+  return Math.max(
+    0,
+    (blockIn(db)?.until ?? 0) - now,
+    // One after another, also with another T3 Code on this computer.
+    sent.some((one) => one.isOver === 0 && Math.abs(now - one.at) < LOST) ? 200 : 0,
+    // GitHub wants a second between two that change something.
+    lastPost === undefined ? 0 : Math.min(1000, lastPost.at + 1000 - now),
+    waitIn(sent, now, HOUR, share(5000), COST, its("cost")),
+    waitIn(sent, now, MINUTE, share(api === "rest" ? 900 : 2000), posts > 0 ? 5 : 1, its("points")),
+    // GitHub limits how long it works for an account, and says to go by how long its answers take.
+    waitIn(sent, now, MINUTE, share(90_000), TAKES, (one) => one.ms),
+    api === "rest" ? 0 : waitIn(sent, now, MINUTE, share(60_000), TAKES, (one) => (one.api === api ? one.ms : 0)),
+  );
+};
+const hourly = (one: Sent) => (one.api === "graphql" ? one.cost : 0);
+/** Whether the watcher has to leave GitHub to the reviews for now. */
+const isBusy = Effect.suspend(() => {
+  const now = Date.now();
+  return counts((db) => (blockIn(db)?.until ?? 0) > now || waitIn(sentIn(db, now), now, HOUR, share(5000) * FOR_LOOKS, 0, hourly) > 0);
+});
+/** How long after a look began the next one may, by what was asked since: the more repos it has to ask about, the later. */
+const untilNext = (began: number) =>
+  counts((db) => {
+    const cost = sentIn(db, Date.now()).reduce((sum, one) => sum + (one.at >= began ? hourly(one) : 0), 0);
+    return (cost * HOUR) / (share(5000) * LOOKS);
+  });
+/** When the watcher may look again. */
+let nextLook = 0;
+
+/** Has work wait for what came before it, first come, first served. `isNext` puts it right after what is first by now. */
+const inLine = <A, E, R>(line: Array<object>, work: Effect.Effect<A, E, R>, waits: Effect.Effect<unknown, E, R> = Effect.void, isNext = false): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const me = {};
+      line.splice(isNext ? 1 : line.length, 0, me);
+      return me;
+    }),
+    (me) =>
+      Effect.gen(function* () {
+        while (line[0] !== me) {
+          yield* waits;
+          yield* Effect.sleep(20);
+        }
+        return yield* work;
+      }),
+    (me) => Effect.sync(() => void line.splice(line.indexOf(me), 1)),
+  );
+/** Those that wait to send a request, and those that wait to post. */
+const requests: Array<object> = [];
+const turns: Array<object> = [];
+/** Whether the post whose turn it is has no room, so that the others wait too. */
+let isFull = false;
+/**
+ * Has something post on GitHub once it is its turn and there is room for so many posts. It has to ask itself whether it may
+ * still post, as this can take hours. If there is less room after all, or GitHub refuses it, it is started again, so it must
+ * not post again what is there by then. With "next" it goes before the others that wait. With "now" it doesn't wait for room,
+ * and fails instead: for what is tried again anyway, or isn't worth a wait.
+ */
+const inTurn = <A, E, R>(posts: number, when: "waits" | "next" | "now", work: Effect.Effect<A, E, R>) => {
+  const most = Math.min(posts, postsAMinute());
+  const noRoom = Effect.suspend(() => Effect.fail(new NotNow("There is no room for a post on GitHub just now.")));
+  return inLine(
+    turns,
+    Effect.gen(function* () {
+      for (;;) {
+        for (let wait: number; (wait = yield* counts((db) => waitToPost(db, Date.now(), most))) > 0; ) {
+          if (when === "now") return yield* noRoom;
+          isFull = true;
+          // By the clock, so that it goes on in time once the computer wakes up.
+          yield* Effect.sleep(Math.min(wait, 1000));
+        }
+        isFull = false;
+        const did = yield* Effect.catch(Effect.map(work, Option.some), (error) => (error instanceof NotNow && when !== "now" ? Effect.succeed(Option.none<A>()) : Effect.fail(error)));
+        if (Option.isSome(did)) return did.value;
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => (isFull = false)))),
+    Effect.suspend(() => (when === "now" && isFull ? noRoom : Effect.void)),
+    when === "next",
+  );
+};
+
+/** What GitHub answered: the headers, and what follows them. */
+const partsOf = (answer: string) => {
+  const [head = "", ...rest] = answer.split(/\r?\n\r?\n/);
+  return { head, body: rest.join("\n\n") };
+};
+const headerIn = (head: string, name: string) => new RegExp(`^${name}: *(\\d+)`, "im").exec(head)?.[1];
+/** Whether GitHub refused something as there was too much, and when it takes more if it says so. Only GitHub's own words count, and not what somebody wrote. */
+const tooMuchIn = (error: Error & { readonly stdout?: string }) => {
+  const { head, body } = partsOf(error.stdout ?? "");
+  let says = error.message;
+  try {
+    const { message, errors } = JSON.parse(body);
+    says += ` ${message} ${[errors ?? []].flat().map((one: any) => `${one?.type} ${one?.message}`).join(" ")}`;
+  } catch {
+    // It isn't always JSON.
+  }
+  const after = headerIn(head, "retry-after");
+  const isOut = headerIn(head, "x-ratelimit-remaining") === "0";
+  if (after === undefined && !/^HTTP\S* 429/.test(head) && !/rate.?limit|submitted too quickly|abuse detection/i.test(says)) return null;
+  return { until: after !== undefined ? Date.now() + Number(after) * 1000 : isOut ? Number(headerIn(head, "x-ratelimit-reset")) * 1000 || null : null };
+};
+
+/**
+ * Sends one request once the limits have room for it. If GitHub refuses it as there was too much, nothing goes out until that
+ * is over, and the user hears of it once. Then one is tried, and the others only follow if GitHub takes that. A post fails
+ * with `NotNow` then, or without room, as it has to look again whether it may still go out.
+ */
+const send = (api: Api, posts: number, work: Effect.Effect<string, Error & { readonly stdout?: string }>) =>
+  inLine(
+    requests,
+    Effect.gen(function* () {
+      for (;;) {
+        const { id, wait, hasRoom } = yield* counts((db) => {
+          const now = Date.now();
+          const wait = waitToSend(db, now, api, posts);
+          const hasRoom = posts === 0 || waitToPost(db, now, posts) === 0;
+          if (wait > 0 || !hasRoom) return { id: null, wait, hasRoom };
+          db.prepare("DELETE FROM sent WHERE abs(? - at) >= ?").run(now, HOUR);
+          const { lastInsertRowid } = db.prepare("INSERT INTO sent (at, api, cost, points, posts, ms, isOver) VALUES (?, ?, ?, ?, ?, ?, 0)").run(now, api, COST, posts > 0 ? 5 : 1, posts, TAKES);
+          return { id: lastInsertRowid, wait, hasRoom };
+        });
+        if (!hasRoom) return yield* Effect.fail(new NotNow("There is no room for a post on GitHub just now."));
+        if (id === null) {
+          yield* Effect.sleep(Math.min(wait, 1000));
+          continue;
+        }
+        const began = Date.now();
+        const over = Effect.suspend(() => {
+          const now = Date.now();
+          return counts((db) => db.prepare("UPDATE sent SET at = ?, ms = ?, isOver = 1 WHERE id = ?").run(now, Math.min(MINUTE, Math.max(0, now - began)), id));
+        });
+        const did = yield* Effect.match(Effect.ensuring(work, Effect.ignore(over)), { onSuccess: (answer) => ({ answer }), onFailure: (error) => ({ error }) });
+        if ("answer" in did) {
+          const cost = Number(/"rateLimit":\s*\{\s*"cost":\s*(\d+)/.exec(did.answer)?.[1] ?? 1);
+          const isOver = yield* counts((db) => {
+            db.prepare("UPDATE sent SET cost = ? WHERE id = ?").run(cost, id);
+            const block = blockIn(db);
+            // GitHub can block only posts, and then an answer to a question says nothing about that.
+            if (block === undefined || (block.isPost === 1 && posts === 0)) return false;
+            db.exec("DELETE FROM block");
+            return true;
+          });
+          if (isOver) yield* reportTrouble("blocked", "", []);
+          return did.answer;
+        }
+        const refusal = tooMuchIn(did.error);
+        if (refusal === null) return yield* Effect.fail(did.error);
+        const until = yield* counts((db) => {
+          const now = Date.now();
+          const { since = now, tries = 0, isPost = 0 } = blockIn(db) ?? {};
+          const growing = now + Math.min(HOUR, BLOCK_WAIT * 2 ** tries);
+          // What GitHub says goes, but if it said so before and still refuses, that was too short.
+          const until = refusal.until === null ? growing : tries === 0 ? refusal.until : Math.max(refusal.until, growing);
+          db.exec("DELETE FROM block");
+          db.prepare("INSERT INTO block VALUES (?, ?, ?, ?)").run(since, until, tries + 1, posts > 0 ? 1 : isPost);
+          return until;
+        });
+        yield* reportTrouble(
+          "blocked",
+          "GitHub blocks your account for a while, as it got too much from it in a short time.",
+          [
+            "Until that is over, you and your agents may not be able to comment, or to open PRs and issues, on GitHub either.",
+            `T3Rabbit sends nothing for now. It tries one thing again ${timeOf(until)}, and goes on if GitHub takes that. Nothing is lost: the reviews that wait are posted then.`,
+            "There is nothing to do. It helps if your agents post less until then.",
+          ],
+          0,
+        );
+        if (posts > 0) return yield* Effect.fail(new NotNow("GitHub takes no posts just now."));
+      }
+    }),
+  );
+
 // ---- GitHub ------------------------------------------------------------------------------------
 
 /**
  * The only way to GitHub's API, so that nothing gets there with a path of a computer in it: all that is sent is cleaned
  * here. `own` are the paths in the PR's own code.
  */
-const gh = (path: string, body?: object, own?: ReadonlyArray<string>) =>
-  body === undefined ? shJson("gh", ["api", path]) : shJson("gh", ["api", path, "--input", "-"], undefined, JSON.stringify(tidyAll(body, own)));
+const request = (path: string, body?: object, own?: ReadonlyArray<string>, posts = body === undefined ? 0 : 1) =>
+  Effect.map(
+    send(path === "graphql" ? "graphql" : "rest", posts, sh("gh", ["api", path, "-i", ...(body === undefined ? [] : ["--input", "-"])], undefined, body === undefined ? "" : JSON.stringify(tidyAll(body, own)))),
+    partsOf,
+  );
+const gh = (...its: Parameters<typeof request>) => Effect.map(request(...its), ({ body }) => JSON.parse(body));
 
-/** Asks GitHub something, or tells it to do something. Never leaves out what failed. */
+/** How many posts a review counts as: itself, and each of its findings. */
+const postsIn = (threads: number) => 1 + threads;
+/** Asks GitHub something, or tells it to do something. Never leaves out what failed. A question also asks what it costs. */
 const graphql = (query: string, variables: Record<string, unknown> = {}, own?: ReadonlyArray<string>) =>
   Effect.flatMap(
-    gh("graphql", { query, variables }, own),
+    /^\s*mutation\b/.test(query)
+      ? gh("graphql", { query, variables }, own, postsIn(Array.isArray(variables.threads) ? variables.threads.length : 0))
+      : gh("graphql", { query: query.replace(/\}\s*$/, " rateLimit { cost } }"), variables }, own, 0),
     (reply: any) => (reply.errors ? Effect.fail(new Error(`GitHub: ${reply.errors[0].message}`)) : Effect.succeed(reply.data)),
   );
 
@@ -1119,7 +1385,7 @@ const isAbout = (entry: string, { name }: Opener) => !isTeam(entry) && name !== 
 const hasPeople = (list: ReadonlyArray<string>, permission: string) =>
   list.some((entry) => !entry.startsWith("!") && !entry.endsWith("[bot]") && (!isTeam(entry) || isPusher(permission)));
 /** Whether a list of people has this one, or null if that depends on whether they can push and GitHub can't tell. */
-const isIn = Effect.fn(function* (list: ReadonlyArray<string>, who: Opener, canPush: Effect.Effect<boolean | null>) {
+const isIn = Effect.fn(function* <E, R>(list: ReadonlyArray<string>, who: Opener, canPush: Effect.Effect<boolean | null, E, R>) {
   for (const entry of list.toReversed()) {
     // A bot's rights are those of its app, so it is only in a list by its name.
     const is = isTeam(entry) ? !who.isBot && (yield* canPush) : isAbout(entry, who);
@@ -1198,13 +1464,12 @@ const pushersOf = Effect.fn(function* (head: Head, sha: string, since: string | 
   let isOver = false;
   for (let page: string | null = `repos/${head.repo}/activity?per_page=100&ref=${encodeURIComponent(`refs/heads/${head.branch}`)}`, pages = 0; page !== null && !isOver && pages < 10; pages++) {
     // With its headers, as only those say where the next page is.
-    const answer: string | null = yield* Effect.catch(sh("gh", ["api", "-i", page]), (error) =>
+    const answer: ReturnType<typeof partsOf> | null = yield* Effect.catch(request(page), (error) =>
       // GitHub doesn't show the pushes of every repo. If anything else goes wrong, a later look asks again.
-      /HTTP 40[34]/.test(error.message) && !/rate limit/i.test(error.message) ? Effect.succeed(null) : Effect.fail(error),
+      /HTTP 40[34]/.test(error.message) ? Effect.succeed(null) : Effect.fail(error),
     );
     if (answer === null) return { by: [], isAll: false, isKnown: true };
-    const [headers = "", body = "[]"]: ReadonlyArray<string> = answer.split(/\r?\n\r?\n(?=\s*\[)/, 2);
-    for (const { activity_type: type, before, after, actor } of JSON.parse(body)) {
+    for (const { activity_type: type, before, after, actor } of JSON.parse(answer.body)) {
       // A branch that was deleted can be put back by someone else, with all that others pushed to it.
       if (isMade && type === "branch_deletion" && before === at) {
         isMade = false;
@@ -1230,7 +1495,7 @@ const pushersOf = Effect.fn(function* (head: Head, sha: string, since: string | 
       if (NO_COMMIT.test(before)) isMade = true;
       else at = before;
     }
-    page = /<https:\/\/api\.github\.com\/([^>]+)>;\s*rel="next"/.exec(headers)?.[1] ?? null;
+    page = /<https:\/\/api\.github\.com\/([^>]+)>;\s*rel="next"/.exec(answer.head)?.[1] ?? null;
   }
   if (isMade) pushes.set(key, [...by.values()]);
   return { by: [...by.values()], isAll: isMade, isKnown };
@@ -1805,8 +2070,11 @@ const KIND = { fixed: "fix", dropped: "drop", insisted: "insist", "left open": "
  * a reply that is new since then, and the user can always reply again. Only one that got resolved is left alone.
  */
 const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, by: string, verdicts: ReadonlyArray<Verdict>) {
+  return yield* verdicts.length === 0 ? mayNotWrite(pr) : inTurn(2 * verdicts.length, "waits", answerNow(pr, runId, by, verdicts));
+});
+const answerNow = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, by: string, verdicts: ReadonlyArray<Verdict>) {
   const gone = yield* mayNotWrite(pr);
-  if (gone !== "" || verdicts.length === 0) return gone;
+  if (gone !== "") return gone;
   const { comments: now, computer } = yield* readComments(pr);
   const own = yield* pathsOf(pr.id);
   for (const { comment, is, reason, noted = [] } of verdicts) {
@@ -1889,31 +2157,40 @@ const placeIn = (files: ReturnType<typeof changedIn>, where: string): Place | nu
 const Posted = Schema.Struct({ url: Schema.String, gone: Schema.String, loose: Schema.Array(Schema.Number) });
 /**
  * Posts a review with a comment for each point, from the model that found it, in one go. So there is never a draft of it,
- * and one that the user has there is left alone. Such a review can't have comments on whole files, so those go up before it.
+ * and one that the user has there is left alone. Such a review can't have comments on whole files, so those go up before it,
+ * and so do those that a minute has no room for with the others.
  * Posts nothing twice, also when it was cut off halfway. `gone` is why it may not, if so. If the user's own is in the way, it
  * fails with `OwnReview`.
  */
-const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
-  const look = Effect.flatMap(
-    graphql(
-      `query($id: ID!) {
-        viewer { id }
-        node(id: $id) { ... on PullRequest {
-          baseRepository { id }
-          reviews(last: 100) { nodes { url body state lastEditedAt author { ... on User { id } } } }
-          drafts: reviews(last: 1, states: PENDING) { nodes { id } }
-          reviewThreads(last: 100) { nodes { comments(first: 1) { nodes { body lastEditedAt author { ... on User { id } } } } } }
-        } }
-      }`,
-      { id: pr.id },
-    ),
-    Effect.fn(function* ({ viewer, node: { baseRepository, reviews, drafts, reviewThreads } }) {
-      const computer = yield* computerIn(baseRepository, viewer);
+const postReview = (...[pr, runId, says, points, diff]: Parameters<typeof postNow>) => inTurn(postsIn(points.length), "waits", postNow(pr, runId, says, points, diff));
+const postNow = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
+  const look = Effect.gen(function* () {
+    const all: Array<any> = [];
+    for (let before: string | null = null; ; ) {
+      const { viewer, node }: any = yield* graphql(
+        `query($id: ID!, $before: String) {
+          viewer { id }
+          node(id: $id) { ... on PullRequest {
+            baseRepository { id }
+            reviews(last: 100) { nodes { url body state lastEditedAt author { ... on User { id } } } }
+            drafts: reviews(last: 1, states: PENDING) { nodes { id } }
+            reviewThreads(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { comments(first: 1) { nodes { body lastEditedAt author { ... on User { id } } } } } }
+          } }
+        }`,
+        { id: pr.id, before },
+      );
+      all.push(...node.reviewThreads.nodes.map((thread: any) => thread.comments.nodes[0]));
+      // A review can be more than that by itself.
+      if (node.reviewThreads.pageInfo.hasPreviousPage) {
+        before = node.reviewThreads.pageInfo.startCursor;
+        continue;
+      }
+      const computer = yield* computerIn(node.baseRepository, viewer);
       // Others can copy a note, and edit what it is on.
-      const own = [...reviews.nodes, ...reviewThreads.nodes.map((thread: any) => thread.comments.nodes[0])].filter((one: any) => one?.author?.id === viewer.id && one.lastEditedAt === null);
-      return { computer, own, hasDraft: drafts.nodes.length > 0, find: (note: string) => own.find(({ body }: any) => body.trim().endsWith(note.trim())) };
-    }),
-  );
+      const own = [...node.reviews.nodes, ...all].filter((one) => one?.author?.id === viewer.id && one.lastEditedAt === null);
+      return { computer, own, hasDraft: node.drafts.nodes.length > 0, find: (note: string) => own.find(({ body }) => body.trim().endsWith(note.trim())) };
+    }
+  });
   const { computer, own: posts, hasDraft, find } = yield* look;
   /** The note of the review itself. It also says which points got no comment, as their comments can't be told apart later. */
   const reviewNote = (nths: ReadonlyArray<number>) => mark(`${runId}#${nths.join(",")}`, "review", computer);
@@ -1942,18 +2219,23 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   const own = yield* pathsOf(pr.id);
   /** What no file takes. It goes in the review itself. */
   const loose: Array<{ readonly nth: number; readonly says: string }> = [];
+  /** Posts one comment by itself, unless GitHub doesn't take it there or it may not be posted any more. Returns whether that is dealt with. */
+  const putOne = Effect.fn(function* (body: string, where: object) {
+    gone ||= yield* mayNotWrite(pr);
+    if (gone !== "") return true;
+    const reply = yield* Effect.catch(gh(`repos/${pr.repo}/pulls/${pr.number}/comments`, { body, commit_id: pr.sha, ...where }, own), onlyRefused);
+    if (reply === undefined) return false;
+    yield* keep([{ id: reply.node_id, body }]);
+    return true;
+  });
   /** Puts something on a whole file, or on another if that one doesn't take it: it needs a comment to be replied to and resolved. */
   const putOnFile = Effect.fn(function* (nth: number, first: string | undefined, body: string) {
     for (const path of new Set([...(first === undefined ? [] : [first]), ...[...files.keys()].slice(0, 5)])) {
-      gone ||= yield* mayNotWrite(pr);
-      if (gone !== "") return;
-      const comment = { body, commit_id: pr.sha, path, subject_type: "file" };
-      const reply = yield* Effect.catch(gh(`repos/${pr.repo}/pulls/${pr.number}/comments`, comment, own), onlyRefused);
-      if (reply !== undefined) return yield* keep([{ id: reply.node_id, body }]);
+      if (yield* putOne(body, { path, subject_type: "file" })) return;
     }
     loose.push({ nth, says: wordsOf(body) });
   });
-  const onLines: Array<{ readonly nth: number; readonly path: string; readonly named: string; readonly thread: object }> = [];
+  const onLines: Array<{ readonly nth: number; readonly path: string; readonly named: string; readonly thread: { readonly path: string; readonly body: string; readonly line: number; readonly startLine?: number | null } }> = [];
   for (const [nth, { where: at, problem, by }] of points.entries()) {
     // It was posted before this was cut off.
     if (find(noteOf(nth))) continue;
@@ -1969,6 +2251,11 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
     const { path, from, to } = place;
     const body = where.replace(/^(?:\.\/)+/, "").replace("–", "-") === placeName(place) ? bodyOf(words) : named;
     onLines.push({ nth, path, named, thread: { path, body, line: to, ...(from === to ? {} : { startLine: from }) } });
+  }
+  // One review can't be more posts than fit in a minute.
+  for (const { nth, path, named, thread: { body, line, startLine } } of onLines.splice(0, Math.max(0, postsIn(onLines.length) - postsAMinute()))) {
+    const from = startLine == null ? {} : { start_line: startLine, start_side: "RIGHT" };
+    if (!(yield* putOne(body, { path, line, side: "RIGHT", ...from }))) yield* putOnFile(nth, path, named);
   }
   const post = Effect.fn(function* (threads: ReadonlyArray<object>) {
     gone ||= yield* mayNotWrite(pr);
@@ -2032,11 +2319,13 @@ const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "er
 });
 /** Where a PR is, by the name that its repo has now. */
 const pageOf = ({ repo, number }: Pick<Pr, "repo" | "number">) => `https://github.com/${repo}/pull/${number}`;
-/** Puts one up and returns whether it is there now. Nothing depends on it, so a failure is let go. */
-const showCheck = (...[pr, ...rest]: Parameters<typeof putCheck>) =>
+/** Puts one up and returns whether it is there now. Nothing depends on it, so a failure is let go. Only for whoever has the turn to post. */
+const showCheckNow = (...[pr, ...rest]: Parameters<typeof putCheck>) =>
   pr.checks ? Effect.map(Effect.option(Effect.retry(putCheck(pr, ...rest), { times: 2 })), Option.isSome) : Effect.succeed(false);
-/** When to try something again that GitHub didn't take. */
-const retryAt = (tries: number) => Date.now() + (tries < 3 ? 1 : 60) * MINUTE;
+/** The same for anyone. It doesn't wait for room, as what it says can be out of date by then. */
+const showCheck = (...its: Parameters<typeof putCheck>) => (its[0].checks ? Effect.orElseSucceed(inTurn(1, "now", showCheckNow(...its)), () => false) : Effect.succeed(false));
+/** When to try something again that GitHub didn't take, or that had no room. */
+const retryAt = (tries: number) => Date.now() + (tries < 3 || isFull ? 1 : 60) * MINUTE;
 /** Says on a commit that has no status why its review ended, if its check is pending. What was said first is why. */
 const endCheck = Effect.fn(function* (pr: Pr, why: string) {
   const change = (to: (one: NonNullable<State["pending"]>[number]) => object) =>
@@ -2202,9 +2491,9 @@ const setStatus = (id: string, change: (last: Status | undefined, state: State) 
  * Shows on GitHub how a PR stands, on its commit and in its one comment. Nothing depends on it, so a failure is let go: the
  * watcher tries it again. `isReview` is whether it may post that comment again if someone deleted it. If that was just
  * read, `found` is what is on the PR, and `isOn` that its opener gets reviews. If they get none any more, `seen` is what it is
- * left at.
+ * left at. `when` is whether it waits for room, as for `inTurn`.
  */
-const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn = false, seen }: { readonly isReview?: boolean; readonly found?: OnPr; readonly isOn?: boolean; readonly seen?: string } = {}) {
+const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn = false, seen, when = "now" }: { readonly isReview?: boolean; readonly found?: OnPr; readonly isOn?: boolean; readonly seen?: string; readonly when?: "next" | "now" } = {}) {
   let read = found;
   let isKnown = isOn;
   const show = Effect.gen(function* () {
@@ -2234,7 +2523,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       // A review from before can have more in it than may be told now.
       const link = changed ? pageOf({ ...pr, repo: now.repo || pr.repo }) : status.link;
       const last = checkOf(check, says, link);
-      const show = (...[is, says, its]: [typeof check, string, Parameters<typeof putCheck>[3]?]) => showCheck({ ...pr, sha: status.sha }, is, says, its);
+      const show = (...[is, says, its]: [typeof check, string, Parameters<typeof putCheck>[3]?]) => showCheckNow({ ...pr, sha: status.sha }, is, says, its);
       const lacksCheck = Effect.fail(new Error("GitHub didn't take the check."));
       if (!isAllowed) {
         // Nothing is posted there any more. Only a check from before doesn't stay pending, and tells nothing of the review.
@@ -2261,7 +2550,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, found, isOn 
       isDone = isShown(after);
     }
   });
-  yield* Effect.catch(Effect.retry(show, { times: 2 }), () =>
+  yield* Effect.catch(Effect.retry(inTurn(2, when, show), { times: 2 }), () =>
     note(pr.id, ({ status, ...state }) => {
       if (status === undefined) return state;
       // What was `seen` stays, as that tells whether this was ever shown.
@@ -4014,6 +4303,8 @@ const checkOut = Effect.fn(function* (pr: Reviewing, runId: string) {
   if (!(yield* isThere(join(repo, ".git/HEAD")))) {
     // Put in place once it is whole, so that a copy that is there is never a broken one.
     const clone = join(folder, "clone");
+    // It asks GitHub's API for the repo's name first. The rest is git's, which has no such limits.
+    yield* send("graphql", 0, Effect.succeed(""));
     yield* sh("gh", ["repo", "clone", pr.repo, clone, "--", "--filter=blob:none", "--no-checkout"], 30);
     yield* git(clone, ["remote", "set-url", "--push", "origin", "reviews-do-not-push"]);
     yield* disk(() => mkdir(join(CHECKOUTS, "repos"), { recursive: true }));
@@ -4792,7 +5083,7 @@ const review = workflow(
             });
           }
           const state = Option.getOrElse(yield* stateOf(pr.id).get, (): State => ({ url: pr.url, sha: pr.sha }));
-          if (pr.shows && gets && state.status !== undefined) yield* showStatus(pr, { isReview: pr.of !== "replies", found, isOn: true });
+          if (pr.shows && gets && state.status !== undefined) yield* showStatus(pr, { isReview: pr.of !== "replies", found, isOn: true, when: "next" });
           const { forMe, open } = standingOf(comments, went.loose ?? state.status?.loose ?? []);
           return { counts: countsOf(pr, forMe.length + keptForMe, open.length + (state.kept?.length ?? 0) - keptForMe, onlyReads), forAgent: comments.filter(needsAgent), forMe };
         }),
@@ -5674,7 +5965,7 @@ const OPTIONAL: ReadonlyArray<string> = ["private", "readers", "default"] satisf
 
 /** Warns once a day while something keeps failing, or just once about models, links, usage and what someone may do without, and takes it back once it works. */
 const reportTrouble = Effect.fn(function* (
-  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}` | `${typeof LINK}${string}` | `${typeof OWN}${string}` | `${typeof USAGE}${string}`,
+  kind: Exclude<Need, "models" | "readers"> | `models/${string}` | `readers/${string}` | "asks" | "blocked" | "devices" | "effort" | "posting" | "reviews" | "security" | "setting" | "setup" | "stuck" | "threads" | `off/${string}` | `${typeof LINK}${string}` | `${typeof OWN}${string}` | `${typeof USAGE}${string}`,
   problem: string,
   details: ReadonlyArray<string>,
   wait = TROUBLE_WAIT,
@@ -5688,7 +5979,7 @@ const reportTrouble = Effect.fn(function* (
     }
     return;
   }
-  const once = /^(?:models|readers|off)\//.test(kind) || kind.startsWith(LINK) || kind.startsWith(USAGE) || OPTIONAL.includes(kind);
+  const once = /^(?:models|readers|off)\//.test(kind) || kind === "blocked" || kind.startsWith(LINK) || kind.startsWith(USAGE) || OPTIONAL.includes(kind);
   const now = Date.now();
   // Several reviews can find out at once.
   const began = Option.getOrElse(yield* entry.update((since) => Option.getOrElse(since, () => now)), () => now);
@@ -5986,9 +6277,9 @@ const LOCKED_OUT = /^(?:gh api graphql|GitHub: )[\s\S]*Resource protected by org
 const needsOfGitHub = Effect.fn(function* (why: string) {
   // The user can also have given `gh` a token of their own, and then signing in changes nothing.
   const own = ["GH_TOKEN", "GITHUB_TOKEN"].find((name) => env[name as keyof typeof env]);
-  const { out, error } = yield* Effect.match(sh("gh", ["api", "-i", "user"]), {
-    onSuccess: (out) => ({ out, error: "" }),
-    onFailure: ({ message }) => ({ out: "", error: message }),
+  const { head, error } = yield* Effect.match(request("user"), {
+    onSuccess: ({ head }) => ({ head, error: "" }),
+    onFailure: ({ message }) => ({ head: "", error: message }),
   });
   const lessAccess = `To allow less, make a fine-grained token at ${TOKENS} and give it to \`gh auth login --with-token\`. ${TOKEN_NEEDS}`;
   const forSignIn = `Signing in with the browser lets \`gh\`, and every agent that uses it, read and change all your private repos. ${lessAccess}`;
@@ -6000,7 +6291,7 @@ const needsOfGitHub = Effect.fn(function* (why: string) {
     return { gh: [], "sign-in": [fix, forSignIn] } as Needs;
   }
   if (error !== "") return {} as Needs;
-  const scopes = /^x-oauth-scopes:(.*)$/im.exec(out.split(/\r?\n\r?\n/)[0]!)?.[1]?.split(",").map((one) => one.trim());
+  const scopes = /^x-oauth-scopes:(.*)$/im.exec(head)?.[1]?.split(",").map((one) => one.trim());
   // Some tokens don't say what they are for.
   const seesPrivate =
     scopes?.includes("repo") ??
@@ -6459,7 +6750,7 @@ const noReview = workflow(
       const told = yield* step.try(
         "answer the comment",
         { returns: Schema.Boolean, retry: { times: 2 } },
-        Effect.gen(function* () {
+        inTurn(1, "waits", Effect.gen(function* () {
           if (pr === undefined) return false;
           const now = yield* prNow(pr);
           if (!postsOn(now.permission, now.repo)) return false;
@@ -6469,7 +6760,7 @@ const noReview = workflow(
           // Wherever that PR is by now.
           yield* commentOn({ id: pr, repo: now.repo, number }, `${labeled("")}This PR gets no review. ${why}`, run.id);
           return true;
-        }),
+        })),
       );
       if (told.outcome !== "failed" && told.value) return yield* skip("Told.");
     }
@@ -6901,16 +7192,19 @@ const look = Effect.fn(function* (runId: string) {
 
 /**
  * T3 Code starts this once a minute, so each run looks several times. It stops when another look, as long as the last
- * one, wouldn't be over before the next run. The first run looks once, to say soon after whether all is set up.
+ * one, wouldn't be over before the next run. The first run looks once, to say soon after whether all is set up. It doesn't
+ * look while GitHub blocks the account, or while the reviews need what is left of its limits.
  */
 const keepLooking = Effect.fn(function* (runId: string) {
   const every = Number(process.env.T3RABBIT_LOOK_EVERY_MS ?? SETTINGS.checkEverySeconds * 1000);
   const end = Date.now() + (Option.isNone(yield* turnedOn.get) ? 0 : 58_000);
   for (let started = 0; ; ) {
+    if ((yield* isBusy) || Date.now() < nextLook) return started;
     const began = Date.now();
     started += yield* look(runId);
+    nextLook = began + (yield* untilNext(began));
     const now = Date.now();
-    const next = Math.max(began + every, now);
+    const next = Math.max(began + every, nextLook, now);
     if (next + (now - began) > end) return started;
     yield* Effect.sleep(next - now);
   }
@@ -6930,6 +7224,8 @@ const watch = workflow(
       Effect.gen(function* () {
         // The next look tries again.
         yield* Effect.ignore(wakeLost(run.id));
+        // All that follows asks GitHub too.
+        if (looked.outcome !== "failed" && (yield* isBusy)) return;
         yield* reportTrouble(
           "setting",
           '"*" does nothing in a `full` list of `alsoReview`, so T3Rabbit ignores it.',
@@ -7255,6 +7551,7 @@ const CHECKS: Readonly<Record<keyof Settings, Check>> = {
   postOnTeamRepos: repos,
   postOnOtherRepos: repos,
   checkEverySeconds: must("a number above 0, without quotes", (value) => typeof value === "number" && value > 0),
+  computers: must("a whole number from 1 to 5, without quotes", (value) => wholeFrom(1)(value) && (value as number) <= 5),
   reviewsAtOnce: must("a whole number from 1 up, or Infinity for no limit, without quotes", wholeFrom(1)),
   reviewers: byRepo('"*": { from: ["astra", "opus"] }', { use, from: models }, ["from"]),
   securityReviewers: byRepo('"*": { from: ["neon", "opus"] }', { use, from: models, always: must("true or false, without quotes", (value) => typeof value === "boolean") }, ["from"]),

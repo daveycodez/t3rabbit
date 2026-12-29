@@ -26,4 +26,7 @@ export default t3rabbit({
   // reviewsAtOnce: 2,
   // readOnlyADay: 5,
   // checkEverySeconds: 30,
+
+  // On how many computers T3Rabbit runs with your GitHub account. Each gets its share of GitHub's limits.
+  // computers: 3,
 });
