@@ -3045,7 +3045,7 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
       return link === undefined ? [] : [{ url, link }];
     });
     const owner = links.length === 0 ? null : ownerOf(thread);
-    return owner === null ? [] : links.map(({ url, link }) => ({ ...owner, url, isStacked: link.source === "stack" }));
+    return owner === null ? [] : links.map(({ url, link }) => ({ ...owner, url, created: link.source === "created", isStacked: link.source === "stack" }));
   });
   const asked = new Map(askers.map((threadId) => {
     const thread = find({ environmentId: home, threadId });
@@ -3088,13 +3088,13 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
     nowWith,
     isAway,
     /**
-     * The thread that was active last of those that have the PR. One that only has it because it is stacked with its own
-     * comes after those, and then the one that had it before: its helper may be gone by now, and its link with it.
+     * Prefer the thread that opened the PR. Watching it can give another thread a direct link too.
+     * Among equal links the most recently active wins. A stack alone still comes after the previous owner.
      */
     whoHas: (url: string, before: Author | undefined): Author | null => {
       const [best] = found
         .filter((one) => one.url === url)
-        .sort((a, b) => Number(a.isStacked) - Number(b.isStacked) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+        .sort((a, b) => Number(b.created) - Number(a.created) || Number(a.isStacked) - Number(b.isStacked) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
       return (best?.isStacked === false ? best.author : undefined) ?? nowWith(before) ?? best?.author ?? null;
     },
     /** Who hears what a thread asked for: itself wherever it moved, or the one that handed it the work. Null if it is archived or gone. */

@@ -664,7 +664,7 @@ const watching = Effect.fn(function* (mode?: "checks" | "merged") {
   empty.close(); db.close();
 });
 const newWatch = (startedAt: string) => ({ startedAt, headSha: null, failedChecks: [], passed: true, passedChecks: ["CI"], conflicting: false, remarksThrough: startedAt, remarkIds: [], wakes: 0 });
-const currentWatch = () => JSON.parse(sql("SELECT payload_json AS t FROM orchestration_v2_projection_threads")[0].t).pullRequests[0]?.watch;
+const currentWatch = () => JSON.parse(sql("SELECT payload_json AS t FROM orchestration_v2_projection_threads WHERE thread_id = 'T-author'")[0].t).pullRequests[0]?.watch;
 const watches = () => read().watches ?? [];
 /** Changing a watch keeps its start and the news it gave already. */
 const applyWatch = (command: any) => {
@@ -672,7 +672,7 @@ const applyWatch = (command: any) => {
   if (eq("command", [type, threadId, host, repository, number, watching, link], ["thread.pull-request.watch", "T-author", "github.com", "me/app", 7, true, undefined]).length) throw new Error(JSON.stringify(command));
   const db = new DatabaseSync(process.env.STEPS_DB!, { timeout: 3000 }), now = new Date(Date.now()).toISOString(), was = currentWatch();
   const watch = { ...(was ? { ...was, requestedAt: now } : newWatch(now)), until: until === "merged" ? until : undefined };
-  db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pullRequests[0].watch', json(?))").run(JSON.stringify(watch));
+  db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pullRequests[0].watch', json(?)) WHERE thread_id = 'T-author'").run(JSON.stringify(watch));
   put(db, "orchestration_command_receipts", { command_id: commandId, aggregate_id: threadId, aggregate_kind: "thread", command_type: type, status: "accepted", accepted_at: now });
   db.close(); edit((s) => (s.watches ??= []).push(until));
 };
@@ -1784,6 +1784,24 @@ const scenarios: any[] = [
     return [...eq("soon", soon, 0), ...eq("then", opened().length, 1)];
   })),
   test("a thread that is linked while the review runs gets the message", { threads: [] }, () => ({ review: () => { edit((s) => { s.threads = [thread()]; }); return rev2([]); } }), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); const back = later(61_000); yield* go(w, wf); back(); return eq("turns", turns(w), ["review", "tell@T-author"]); })),
+  ...[false, true].map((first) => test(`PR creator: a more active thread watches both PRs and is listed ${first ? "first" : "last"}`, {}, () => ({
+    review: [rev2([A]), rev2([])], tell: [() => { reply(0, "No"); return { reply: "" }; }, FIXES], replies: STILL,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching();
+    const links = [url, url8].map((url, i) => ({ url, number: 7 + i, host: "github.com", repository: "me/app", source: "agent", linkedAt: ago(1), snapshot: null, stack: null, watch: { ...newWatch(ago(1)), until: "merged" } }));
+    const observer = thread({ threadId: "T-watching", updatedAt: ago(0), pullRequests: links.map(({ url, source }) => ({ url, source, watching: true })) });
+    const authors = [thread({ pullRequests: [{ url, source: "created" }] }), thread({ threadId: "T-eight", pullRequests: [{ url: url8, source: "created", watching: true }] })];
+    const db = new DatabaseSync(process.env.STEPS_DB!);
+    putThread(db, "T-watching", 0, { pullRequests: links }); putThread(db, "T-eight", 1, { pullRequests: [{ ...links[1], source: "created" }] }); db.close();
+    edit((s) => { s.threads = first ? [observer, ...authors] : [...authors, observer]; });
+    yield* pushes(w, wf); yield* go(w, wf, 2); opensPr(8); yield* go(w, wf); push(); yield* go(w, wf);
+    const told = () => said2(w, "tell").map((t: any) => t.thread);
+    const messages = told(), starts = w.starts.map((t: any) => t.thread), fixes = fixers(w);
+    edit((s) => { s.threads.find((t: any) => t.threadId === "T-author").pullRequests = []; }); push(); yield* go(w, wf);
+    return [...eq("starts", starts, ["T-author", "T-eight", "T-author"]), ...eq("finding and follow-up", fixes, ["T-author", "T-author"]),
+      ...eq("messages", messages, ["T-author", "T-author", "T-eight", "T-author"]), ...eq("after unlink", [w.starts.at(-1)?.thread, told().at(-1)], ["T-watching", "T-watching"]),
+      ...eq("only the first creator needed a watch", watches(), ["merged", "checks", "merged", "checks"])];
+  }))),
   test("two threads have it: the one that was active last", { threads: [thread(), thread({ threadId: "T-last", updatedAt: "2026-06-01T00:00:00Z" })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); return eq("turns", turns(w), ["review", "tell@T-last"]); })),
   test("one only has it by its stack: the other one, however old", { threads: [thread(), thread({ threadId: "T-stack", updatedAt: "2026-06-01T00:00:00Z", pullRequests: [{ url, source: "stack" }] })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); return eq("turns", turns(w), ["review", "tell@T-author"]); })),
   test("a helper has it: its thread", { threads: [thread({ threadId: "T-boss", pullRequests: [], model: "gpt-6.3-astra" }), thread({ threadId: "T-help", relationshipToParent: "subagent", parentThreadId: "T-boss" })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); return [...eq("turns", turns(w), ["review", "tell@T-boss"]), ...eq("model", w.turns[0].model.model, "claude-opus-5-6")]; })),
