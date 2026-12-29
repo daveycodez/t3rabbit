@@ -71,8 +71,10 @@ if (a.join(" ") === "api user") {
   const q = v.query ?? ""; if (s.down) die("could not connect"); if (s.locked) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("on IssueComment {") ? "one comment" : q.includes("issueComments") ? "own comments" : q.includes("user-review-requested") ? "requests" : q.includes("{ state url number") ? "one pr" : q.includes("thread: node(") ? "thread" : q.includes("unfinished:") ? "own review" : q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("before: $before") ? "older" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
   const at = s.failOn?.findIndex((f) => q.includes(f.on) && --f.left < 0) ?? -1; let after = false;
+  const resource = s.failOn?.[at]?.resource;
+  const fail = () => { if (resource) refuse("Resource limits for this query exceeded", "RESOURCE_LIMITS_EXCEEDED"); die("HTTP 502"); };
   // One with `sets` or `pr` doesn't fail: something else changes while GitHub answers.
-  if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (f.sets || f.pr) { Object.assign(s, f.sets); Object.assign(s.prs[0], f.pr); save(); } else { if (!f.after) { save(); die("HTTP 502"); } after = true; } } else if (s.failOn) save();
+  if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (f.sets || f.pr) { Object.assign(s, f.sets); Object.assign(s.prs[0], f.pr); save(); } else { if (!f.after) { save(); fail(); } after = true; } } else if (s.failOn) save();
   const its = q.includes("state headRefOid baseRefName") ? prNow() : {}, mine = s.prs.find((p) => idOf(p) === v.id);
   const byThread = (t) => s.prs.find((p) => p.threads?.some((x) => x.id === t));
   // A PR is the user's own unless it says who opened it with `by`: null is a deleted account, and one with [bot] is a bot.
@@ -126,6 +128,8 @@ if (a.join(" ") === "api user") {
   } else if (q.includes("reviewThreads(")) {
     const from = v.after ? +v.after : 0, to = from + (s.page ?? 3), all = mine.threads ?? [];
     say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}` }, reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) }, reviewThreads: { pageInfo: { hasNextPage: to < all.length, endCursor: String(to) }, nodes: all.slice(from, to).map((t) => ({ id: t.id, isResolved: t.resolved, viewerCanResolve: isMine(mine) || ["ADMIN", "MAINTAIN", "WRITE"].includes(mine.perm ?? "ADMIN"), path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map((c, i) => ({ id: `C ${t.id} ${i}`, ...written(c) })) } })) } } });
+  } else if (q.includes("reviews(last: 100)")) {
+    say({ node: { reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) } } });
   } else if (q.includes("addPullRequestReview(")) {
     // It also answers so to what it takes for spam.
     if (s.unclear !== undefined) { s.unclear++; save(); answer(JSON.stringify({ message: "Validation Failed", errors: [{ resource: "PullRequestReview", code: "custom", message: "has a first line that was refused" }] }), { status: "422 Unprocessable Entity" }); die("gh: Validation Failed (HTTP 422)"); }
@@ -134,12 +138,12 @@ if (a.join(" ") === "api user") {
     if (v.threads.some((t) => s.noLines || !has(p, t.path, t.line) || (t.startLine !== undefined && (t.startLine >= t.line || !has(p, t.path, t.startLine))))) refuse("Line could not be resolved");
     const r = id("PRR"); (p.reviews ??= []).push({ id: r, state: "COMMENTED", body: v.body, url: `${p.url}#${r}`, commit: v.commit, createdAt: now() });
     for (const { body, ...at } of v.threads) { const t = id("T"); (p.threads ??= []).push({ id: t, ...at, resolved: false, comments: [{ body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); }
-    save(); if (s.thenFull) fill(10, { posts: 100 }); say({ addPullRequestReview: { pullRequestReview: { url: p.reviews.at(-1).url, comments: { nodes: v.threads.map((t, i) => ({ id: `C ${p.threads.at(i - v.threads.length).id} 0`, body: t.body })) } } } });
+    save(); if (s.thenFull) fill(10, { posts: 100 }); if (!after) say({ addPullRequestReview: { pullRequestReview: { url: p.reviews.at(-1).url, comments: { nodes: v.threads.map((t, i) => ({ id: `C ${p.threads.at(i - v.threads.length).id} 0`, body: t.body })) } } } });
   } else if (q.includes("addPullRequestReviewThreadReply(")) {
     const p = byThread(v.thread), state = p.reviews?.some((r) => r.state === "PENDING") ? "PENDING" : "SUBMITTED"; p.threads.find((t) => t.id === v.thread).comments.push({ body: v.body, url: `${p.url}#r`, createdAt: now(), state, by: "me" }); if (state === "SUBMITTED") (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); say({ addPullRequestReviewThreadReply: { comment: { id: "x", state } } });
   } else if (q.includes("resolveReviewThread(")) { const its = byThread(v.thread); if (!isMine(its) && ["READ", "TRIAGE"].includes(its.perm)) die("Resource not accessible"); byThread(v.thread).threads.find((t) => t.id === v.thread).resolved = true; save(); say({ resolveReviewThread: { thread: { id: v.thread } } });
   } else die("unexpected query " + q);
-  if (after) die("HTTP 502");
+  if (after) fail();
 } else if (a[0] === "api" && a[1].includes("/activity?")) {
   // Who pushed, the last push first and two to a page. Unless a PR says so with `activity`, whoever opened it made its branch as it is.
   const at = new URL(a[1], "https://api.github.com/"), repo = at.pathname.replace(/^\/repos\/|\/activity$/g, ""), p = s.prs.find((p) => (p.fork ?? p.repo) === repo && `refs/heads/${head(p).headRefName}` === at.searchParams.get("ref"));

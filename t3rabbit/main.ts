@@ -2272,6 +2272,7 @@ const Posted = Schema.Struct({ url: Schema.String, gone: Schema.String, loose: S
  * fails with `OwnReview`.
  */
 const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
+  const reviews = "reviews(last: 100) { nodes { url body state lastEditedAt author { ... on User { id } } } }";
   const threads: Array<any> = [];
   let found: any;
   // A review can have more than 100 comments by itself.
@@ -2281,7 +2282,7 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
         viewer { id }
         node(id: $id) { ... on PullRequest {
           baseRepository { id }
-          reviews(last: 100) { nodes { url body state lastEditedAt author { ... on User { id } } } }
+          ${reviews}
           drafts: reviews(last: 1, states: PENDING) { nodes { id } }
           reviewThreads(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { comments(first: 1) { nodes { body lastEditedAt author { ... on User { id } } } } } }
         } }
@@ -2363,22 +2364,38 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   /** Posts a review with some of them. All that it takes has its note, so this goes on from there if it is cut off. */
   const post = Effect.fn(function* (some: typeof onLines, isLast = true) {
     if (gone !== "") return { url: "", gone, loose: [] };
+    const nths = loose.map(({ nth }) => nth);
+    const tag = isLast ? reviewNote(nths) : mark(`${runId}#${some.map(({ nth }) => nth).join(",")}`, "part", computer);
     const body = isLast
-      ? `${cutTo([says, ...loose.map((one) => one.says)].join("\n\n"), COMMENT_ROOM)}${reviewNote(loose.map(({ nth }) => nth))}`
-      : `${SIGNATURE.exec(says)?.[0] ?? ""}Some of the findings. The others follow.${mark(`${runId}#${some.map(({ nth }) => nth).join(",")}`, "part", computer)}`;
-    const did = yield* postIf(pr, graphql(
+      ? cutTo([says, ...loose.map((one) => one.says)].join("\n\n"), COMMENT_ROOM)
+      : `${SIGNATURE.exec(says)?.[0] ?? ""}Some of the findings. The others follow.`;
+    const submit = graphql(
       `mutation($pr: ID!, $commit: GitObjectID!, $body: String!, $threads: [DraftPullRequestReviewThread!]) {
         addPullRequestReview(input: { pullRequestId: $pr, commitOID: $commit, event: COMMENT, body: $body, threads: $threads }) {
-          pullRequestReview { url comments(first: 100) { nodes { id body } } }
+          pullRequestReview { url comments(first: ${Math.max(1, some.length)}) { nodes { id body } } }
         }
       }`,
-      { pr: pr.id, commit: pr.sha, body, threads: some.map(({ thread }) => thread) },
+      { pr: pr.id, commit: pr.sha, body: body + tag, threads: some.map(({ thread }) => thread) },
       own,
-    ), postsIn(some.length));
+    );
+    const did = yield* Effect.catch(postIf(pr, submit, postsIn(some.length)), Effect.succeed);
+    if (did instanceof Error) {
+      if (!did.message.includes("Resource limits for this query exceeded")) return yield* Effect.fail(did);
+      // GitHub can take the review and fail to return its comments. Check outside postIf so a wait here never repeats the post.
+      const { node } = yield* graphql(
+        `query($id: ID!) { node(id: $id) { ... on PullRequest { ${reviews} } } }`,
+        { id: pr.id },
+      );
+      const found = node?.reviews.nodes.find((one: any) =>
+        one.author?.id === viewer.id && one.lastEditedAt === null && one.state === "COMMENTED" && one.body.trimEnd().endsWith(tag),
+      );
+      if (!found) return yield* Effect.fail(did);
+      return { url: found.url as string, gone: "", loose: nths };
+    }
     if (did.gone !== "") return { url: "", gone: (gone = did.gone), loose: [] };
     const { url, comments } = did.its.addPullRequestReview.pullRequestReview;
     yield* keep(comments.nodes);
-    return { url: url as string, gone: "", loose: loose.map(({ nth }) => nth) };
+    return { url: url as string, gone: "", loose: nths };
   });
   // One review can't be more posts than fit in a minute.
   for (const most = postsAMinute() - postsIn(0); onLines.length > most; ) {
