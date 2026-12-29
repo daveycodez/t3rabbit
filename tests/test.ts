@@ -238,7 +238,14 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   }); });
   // The app's own connection, which refuses the sign-in for the tools.
   const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed && !read().appDrops });
-  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); if (m.tag === "projects.ensureScratch" && read().homeHangs) return void socket.on("close", () => edit((s) => { s.homeClosed = true; })); if (m.tag === "projects.ensureScratch") return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: makeHome() })); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
+  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]);
+    if (m.tag === V2.ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
+      const command = Schema.decodeUnknownSync(V2.OrchestrationV2Command)(m.payload);
+      if (!read().refuseWatch) applyWatch(command);
+      if (read().dropReply) return socket.close();
+      return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().refuseWatch ? { _tag: "Failure" } : { _tag: "Success" } }));
+    }
+    if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); if (m.tag === "projects.ensureScratch" && read().homeHangs) return void socket.on("close", () => edit((s) => { s.homeClosed = true; })); if (m.tag === "projects.ensureScratch") return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: makeHome() })); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
   return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); } };
@@ -646,7 +653,71 @@ const FOUND_A = { claude: { points: [A] }, codex: { points: [A] } };
 const fixers = (w: any) => said2(w, "tell").filter((t: any) => t.prompt.includes(FIX)).map((t: any) => t.thread);
 const FOREIGN = { ...THEIRS, pr: { by: "octocat", perm: "READ", private: false }, threads: [ASKER], reads: FOUND_A };
 
+/** Give the test engine the two tables the app uses for a PR watch, as T3 Code makes them. */
+const watching = Effect.fn(function* (mode?: "checks" | "merged") {
+  const empty = new DatabaseSync(yield* Effect.promise(emptyDatabase), { readOnly: true }), db = new DatabaseSync(process.env.STEPS_DB!);
+  for (const { sql } of empty.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_threads','orchestration_command_receipts')").all()) db.exec(String(sql));
+  const link = { host: "github.com", repository: "me/app", number: 7, url, linkedAt: ago(2), source: "created", snapshot: null, stack: null };
+  putThread(db, "T-author", 1, { pullRequests: [{ ...link, ...(mode && { watch: { ...newWatch(ago(1)), ...(mode === "merged" && { until: mode }) } }) }] });
+  empty.close(); db.close();
+});
+const newWatch = (startedAt: string) => ({ startedAt, headSha: null, failedChecks: [], passed: true, passedChecks: ["CI"], conflicting: false, remarksThrough: startedAt, remarkIds: [], wakes: 0 });
+const currentWatch = () => JSON.parse(sql("SELECT payload_json AS t FROM orchestration_v2_projection_threads")[0].t).pullRequests[0]?.watch;
+const watches = () => read().watches ?? [];
+/** Changing a watch keeps its start and the news it gave already. */
+const applyWatch = (command: any) => {
+  const { type, commandId, threadId, host, repository, number, until, watching, link } = command;
+  if (eq("command", [type, threadId, host, repository, number, watching, link], ["thread.pull-request.watch", "T-author", "github.com", "me/app", 7, true, undefined]).length) throw new Error(JSON.stringify(command));
+  const db = new DatabaseSync(process.env.STEPS_DB!, { timeout: 3000 }), now = new Date(Date.now()).toISOString(), was = currentWatch();
+  const watch = { ...(was ? { ...was, requestedAt: now } : newWatch(now)), until: until === "merged" ? until : undefined };
+  db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pullRequests[0].watch', json(?))").run(JSON.stringify(watch));
+  put(db, "orchestration_command_receipts", { command_id: commandId, aggregate_id: threadId, aggregate_kind: "thread", command_type: type, status: "accepted", accepted_at: now });
+  db.close(); edit((s) => (s.watches ??= []).push(until));
+};
+
 const scenarios: any[] = [
+  // ---- The author's PR watch
+  test("PR watch: no GitHub checks, a security review, a finding and an accepted reply", { pr: { perm: "READ" }, hold: true }, () => ({
+    review: rev2([], { needsSecurityReview: true }), security: { output: { points: [B] }, held: () => read().hold }, tell: { reply: "Not needed", held: () => read().fixing }, replies: OK,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "security").length > 0); const during = watches();
+    edit((s) => { s.hold = false; s.fixing = true; }); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w).length > 0); yield* tick2(w, wf); const fixing = watches();
+    edit((s) => { s.fixing = false; }); yield* until(over); yield* go(w, wf);
+    return [...eq("during", [during, fixing], [["merged"], ["merged"]]), ...eq("watches", watches(), ["merged", "checks"]), ...eq("turns", turns(w), ["review", "security", "tell@T-author", "replies"]), ...has("finding", said(w)[0] ?? "", "Bad word")];
+  })),
+  test("PR watch: checks have passed, and a newer push waits for the first review", { hold: true }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching("checks"); const before = currentWatch(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1);
+    push(); yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
+    return [...eq("watches", watches(), ["merged", "checks"]), ...eq("reviewed", said(w, "review").length, 2), ...eq("delivered", said(w).length, 1), ...eq("kept", [currentWatch().startedAt, currentWatch().passedChecks], [before.startedAt, ["CI"]])];
+  })),
+  ...["before", "during", "at the end of"].map((when) => test(`PR watch: a request to watch until merge ${when} the review`, { hold: true, pr: { perm: "READ" } }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(when === "before" ? "merged" : undefined); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length > 0);
+    const renew = () => sql("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pullRequests[0].watch.requestedAt', '2099-01-01T00:00:00.000Z')");
+    if (when === "during") renew();
+    edit((s) => { s.hold = false; }); yield* until(over);
+    if (when === "at the end of") {
+      yield* tick2(w, wf); yield* until(over);
+      const hold = path.join(F, "hold-sign-in"); fs.writeFileSync(hold, ""); const look = yield* Effect.forkChild(tick2(w, wf));
+      yield* until(() => fs.readFileSync(path.join(F, "auth.log"), "utf8").split("t3rabbit watch").length === 3); renew(); fs.rmSync(hold); yield* Fiber.join(look);
+    }
+    yield* go(w, wf);
+    return [...eq("requests", watches(), when === "before" ? [] : ["merged"]), ...eq("still watched", currentWatch()?.until, "merged"), ...eq("turns", turns(w), ["review", "tell@T-author"])];
+  }))),
+  test("PR watch: a refusal leaves the usual messages and review", { refuseWatch: true, pr: { perm: "READ" } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(); yield* pushes(w, wf); return [...eq("notice", news(w).length, 1), ...eq("result", said(w).length, 1), ...eq("left", stored("t3rabbit/watch/"), [])];
+  })),
+  ...["cancelled", "stopped", "unlinked", "closed", "checks requested"].map((how) => test(`PR watch: ${how} during review`, { hold: true }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1);
+    const change = (to: string) => sql(`UPDATE orchestration_v2_projection_threads SET payload_json = ${to}`);
+    if (how === "stopped") change("json_remove(json_set(payload_json, '$.pullRequests[0].endedWatch', json_set(json_extract(payload_json, '$.pullRequests[0].watch'), '$.stoppedAt', '2026-01-01T00:00:00.000Z')), '$.pullRequests[0].watch')");
+    if (how === "unlinked") change("json_remove(payload_json, '$.pullRequests[0]')");
+    if (how === "checks requested") change("json_remove(payload_json, '$.pullRequests[0].watch.until')");
+    if (how === "cancelled") yield* wf.cancel(runsOf()[0].id);
+    if (how === "closed") edit((s) => { s.prs[0].state = "CLOSED"; });
+    edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
+    if (how === "stopped") { push(); yield* go(w, wf); }
+    return [...eq("watches", watches(), how === "cancelled" || how === "closed" ? ["merged", "checks"] : ["merged"]), ...eq("left", stored("t3rabbit/watch/"), [])];
+  }))),
   // ---- Someone asks for a review
   test("an agent asks for a review of a PR in a repo on no list: once the user allows it, its thread gets the result, and GitHub nothing", FOREIGN, () => ({ tell: { reply: "ok" } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); const before = hub(), said1 = yield* asksFor(w, wf, `${url}/files?w=1#x`, "T-asks"); yield* go(w, wf); const early = turns(w); yield* allow(w, wf); yield* go(w, wf); const once = turns(w); push(); const back = later(20 * 60_000); yield* go(w, wf); back(); const [p = ""] = said(w);
@@ -1367,8 +1438,8 @@ const scenarios: any[] = [
     return eq("comment", comments(), [{ at: "a.txt:1", says: "**Minor: T**\n\nWrong value", resolved: true, replies: ["No", "Dropped: ok"] }]);
   })))),
   (() => { let agent: any; return { name: "the computer crashes during a review: it goes on, and posts once", agent: (t: any) => (agent ??= by({ review: () => ({ ...rev2([A]), held: () => read().hold }), tell: FIXES }))(t), check: (w: any) => Effect.gen(function* () {
-    agent = undefined; reset({ hold: true }); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1); return []; }));
-    return yield* w.server(Effect.fn(function* (wf: any) { edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf); return [...eq("reviews", posted().length, 1), ...eq("comments", comments().length, 1), ...eq("turns", turns(w), ["review", "tell@T-author"])]; }));
+    agent = undefined; reset({ hold: true, dropReply: true }); yield* w.server(Effect.fn(function* (wf: any) { yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1); return []; }));
+    return yield* w.server(Effect.fn(function* (wf: any) { edit((s) => { s.hold = s.dropReply = false; }); yield* until(over); yield* go(w, wf); return [...eq("watches", watches(), ["merged", "checks"]), ...eq("reviews", posted().length, 1), ...eq("comments", comments().length, 1), ...eq("turns", turns(w), ["review", "tell@T-author"])]; }));
   }) }; })(),
   (() => { let agent: any; return { name: "the computer is off when something is pushed", agent: (t: any) => (agent ??= by({ review: rev2([]) }))(t), check: (w: any) => Effect.gen(function* () {
     agent = undefined; reset(); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); return []; })); push(); push();

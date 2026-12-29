@@ -6896,8 +6896,98 @@ const seeChanges = Effect.fn(function* (prs: ReadonlyArray<Pr>) {
   return busy;
 });
 
+// Only the one watcher changes PR watches. A review can end while a newer push, or the answer to a finding, waits.
+const WATCHES = "t3rabbit/watch/";
+const Watched = Schema.Struct({ id: Schema.String, threadId: Schema.String, url: Schema.String, command: Schema.String });
+type Watched = typeof Watched.Type;
+
+/** The tools don't say who last asked for a watch. Even asking for the same one again changes requestedAt. */
+const watchLink = Effect.fn(function* ({ threadId, url, command }: Watched) {
+  const [row] = yield* rowsOf(
+    `SELECT p.value AS link, c.accepted_at AS accepted
+     FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') p
+     LEFT JOIN orchestration_command_receipts c ON c.command_id = $command AND c.aggregate_id = t.thread_id
+       AND c.aggregate_kind = 'thread' AND c.command_type = 'thread.pull-request.watch' AND c.status = 'accepted'
+     WHERE t.thread_id = $threadId AND t.deleted_at IS NULL AND json_type(t.payload_json, '$.archivedAt') = 'null'
+       AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+       AND json_extract(t.payload_json, '$.delegatedFrom') IS NULL AND json_extract(t.payload_json, '$.handoff') IS NULL
+       AND json_extract(p.value, '$.source') IN ('manual','created','agent')
+       AND json_extract(p.value, '$.url') = $url COLLATE NOCASE`,
+    { threadId, url, command },
+  );
+  if (!row) return null;
+  const { host, repository, number, linkedAt, snapshot, watch, endedWatch } = JSON.parse(row.link);
+  if (host !== "github.com" || pageOf({ repo: repository, number }).toLowerCase() !== url.toLowerCase()) return null;
+  if (typeof linkedAt !== "string" || (snapshot !== null && snapshot?.state !== "open")) return null;
+  if (watch !== undefined && (typeof watch?.startedAt !== "string" || ![undefined, "merged"].includes(watch.until))) return null;
+  if (endedWatch !== undefined && (typeof endedWatch?.startedAt !== "string" || endedWatch.stoppedAt)) return null;
+  const requested = watch?.requestedAt ?? watch?.startedAt;
+  const merged = watch?.until === "merged";
+  return {
+    target: { threadId, host, repository, number },
+    linkedAt, requested, ended: endedWatch?.startedAt ?? null,
+    merged, ours: merged && requested === row.accepted,
+  };
+});
+
+/** Check again after signing in. Without a link in the command T3 Code can't put back a PR that was unlinked. */
+const setReviewWatch = Effect.fn(function* (runId: string, item: Watched, before: NonNullable<Effect.Success<ReturnType<typeof watchLink>>>, until: "merged" | "checks") {
+  const origin = yield* surelyOwnOrigin(runId, "t3rabbit-watch");
+  yield* Effect.acquireUseRelease(
+    signIn("1m", ["--scope", "orchestration:operate", "--label", "t3rabbit watch"]),
+    Effect.fn(function* ({ token }) {
+      if ((yield* surelyOwnOrigin(runId, "t3rabbit-watch")) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed."));
+      const link = yield* watchLink(item);
+      if (!link || link.linkedAt !== before.linkedAt || link.ended !== before.ended || link.requested !== before.requested) return;
+      if (until === "merged" ? link.merged : !link.ours) return;
+      yield* askApp(origin, token, "orchestration.dispatchCommand", {
+        type: "thread.pull-request.watch", ...link.target, watching: true, until, expectedEndedWatch: link.ended,
+        commandId: until === "merged" ? item.command : `${item.command}:checks`,
+      });
+    }),
+    ({ sessionId }) => signOut(sessionId),
+  );
+});
+
+const watchAuthor = Effect.fn(function* (runId: string, item: Watched) {
+  const link = yield* watchLink(item);
+  if (!link) return false;
+  if (link.merged) return true;
+  // A later choice of checks or a stop stands through the rest of this review, including its replies.
+  const entry = store.entry(`${WATCHES}${item.id}/${item.threadId}`, Watched);
+  if (Option.isSome(yield* entry.get)) return false;
+  // Remember it first, even if T3 Code restarts or the answer never comes.
+  yield* entry.set(item);
+  yield* Effect.ignore(setReviewWatch(runId, item, link, "merged"));
+  return (yield* watchLink(item))?.merged === true;
+});
+
+/** Wait for a look that began after both the review and its fixes ended, so a push by either gets its turn first. */
+const releaseWatches = Effect.fn(function* (runId: string, since: number, pending: ReadonlySet<string>) {
+  for (const { key, value } of yield* store.entries(WATCHES, Watched)) {
+    const { id, threadId, url } = value;
+    const state = Option.getOrUndefined(yield* stateOf(id).get);
+    if (state?.url === url && state.closed === undefined && state.author?.threadId === threadId && state.author.environment === undefined) {
+      if (pending.has(id) || state.unread || state.next) continue;
+      const left = Option.getOrUndefined(yield* untoldOf(id).get);
+      if (left?.finds && !left.isReport && !left.refused && since - left.since < GIVE_UP) continue;
+      const keyPrefix = `${id}@`;
+      const reviews = yield* runs({ workflow: review, keyPrefix, limit: 1 });
+      if (state.owed && reviews[0]?.status !== "paused") continue;
+      const messages = yield* runs({ workflow: MESSAGE, keyPrefix });
+      if ([...reviews, ...messages.filter((one) => !NEWS.test(one.key) && !threadIn(one.key))].some((one) =>
+        one.endedAt === null ? one.status !== "paused" : Date.parse(one.endedAt) >= since)) continue;
+    }
+    yield* Effect.ignoreCause(Effect.timeout(Effect.gen(function* () {
+      const link = yield* watchLink(value);
+      if (link?.ours) yield* setReviewWatch(runId, value, link, "checks");
+      yield* store.entry(key, Watched).delete;
+    }), "10 seconds"));
+  }
+});
+
 /** Looks at GitHub once: starts the reviews that are due, and sends what earlier ones left for their threads. */
-const look = Effect.fn(function* (runId: string) {
+const look = Effect.fn(function* (runId: string, pending: Set<string>) {
   const { prs, repos, asking, unseen } = yield* openPrs();
   const now = Date.now();
   yield* noteRepos(prs.filter(({ isOn }) => isOn).map(({ pr }) => pr), now);
@@ -6914,6 +7004,15 @@ const look = Effect.fn(function* (runId: string) {
 
   const states = new Map((yield* store.entries(PRS, State)).map(({ key, value }) => [key.slice(PRS.length), value]));
   const open = new Map(prs.map(({ pr }) => [pr.id, pr]));
+  /** Start first, so a failure to watch can't hold up the review. Only automatic reviews of the user's own PRs do this. */
+  const mine = new Set(prs.filter(({ opener }) => opener.isUser).map(({ pr }) => pr.id));
+  const startReview = Effect.fn(function* (pr: Reviewing & { author: Author | null; of: "push" | "replies" | "security"; shows: boolean }, key: string) {
+    const { runId: id } = yield* alone(pr.id, start(review, pr, { key, subject: pr.url }));
+    if (pr.isAsked || !mine.has(pr.id) || !pr.author || pr.author.environment !== undefined) return { id, watched: false };
+    const item = { id: pr.id, threadId: pr.author.threadId, url: pr.url, command: `t3rabbit:watch:${id}` };
+    const watched = yield* Effect.catchCause(Effect.timeout(watchAuthor(runId, item), "10 seconds"), () => Effect.succeed(false));
+    return { id, watched };
+  });
   /** The repo that each PR is in, as far as this look knows. One that isn't listed and has another name now has none here. */
   const repoNow = new Map(prs.map(({ pr }) => [pr.id, pr.repo]));
   for (const [id, state] of states) {
@@ -7113,17 +7212,20 @@ const look = Effect.fn(function* (runId: string) {
       if (Option.isNone(comments)) continue;
       const replies = comments.value.filter(hasReply).map(({ unread }) => unread!).sort();
       // It may still be writing the next one.
-      if (replies.length > 0 && now - Date.parse(replies.at(-1)!) < REPLY_WAIT) continue;
+      if (replies.length > 0 && now - Date.parse(replies.at(-1)!) < REPLY_WAIT) {
+        pending.add(pr.id);
+        continue;
+      }
       const isRead = pr.posts || state.latest === latest || (yield* lookForOthers(pr));
       if (replies.length > 0 || state.unread !== undefined) {
         const key = `${pr.id}@${pr.sha}${replies.length > 0 ? "#replies " : IN_THREAD}${replies.at(-1) ?? ""} ${state.unread ?? ""} ${state.again ?? ""}`;
-        yield* alone(pr.id, start(review, { ...pr, reviewer, checks: pr.checks && replies.length > 0, shows: pr.posts && replies.length > 0, author: state.author ?? null, of: "replies" }, { key, subject: pr.url }));
+        yield* startReview({ ...pr, reviewer, checks: pr.checks && replies.length > 0, shows: pr.posts && replies.length > 0, author: state.author ?? null, of: "replies" }, key);
         yield* noteStart({ ...pr, reviewer });
         started++;
         going++;
       } else if (owed !== undefined) {
         const key = `${pr.id}@${pr.sha}${ONLY_SECURITY}${owed.since}/${owed.tries} ${state.again ?? ""}`;
-        yield* alone(pr.id, start(review, { ...pr, reviewer, shows: pr.posts, author: state.author ?? null, of: "security" }, { key, subject: pr.url }));
+        yield* startReview({ ...pr, reviewer, shows: pr.posts, author: state.author ?? null, of: "security" }, key);
         yield* noteStart({ ...pr, reviewer });
         started++;
         going += seatsOf(key, pr.repo);
@@ -7149,10 +7251,10 @@ const look = Effect.fn(function* (runId: string) {
     // The one that made it may still have to be linked.
     if (!pr.isAsked && author === null && now - since < LINK_WAIT) continue;
     const key = pr.isAsked ? `${pr.id}@${pr.sha}${ASKED}${asks[0]!.id} ${states.get(pr.id)?.again ?? ""}` : `${pr.id}@${pr.sha}#${since}`;
-    const { runId: id } = yield* alone(pr.id, start(review, { ...pr, shows: pr.posts, author, of: "push" }, { key, subject: pr.url }));
+    const { id, watched } = yield* startReview({ ...pr, shows: pr.posts, author, of: "push" }, key);
     yield* noteStart(pr);
-    // Without a check, nothing else shows that one is going on.
-    if (!pr.isAsked && pr.by === undefined && !pr.checks && author !== null && !all.isOff(author)) {
+    // A watch shows that work goes on without starting another turn.
+    if (!watched && !pr.isAsked && pr.by === undefined && !pr.checks && author !== null && !all.isOff(author)) {
       const message = `${signed(null)}Started reviewing ${linkTo(pr)}.`;
       yield* start(
         tellThread,
@@ -7312,7 +7414,9 @@ const keepLooking = Effect.fn(function* (runId: string) {
     const began = Date.now();
     // If the clock was put back, the last look says nothing.
     if ((yield* isBusy) || (began >= lastLook.began && began < lastLook.began + lastLook.wait)) return started;
-    started = (started ?? 0) + (yield* Effect.ensuring(look(runId), Effect.ignore(noteLook(began))));
+    const pending = new Set<string>();
+    started = (started ?? 0) + (yield* Effect.ensuring(look(runId, pending), Effect.ignore(noteLook(began))));
+    yield* Effect.ignoreCause(releaseWatches(runId, began, pending));
     const now = Date.now();
     const next = Math.max(began + Math.max(every, lastLook.wait), now);
     if (next + (now - began) > end) return started;
@@ -7334,6 +7438,7 @@ const watch = workflow(
       Effect.gen(function* () {
         // The next look tries again.
         yield* Effect.ignore(wakeLost(run.id));
+        if (looked.outcome === "failed" || looked.value === null) yield* Effect.ignoreCause(releaseWatches(run.id, Date.now(), new Set()));
         // Another T3 Code on this computer can be the one that found out that a block is over.
         if (!(yield* Effect.orElseSucceed(counts((db) => blockIn(db) !== undefined), () => true))) yield* reportTrouble("blocked", "", []);
         // All that follows asks GitHub too, so it comes as often as a look does.

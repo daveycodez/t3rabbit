@@ -28,6 +28,7 @@ Answers to replies say "AI reply by" there. Where no model is named, it says "Au
 - **One comment shows how the PR stands:** It says what is still open, what needs your decision and how much is fixed. T3Rabbit posts it with the first review, also when nothing is found, and edits it from then on. The "T3Rabbit" check and the message to your agent have the same counts, in the same words.
 - **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you. The PR's comment, the check and the next message say "needs your decision" until you resolve the comment, or reply what you want.
 - **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
+- **Your thread stays in Working** through automatic reviews and fixes on your PR, even if checks have passed or there are none. For a thread linked directly to the PR on this computer, T3Rabbit temporarily watches until merge, then switches to watching checks. If you or your agent asked to watch until merge, that stays in place. You can still stop watching. T3Rabbit never merges the PR.
 - **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
 - **Any other PR:** It gets one review each time you [ask for it](#asking-for-a-review).
@@ -361,6 +362,8 @@ No test can get to the real GitHub: they have no sign-in and no way to go online
 Run the full suite locally before opening a PR. On PRs, GitHub checks syntax and whitespace without downloading T3 Code. The Tests workflow runs the full suite daily and on request against both T3 Code's latest release and its `main` branch.
 
 T3 Code has no way yet for a workflow to delete the threads it made, or to take back a message that still waits. For those two, T3Rabbit [uses parts of T3 Code](https://github.com/daveycodez/t3rabbit/issues/12) that can change with any update. If they aren't as it knows them, it leaves old threads and messages where they are, and that stops no review.
+
+To change a PR watch, T3Rabbit uses the app's connection. It reads the thread and the receipt of its own request to check that nobody asked for the watch again. If it can't tell, it leaves the watch alone and reviews go on.
 
 Reviews themselves use one such part: T3Rabbit reads T3 Code's settings the way its app does, to see which models are off and which is the default. If an update changes that, reviews wait until it works again, and T3 Code shows a warning. T3Rabbit has "No project" made in the same way. If that no longer works, T3 Code asks you to pick "No project" for a new thread, which makes it too.
 
