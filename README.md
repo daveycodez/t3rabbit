@@ -287,6 +287,8 @@ A level can follow a colon: `"neon:xhigh"`, or `"opus@antigravity:high"` with a 
 
 If you mistype a level after a colon, T3 Code shows a warning, and the model runs at `defaultEffort`, as some models have a colon in their name. T3 Code's default model runs as you set it there.
 
+Only when matching duplicate findings, T3Rabbit asks for `low` if the selected model offers it. Otherwise it keeps the usual level. The same applies to a replacement model.
+
 #### Security reviews
 
 `securityReviewers` works the same way. They go to other models than the normal review, if there are any. A security review looks for every security problem, however rare. It says how each could happen, who could be harmed, how badly and the smallest safe fix. A failure or a wrong setting alone doesn't make it a security problem.

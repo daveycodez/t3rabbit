@@ -2766,6 +2766,22 @@ const scenarios: any[] = [
   test("use: Infinity: all on the list review", { threads: [SONNET] }, () => { const all = meet(3); return { review: (t: any) => all(t, rev2([])) }; }, Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w).sort(), ["review 2: gemini-4-neon", "review 3: claude-opus-5-6", "review: gpt-6.3-astra"]), ...has("message", said(w)[0] ?? "", `${ASTRA}, ${NEON} and Claude Opus 5.6\n\n`)];
   }), listed('"astra", "neon", "opus", "neon@antigravity"', "Infinity")),
+  test("matching duplicates uses low on the security list and its replacement, without changing either review", { threads: [SONNET] }, () => ({
+    review: rev2([A]), security: { output: { points: [A] } }, same: (t: any) => t.model.instanceId === "antigravity" ? LIMIT : { output: { same: [["F1", "F2"]] } }, tell: FIXES,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf);
+    const options = ({ model }: any) => [model.instanceId, ...model.options.map(({ id, value }: any) => `${id} ${value}`)];
+    return [...eq("reviews", w.turns.filter((t: any) => t.model).map(options).sort(), [["antigravity", "thought_level xhigh"], ["codex", "reasoningEffort medium", "serviceTier default"]]),
+      ...eq("matching", w.asides.map(options), [["antigravity", "thought_level low"], ["claudeAgent", "effort low"]]), ...eq("comments", comments().length, 1)];
+  }), both(listed('"astra:medium"'), secures('"neon:xhigh", "opus:medium"', ", always: true"))),
+  test("matching duplicates leaves the default at high when it lacks low and preserves other options on its fallback", {
+    providers: [CODEX, { ...OPENCODE, models: [{ id: "omlx/qwen4-35b", options: [{ id: "variant", values: ["medium", "high"] }] }] }],
+    projects: [{ ...HOME_PROJECT, defaultModelSelection: { instanceId: "opencode", model: "omlx/qwen4-35b", options: [{ id: "variant", value: "high" }] } }, APP],
+    fallbackModel: { instanceId: "codex", model: "gpt-6.3-astra", options: [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "priority" }] },
+  }, () => ({ review: rev2([A]), security: { output: { points: [A] } }, same: (t: any) => t.model.instanceId === "opencode" ? LIMIT : { output: { same: [["F1", "F2"]] } }, tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf);
+    return [...eq("matching", w.asides.map((t: any) => t.model.options), [[{ id: "variant", value: "high" }], [{ id: "reasoningEffort", value: "low" }, { id: "serviceTier", value: "priority" }]]), ...eq("comments", comments().length, 1)];
+  }), both(listed('"astra"'), secures('"default"', ", always: true"))),
   test("two reviewers find the same problem: one comment names both", { threads: [SONNET] }, () => ({ review: (t: any) => rev2(/astra/.test(t.model.model) ? [A, C] : [{ ...A, problem: "Not the right value", severity: "major" }]), same: { output: { same: [["F1", "F3"]] } }, tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); const [one] = w.asides.filter((t: any) => stepOf(t) === "which are the same");
     return [...eq("comments", comments().map((c: any) => c.says), ["**README.md:1**\n\n**Minor: T**\n\nSay so", "**Major: T**\n\nNot the right value"]), ...eq("signed", signers(), ["GPT-6.3 Astra", `GPT-6.3 Astra and ${NEON}`]), ...eq("in a thread of its own", [one?.own, one?.prompt.includes("/pull/")], [undefined, false]), ...has("message", said(w)[0] ?? "", "1 major, 1 minor")];

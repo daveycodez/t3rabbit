@@ -3506,12 +3506,18 @@ const providersFor = Effect.fn(function* (repo: string | null) {
  * Without a repo, this only says whether any model could review now, so `defaults` only has those that could.
  * For the reviewer that can only read, it is only the providers that can be kept to that.
  */
-const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<string>, last: ReadonlyArray<string>, reviewer: Reviewer) {
+const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<string>, last: ReadonlyArray<string>, reviewer: Reviewer, matching = false) {
   const { home, defaultsOf, offIn, toolOf } = yield* providersFor(repo);
   /** Whether a provider can be the reviewer at all, wherever it is on. */
   const canBe = (instanceId: string) => reviewer === "full" || toolOf(instanceId) !== undefined;
   const defaults = defaultsOf(home).filter(({ instanceId }) => canBe(instanceId));
   const isAllowed = ({ instanceId }: Model) => offIn(instanceId) === undefined;
+  // Only matching duplicates asks for low. If the model lacks it, keep the review's level, even its own default.
+  const forJob = (model: Model, offered: Parameters<typeof optionsFor>[1] = []): Model => {
+    const low = matching && offered.find(({ id, values }) => EFFORTS.includes(id) && values.includes("low"));
+    if (!low) return model;
+    return { ...model, options: [{ id: low.id, value: "low" }, ...model.options.filter(({ id }) => id !== low.id)] };
+  };
   return yield* withTools(async (call) => {
     const ask = capabilitiesOf(call);
     const look = async (refresh: boolean) => {
@@ -3532,7 +3538,7 @@ const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<
             models
               .filter(({ id }: any) => isNamed(name, id) && isFrom(name, id) && (from !== undefined || makerOf(id) === driverKind))
               .map(({ id, options }: any) => ({
-                model: { instanceId: providerInstanceId, model: id, options: optionsFor(level, options) },
+                model: forJob({ instanceId: providerInstanceId, model: id, options: optionsFor(level, options) }, options),
                 // "gemini-pro-orchestrator-neon" is not quite Neon.
                 extra: wordsIn(id).filter((word) => !/^\d+$/.test(word)).length,
                 isFirst: providerInstanceId === driverKind,
@@ -3569,25 +3575,30 @@ const modelsFor = Effect.fn(function* (repo: string | null, list: ReadonlyArray<
         .filter((provider) => !isOn(provider) && !isOut(provider.constraints) && isUsed(provider))
         .map(({ displayName, providerInstanceId }) => ({ provider: String(displayName ?? providerInstanceId), project: offIn(providerInstanceId)! }));
       const idle: ReadonlyArray<string> = providers.filter(({ canRunChildTask }) => !canRunChildTask).map(({ providerInstanceId }) => providerInstanceId);
-      return { entries, idle, models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, guarded, off };
+      return { entries, idle, providers, models, unsure: unsure.length === 0 ? null : unsure.join(" "), none, guarded, off };
     };
-    let { entries, idle, ...found } = await look(false);
+    let { entries, idle, providers, ...found } = await look(false);
     // To know whether there is one at all, the one that was found will do.
     if (found.unsure !== null && (repo !== null || found.models.length === 0)) {
-      ({ entries, idle, ...found } = await look(true).catch((cause) => {
+      ({ entries, idle, providers, ...found } = await look(true).catch((cause) => {
         if (found.models.length === 0) throw cause;
-        return { entries, idle, ...found };
+        return { entries, idle, providers, ...found };
       }));
     }
     /** One without a "/" may be the same model on its maker's own provider. */
     const isSame = (name: string, one: string) => isNamed(name, one) && (!one.includes("/") || isFrom(name, one));
     const place = ({ on: [best] }: (typeof found.models)[number]) =>
       last.findLastIndex((one) => entries.some(({ name }) => isSame(name, one) && isNamed(name, best!.model) && isFrom(name, best!.model)));
+    // Without the first one there is no default model. The other only stands in for it.
+    const fallback = list.some(isDefault) && defaults[0] && isAllowed(defaults[0]) ? defaults.filter((one) => isAllowed(one) && (repo !== null || !idle.includes(one.instanceId))) : [];
     return {
       ...found,
       models: found.models.toSorted((a, b) => place(a) - place(b)),
-      // Without the first one there is no default model. The other only stands in for it.
-      defaults: list.some(isDefault) && defaults[0] && isAllowed(defaults[0]) ? defaults.filter((one) => isAllowed(one) && (repo !== null || !idle.includes(one.instanceId))) : [],
+      defaults: !matching ? fallback : await Promise.all(fallback.map(async (model) => {
+        const find = (all: ReadonlyArray<any>) => all.find((p) => p.providerInstanceId === model.instanceId)?.models.find((m: any) => m.id === model.model);
+        const listed = find(providers) ?? find(await ask({ search: model.model }).catch(() => []));
+        return forJob(model, listed?.options);
+      })),
     };
   });
 });
@@ -4495,6 +4506,7 @@ type Went = {
   /** How many tries there were. */
   readonly tries: number;
 };
+const MATCH_FINDINGS = "which are the same";
 type Job = {
   readonly name: string;
   readonly list: ReadonlyArray<string>;
@@ -4682,7 +4694,7 @@ const review = workflow(
       const able = yield* step.try(`${name}: which models${round === 1 ? "" : ` ${round}`}`, { returns: Able }, Effect.andThen(
         // The reviewer that can only read has no thread.
         onlyReads ? Effect.void : needHome(run.id, "t3rabbit"),
-        modelsFor(pr.repo, list, last, pr.reviewer),
+        modelsFor(pr.repo, list, last, pr.reviewer, name === MATCH_FINDINGS),
       ));
       if (able.outcome === "failed") return { models: [], unsure: null, none: true, guarded: [], defaults: [], off: [], failed: able.reason } as Ready;
       const { none, unsure, defaults } = able.value;
@@ -5497,7 +5509,7 @@ const review = workflow(
       const room = Math.floor(MESSAGE_ROOM / 2 / each.length);
       // In a thread that knows nothing of the PR, so that nothing in there can have it hide what another reviewer found.
       const job: Job = {
-        name: "which are the same",
+        name: MATCH_FINDINGS,
         // What a security review found only goes to models that may do one.
         list: each.some(({ fromSecurity }) => fromSecurity) ? security.from : rule.from,
         use: 1,
