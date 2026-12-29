@@ -1215,6 +1215,14 @@ const partsOf = (answer: string) => {
   const [head = "", ...rest] = answer.split(/\r?\n\r?\n/);
   return { head, body: rest.join("\n\n") };
 };
+/** What it says, if that is JSON. */
+const jsonIn = (answer: string): any => {
+  try {
+    return JSON.parse(partsOf(answer).body);
+  } catch {
+    return undefined;
+  }
+};
 const headerIn = (head: string, name: string) => new RegExp(`^${name}: *(\\d+)`, "im").exec(head)?.[1];
 /** Whether nothing is left of the hour's limit that a request counted for, and when there is again. That can be missing, or over by this computer's clock. */
 const isSpent = (head: string) => headerIn(head, "x-ratelimit-remaining") === "0";
@@ -1223,14 +1231,9 @@ const resetIn = (head: string) => Number(headerIn(head, "x-ratelimit-reset") ?? 
 const TOO_MUCH = /^(?:You have exceeded a secondary rate limit|You have triggered an abuse detection|API rate limit (?:already )?exceeded|was submitted too quickly$)/;
 /** Whether GitHub refused something as there was too much, and when it takes more if it says so. Names of repos, branches and files are in many errors, so only GitHub's own words in their place count. */
 const tooMuchIn = (answer: string) => {
-  const { head, body } = partsOf(answer);
+  const { head } = partsOf(answer);
   const status = Number(/^HTTP\S* (\d+)/.exec(head)?.[1]);
-  let its: any;
-  try {
-    its = JSON.parse(body);
-  } catch {
-    // It isn't always JSON.
-  }
+  const its = jsonIn(answer);
   const after = headerIn(head, "retry-after");
   const isTooMuch =
     status === 429 ||
@@ -2310,7 +2313,7 @@ const postReview = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], r
   const onlyRefused = Effect.fn(function* (error: Error & { readonly stdout?: string }) {
     if (!error.message.includes("(HTTP 422)") && !/"type":\s*"UNPROCESSABLE"/.test(error.stdout ?? "")) return yield* Effect.fail(error);
     if (yield* hasOwnReview(pr.id)) return yield* inTheWay;
-    if (!MISPLACED.test(error.stdout ?? "")) return yield* Effect.fail(error);
+    if (!isMisplaced(error.stdout ?? "")) return yield* Effect.fail(error);
   });
   /** Before anyone else can edit it. */
   const keep = (comments: ReadonlyArray<{ readonly id: string; readonly body: string }>) =>
@@ -2397,11 +2400,22 @@ const commentOn = Effect.fn(function* (pr: { readonly id: string; readonly repo:
   yield* gh(`repos/${pr.repo}/issues/${pr.number}/comments`, { body: `${says}${its}` }, yield* pathsOf(pr.id));
 });
 
-/** GitHub refused a comment for the file or the lines that it is on. It answers the same way to what it takes for spam, and that must not go out again somewhere else. Nor does what has something wrong in its text too. */
-const MISPLACED = /^(?![^]*"(?:field|message)":\s*"(?:\w+\.)*body\b)[^]*(?:"field":\s*"(?:\w+\.)*(?:path|(?:start_)?(?:line|side)|position|diff_hunk)"|"(?:errors|message)":\s*\[?"(?:pull request review thread )?(?:start )?(?:path|line|side|position|diff hunk) [^"]*(?:be resolved|be part of))/i;
+const PLACE = /^(?:\w+\.)*(?:path|(?:start_)?(?:line|side)|position|diff_hunk)$/;
+const PLACED = /^(?:pull request review thread )?(?:start )?(?:path|line|side|position|diff hunk) .*(?:be resolved|be part of|be blank)/i;
+/** Whether GitHub refused a comment only for the file or the lines that it is on. It answers the same way to what it takes for spam, and to what has something wrong in its text, and that must not go out again somewhere else. */
+const isMisplaced = (answer: string) => {
+  const its = jsonIn(answer);
+  const errors = [its?.errors ?? its?.message].flat();
+  return errors.length > 0 && tooMuchIn(answer) === null && errors.every((one: any) => PLACE.test(one?.field) || PLACED.test(one?.message ?? one));
+};
 const NOT_AS_READ = "What may be posted on the PR changed just now.";
-/** Whether what was written for a PR as it was read may still go there. */
-const isAsRead = (read: PrNow, { repo, permission, isPrivate }: Pick<PrNow, "repo" | "permission" | "isPrivate">) => repo === read.repo && permission === read.permission && isPrivate === read.isPrivate;
+/** A PR as it is now, and whether its opener gets reviews if it may have any. */
+type Read = PrNow & { readonly gets: boolean };
+const withGets = (pr: Pr, now: PrNow) =>
+  Effect.map(whyOff(pr, now) !== "" ? Effect.succeed(true) : Effect.map(askWhoGets({ ...pr, sha: now.sha }, now), ({ gets }) => gets !== "none"), (gets): Read => ({ ...now, gets }));
+/** Fails if what was written for a PR as it was `read` may not go there any more. */
+const mustBeAsRead = (pr: Pr, read: Read, now: PrNow) =>
+  Effect.flatMap(withGets(pr, now), (its) => ((["repo", "permission", "isPrivate", "gets"] as const).every((what) => its[what] === read[what]) ? Effect.void : Effect.fail(new Error(NOT_AS_READ))));
 /** A check as it is noted here. */
 const checkOf = (state: string, says: string, link: string) => `${state}: ${says} ${link}`;
 /**
@@ -2410,10 +2424,11 @@ const checkOf = (state: string, says: string, link: string) => `${state}: ${says
  * be for everyone. If what it says goes by how the PR was, as `read`, that must still be so. It
  * doesn't wait for long, as what it says can be out of date by then.
  */
-const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", says: string, its?: { readonly link: string; readonly read: PrNow }) {
+const putCheck = Effect.fn(function* (pr: Pr, state: "pending" | "success" | "error", says: string, its?: { readonly link: string; readonly read: Read }) {
   const link = yield* whenRoom("now", 1, Effect.gen(function* () {
     const now = yield* prNow(pr.id);
-    if (now.repo === "" || (state !== "error" && whyOff(pr, now) !== "") || (its !== undefined && !isAsRead(its.read, now))) return yield* Effect.fail(new Error(NOT_AS_READ));
+    if (now.repo === "" || (state !== "error" && whyOff(pr, now) !== "")) return yield* Effect.fail(new Error(NOT_AS_READ));
+    if (its !== undefined) yield* mustBeAsRead(pr, its.read, now);
     const link = its?.link ?? pageOf({ ...pr, repo: now.repo });
     yield* gh(`repos/${now.repo}/statuses/${pr.sha}`, { state, context: NAME, description: says.slice(0, 140), target_url: link });
     return link;
@@ -2530,8 +2545,7 @@ const statusSays = (pr: Pr, state: State, status: Omit<Status, "run">, { comment
 
 const TALK = `query($id: ID!, $after: String) {
   viewer { id }
-  node(id: $id) { ... on PullRequest {
-    baseRepository { id nameWithOwner viewerPermission isPrivate }
+  node(id: $id) { ... on PullRequest {${PR_NOW} baseRepository { id }
     comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id body lastEditedAt editor { ... on User { id } } author { ... on User { id } } } }
   } }
 }`;
@@ -2541,7 +2555,7 @@ const TALK = `query($id: ID!, $after: String) {
  * of T3Rabbit does if nothing is known of one, as after its repo got another name. Nothing else that it says is read. If
  * there is none and it may not post one, it does nothing.
  */
-const putComment = Effect.fn(function* (pr: Pr, read: PrNow, { id, posting, run }: Status, says: string, mayPost: boolean) {
+const putComment = Effect.fn(function* (pr: Pr, read: Read, { id, posting, run }: Status, says: string, mayPost: boolean) {
   const own = yield* pathsOf(pr.id);
   const words = cutTo(says, COMMENT_ROOM);
   let after: string | null = null;
@@ -2552,7 +2566,7 @@ const putComment = Effect.fn(function* (pr: Pr, read: PrNow, { id, posting, run 
     const { viewer, node }: any = yield* graphql(TALK, { id: pr.id, after });
     const { baseRepository: repository, comments: page } = node;
     // It says how the PR was right before this, and that can be more than may be told by now.
-    if (!isAsRead(read, { repo: repository?.nameWithOwner, permission: repository?.viewerPermission, isPrivate: repository?.isPrivate })) return yield* Effect.fail(new Error(NOT_AS_READ));
+    yield* mustBeAsRead(pr, read, readPr(node));
     const computer = yield* computerIn(repository, viewer);
     body = `${words}${mark(run, "status", computer)}`;
     const isNoted = (says: string) => {
@@ -2601,21 +2615,19 @@ const setStatus = (id: string, change: (last: Status | undefined, state: State) 
 const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, seen, found }: { readonly isReview?: boolean; readonly seen?: string; readonly found?: OnPr } = {}) {
   let read = found;
   const show = Effect.gen(function* () {
-    // Without room for a post, all that is asked first would be for nothing.
-    yield* whenRoom("now", 1, Effect.void);
     // Another review, or the watcher, can change it meanwhile. Whoever is last then shows it as it is by now.
     for (;;) {
       const state = Option.getOrUndefined(yield* stateOf(pr.id).get);
       const status = state?.status;
       if (state === undefined || status === undefined) return undefined;
-      const now = yield* prNow(pr.id);
+      // Without room for a post, this would be for nothing. So it fails at once then, and holds nothing up.
+      const now = yield* whenRoom("now", 1, Effect.flatMap(prNow(pr.id), (now) => withGets(pr, now)));
       const off = whyOff(pr, now);
       const isWaiting = isPending(state, status.sha);
-      const gets = off !== "" || (yield* askWhoGets({ ...pr, sha: now.sha }, now)).gets !== "none";
       // If its opener gets no reviews any more, it only says once that this one ended, and nothing of what was found.
-      const isAllowed = pr.posts && off === "" && (gets || (status.is === "ended" && status.seen === undefined));
+      const isAllowed = pr.posts && off === "" && (now.gets || (status.is === "ended" && status.seen === undefined));
       // While a review goes on, it says nothing of what is there.
-      const tells = isAllowed && gets && (status.is !== "reviewing" || status.why !== undefined);
+      const tells = isAllowed && now.gets && (status.is !== "reviewing" || status.why !== undefined);
       if (tells && read === undefined) {
         // That can take a while, so all of this is asked again after it.
         read = yield* readComments(pr);
@@ -2623,7 +2635,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, seen, found 
       }
       const onPr = tells ? read : undefined;
       read = undefined;
-      const changed = !isAllowed || !gets || whatChanged(pr, now) !== "" || (status.isPrivate && !now.isPrivate);
+      const changed = !isAllowed || !now.gets || whatChanged(pr, now) !== "" || (status.isPrivate && !now.isPrivate);
       const { check, says, comment } = statusSays({ ...pr, isPrivate: now.isPrivate }, state, status, onPr ?? NOTHING_ON_PR, changed, now);
       const isSame = (now: Status) => contentOf(now) === contentOf(status);
       // A review from before can have more in it than may be told now.
@@ -2634,7 +2646,7 @@ const showStatus = Effect.fn(function* (pr: Pr, { isReview = false, seen, found 
       // more, only a check from before doesn't stay pending, and tells nothing of the review.
       const noCheck =
         !isAllowed ? (isWaiting && status.is !== "reviewing" ? yield* showCheck(its, "error", check === "error" ? says : off || OFF_LIST) : null)
-        : status.check === checkOf(check, says, link) || (!isWaiting && (!gets || (!pr.checks && status.check === undefined))) ? null
+        : status.check === checkOf(check, says, link) || (!isWaiting && (!now.gets || (!pr.checks && status.check === undefined))) ? null
         : yield* showCheck(its, check, says, { link, read: now });
       // Some repos take no comment, and some no check, so neither waits for the other.
       const mayPost = !changed && now.open && (isReview || status.id === undefined || status.posting !== undefined);

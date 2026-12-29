@@ -55,7 +55,7 @@ const prNow = () => {
   if (p.refused) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   // GitHub can't be reached. With a number, only after it told so many times more what a PR is.
   // Something changes right before this answer, after so many others.
-  if (s.viewThen) { if (--s.viewThen.left < 0) { Object.assign(p, s.viewThen.pr); delete s.viewThen; } save(); }
+  if (s.viewThen) { if (--s.viewThen.left < 0) { Object.assign(p, s.viewThen.pr); Object.assign(s, s.viewThen.sets); delete s.viewThen; } save(); }
   if (typeof s.viewDown === "number" && s.viewDown > 0) { s.viewDown--; if (s.viewDown === 0) s.viewDown = true; save(); } else if (s.viewDown) die("could not connect");
   return { id: idOf(p), url: `https://${s.host ?? "github.com"}/${p.movedTo ?? p.repo}/pull/${p.number}`, state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } };
 };
@@ -111,7 +111,7 @@ if (a.join(" ") === "api user") {
   } else if (q.includes("before: $before") && !q.includes("drafts:")) { say({ node: { reviewThreads: older(mine, +v.before) } });
   } else if (q.includes("comments(first: 100, after")) {
     const from = v.after ? +v.after : 0, all = mine.talk ?? [];
-    say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}`, nameWithOwner: mine.movedTo ?? mine.repo, viewerPermission: mine.perm ?? "ADMIN", isPrivate: mine.private ?? true }, comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) } } });
+    say({ viewer: { id: s.account ?? "U1" }, node: { ...its, baseRepository: { ...its.baseRepository, id: `R ${mine.repo}` }, comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) } } });
   } else if (q.includes("thread: node(")) {
     const one = mine.threads?.find((t) => t.id === v.thread); if (!one) die(`gh: Could not resolve to a node with the global id of '${v.thread}'`);
     say({ viewer: { id: s.account ?? "U1" }, node: { ...its, baseRepository: { ...its.baseRepository, id: `R ${mine.repo}` }, unfinished: { nodes: (mine.reviews ?? []).filter((r) => r.state === "PENDING").map(({ id }) => ({ id })) } }, thread: { isResolved: one.resolved, comments: { nodes: one.comments.map(written) } } });
