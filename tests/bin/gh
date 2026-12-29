@@ -7,7 +7,7 @@ const idOf = (p) => p.id ?? `PR_${s.prs.indexOf(p)}`;
 const idAt = (url) => { const p = s.prs.find((p) => p.url === url); return p ? idOf(p) : "PR_gone"; };
 /** With `-i`, the head of the answer comes before it. */
 const isHeaded = a.includes("-i"); if (isHeaded) a.splice(a.indexOf("-i"), 1);
-const answer = (text, { status = "200 OK", more = [] } = {}) => console.log((isHeaded ? [`HTTP/2.0 ${status}`, "Content-Type: application/json; charset=utf-8", ...more, "", ""].join("\r\n") : "") + text);
+const answer = (text, { status = "200 OK", more = [] } = {}) => console.log((isHeaded ? [`HTTP/2.0 ${status}`, "Content-Type: application/json; charset=utf-8", ...more, ...(s.spent?.api === (a[1] === "graphql" ? "graphql" : "rest") && Date.now() + ahead < s.spent.until ? ["X-Ratelimit-Remaining: 0", `X-Ratelimit-Reset: ${Math.ceil(s.spent.until / 1000)}`] : []), "", ""].join("\r\n") : "") + text);
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 for (let i = 0; i < 2000; i++) { try { fs.mkdirSync(L); break; } catch { nap(5); } }
 const s = JSON.parse(fs.readFileSync(S, "utf8"));
@@ -25,10 +25,14 @@ const COSTS = / rateLimit \{ cost \} \}$/, asksCost = COSTS.test(v.query ?? ""),
 /** In a test with a clock of its own, all that GitHub gets is noted, and takes some of its time. A review counts as a post, and so does each of its comments. */
 const C = path.join(F, "clock"), ahead = fs.existsSync(C) ? Number(fs.readFileSync(C, "utf8")) : 0, isPost = v.query === undefined ? a.includes("--input") : v.query.includes("mutation"), refused = s.blocks !== undefined && (isPost || s.blocks.all) && Date.now() + ahead < s.blocks.until;
 if (fs.existsSync(C)) { const at = Date.now() + ahead, ms = 200 + (Math.floor(at) * 7919) % 700; fs.writeFileSync(`${C}.gh`, String(ahead + ms)); fs.renameSync(`${C}.gh`, C); fs.appendFileSync(path.join(F, "sent.log"), JSON.stringify({ at, ms, api: a[1] === "graphql" ? "graphql" : "rest", cost, points: isPost ? 5 : 1, posts: isPost ? 1 + (v.threads?.length ?? 0) : 0, refused }) + "\n"); }
+/** As if another T3 Code on this computer had sent that much, and it only stops to count after so many minutes. */
+const fill = (minutes, its) => { const { DatabaseSync } = require("node:sqlite"), db = new DatabaseSync(path.join(F, "home/.t3rabbit/github.sqlite"), { timeout: 5000 }), one = { cost: 0, posts: 0, ...its }; db.prepare("INSERT INTO sent (at, api, cost, points, posts, ms, isOver) VALUES (?, 'graphql', ?, 0, ?, 0, 1)").run(Date.now() + ahead - 3_600_000 + minutes * 60_000, one.cost, one.posts); db.close(); };
+// How long ago it was asked what may be posted, for each post. In between, there is no room for a while: after the 1st, 3rd, 6th, 10th and so on, so that this never keeps step with T3Rabbit.
+if (s.fills) { const at = Date.now() + ahead; if (isPost) (s.ages ??= []).push(at - s.askedAt); else if (/id url state headRefOid|comments\(first: 100, after/.test(v.query ?? "")) { s.askedAt = at; s.asked = (s.asked ?? 0) + 1; if (Number.isInteger((Math.sqrt(8 * s.asked + 1) - 1) / 2)) fill(3, { cost: 1250 }); } save(); }
 // The ways in which GitHub says that it was too much: over a limit that it doesn't show, over the hour's, or for one kind of post.
 if (refused) {
-  const { how = "secondary", after } = s.blocks, says = { secondary: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", hour: "API rate limit exceeded for user ID 1.", quick: "Validation Failed" }[how], isError = a[1] === "graphql" && how === "hour", code = how === "quick" ? 422 : 403;
-  answer(JSON.stringify(isError ? { errors: [{ type: "RATE_LIMITED", message: says }] } : { message: says, ...(how === "quick" ? { errors: [{ resource: "IssueComment", code: "custom", field: "body", message: "was submitted too quickly" }] } : {}) }), { status: isError ? "200 OK" : `${code} No`, more: [...(after === undefined ? [] : [`Retry-After: ${after}`]), ...(how === "hour" ? ["X-Ratelimit-Remaining: 0", `X-Ratelimit-Reset: ${Math.ceil(s.blocks.until / 1000)}`] : [])] });
+  const { how = "secondary", after } = s.blocks, says = { secondary: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", hour: "API rate limit exceeded for user ID 1.", quick: "Validation Failed", bare: "Forbidden" }[how], isError = a[1] === "graphql" && how === "hour", code = how === "quick" ? 422 : 403;
+  answer(JSON.stringify(isError ? { errors: [{ type: "RATE_LIMITED", message: says }] } : { message: says, ...(how === "quick" ? { errors: [{ resource: "IssueComment", code: "custom", field: "body", message: "was submitted too quickly" }] } : {}) }), { status: isError ? "200 OK" : `${code} No`, more: [...(after === undefined ? [] : [`Retry-After: ${after}`]), ...(how === "hour" || how === "bare" ? ["X-Ratelimit-Remaining: 0", `X-Ratelimit-Reset: ${Math.ceil(s.blocks.until / 1000)}`] : [])] });
   die(`gh: ${says}${isError ? "" : ` (HTTP ${code})`}`);
 }
 /** As GitHub gives it: only a user has an id here. */
@@ -121,7 +125,7 @@ if (a.join(" ") === "api user") {
     if (v.threads.some((t) => s.noLines || !has(p, t.path, t.line) || (t.startLine !== undefined && (t.startLine >= t.line || !has(p, t.path, t.startLine))))) refuse("Line could not be resolved");
     const r = id("PRR"); (p.reviews ??= []).push({ id: r, state: "COMMENTED", body: v.body, url: `${p.url}#${r}`, commit: v.commit, createdAt: now() });
     for (const { body, ...at } of v.threads) { const t = id("T"); (p.threads ??= []).push({ id: t, ...at, resolved: false, comments: [{ body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); }
-    save(); say({ addPullRequestReview: { pullRequestReview: { url: p.reviews.at(-1).url, comments: { nodes: v.threads.map((t, i) => ({ id: `C ${p.threads.at(i - v.threads.length).id} 0`, body: t.body })) } } } });
+    save(); if (s.thenFull) fill(10, { posts: 100 }); say({ addPullRequestReview: { pullRequestReview: { url: p.reviews.at(-1).url, comments: { nodes: v.threads.map((t, i) => ({ id: `C ${p.threads.at(i - v.threads.length).id} 0`, body: t.body })) } } } });
   } else if (q.includes("addPullRequestReviewThreadReply(")) {
     const p = byThread(v.thread), state = p.reviews?.some((r) => r.state === "PENDING") ? "PENDING" : "SUBMITTED"; p.threads.find((t) => t.id === v.thread).comments.push({ body: v.body, url: `${p.url}#r`, createdAt: now(), state, by: "me" }); if (state === "SUBMITTED") (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); say({ addPullRequestReviewThreadReply: { comment: { id: "x", state } } });
   } else if (q.includes("resolveReviewThread(")) { const its = byThread(v.thread); if (!isMine(its) && ["READ", "TRIAGE"].includes(its.perm)) die("Resource not accessible"); byThread(v.thread).threads.find((t) => t.id === v.thread).resolved = true; save(); say({ resolveReviewThread: { thread: { id: v.thread } } });
