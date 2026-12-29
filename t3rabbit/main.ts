@@ -4490,13 +4490,13 @@ const issueIndex = Effect.fn(function* (item: Background) {
 const issueSnapshot = (issues: NonNullable<Effect.Success<ReturnType<typeof issueIndex>>>, made: number[] = []) =>
   keyOf(...issues.filter(({ number }) => !made.includes(number)).map(({ number, title, body }) => keyOf(String(number), title, body)).sort());
 const issueMark = (item: Background, bug: Bug) => `<!-- t3rabbit:existing:${keyOf(item.repository, issueTitle(bug.title))} -->`;
-const duplicate = (nodes: Effect.Success<ReturnType<typeof issueIndex>>, item: Background, bug: Bug) => {
+const duplicate = (nodes: Effect.Success<ReturnType<typeof issueIndex>>, item: Background, bug: Bug, made: number[] = []) => {
   if (!nodes) return "Could not verify all open and closed issues.";
   const title = issueTitle(bug.title), marker = issueMark(item, bug);
   const same = nodes.find((one) => one.body.includes(marker) || issueTitle(one.title) === title);
   if (same && Number.isSafeInteger(same.number)) return `Already tracked: https://github.com/${item.pr.repo}/issues/${same.number}`;
   const path = bug.where.split(":")[0]!;
-  const possible = nodes.find((one) => one.body.includes(path) || issueTitle(one.title).includes(title) || title.includes(issueTitle(one.title)));
+  const possible = nodes.find((one) => (!made.includes(one.number) && one.body.includes(path)) || issueTitle(one.title).includes(title) || title.includes(issueTitle(one.title)));
   return possible ? `Possible duplicate: https://github.com/${item.pr.repo}/issues/${possible.number}` : "";
 };
 
@@ -4506,7 +4506,7 @@ const fileBug = Effect.fn(function* (item: Background, bug: Bug, body: string, c
   const key = keyOf(repository, issueTitle(bug.title));
   const claim = store.entry(`t3rabbit/issue/${key}`, Schema.String);
   const fresh = yield* issueIndex(item);
-  const found = duplicate(fresh, item, bug);
+  const found = duplicate(fresh, item, bug, made);
   if (found) return found;
   if (!fresh || (pr.isPrivate && issueSnapshot(fresh, made) !== checked)) return "Issue list changed since verification.";
   const [path, line] = bug.where.split(":");
@@ -4531,7 +4531,7 @@ const fileBug = Effect.fn(function* (item: Background, bug: Bug, body: string, c
     ));
     const issue = Option.getOrUndefined(result)?.createIssue?.issue;
     if (issue?.repository?.id !== repository || !Number.isSafeInteger(issue.number) || issue.number < 1 || issue.url !== `https://github.com/${pr.repo}/issues/${issue.number}`)
-      return (duplicate(yield* issueIndex(item), item, bug)) || "GitHub did not confirm filing.";
+      return (duplicate(yield* issueIndex(item), item, bug, made)) || "GitHub did not confirm filing.";
     yield* claim.set(`Already tracked: ${issue.url}`);
     return `Filed: ${issue.url}`;
   }));

@@ -708,7 +708,7 @@ const choose = (decisions: object = { B1: fileIt }) => ({ output: { decisions } 
 const summaryOf = (w: any) => said(w, "existing summary").join("\n");
 const oldBugs = [
   ...["Publish", "Keep private"].map((choice) => test(`incidental: public issue needs exact approval: ${choice}`, { pr: { private: false } }, () => ({
-    review: rev2([], { existing: [{ ...BUG, title: "Author name lost" }, { ...BUG, where: "README.md:1", title: "Wrong build command" },
+    review: rev2([], { existing: [{ ...BUG, title: "Author name lost" }, { ...BUG, where: "src/long.ts:7", title: "Wrong build command" },
       { ...BUG, where: "a.txt:1", title: "A" }, { ...BUG, where: "a.txt:2", title: "Withheld", publishable: false }] }),
     "choose issues": choose({ B1: fileIt, B2: fileIt }), "other reports": { reply: "OK" }, "existing summary": { reply: "OK" },
   }), Effect.fn(function* (w: any, wf: any) {
