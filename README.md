@@ -11,13 +11,15 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 1. You or your agent open a PR, or push to one.
 2. A second model reviews it. It isn't the model that wrote the code, if T3Rabbit can tell which one did. You can have [several](#reviewers) review it at the same time.
-3. Each finding becomes a review comment on the PR, posted from your GitHub account. Its first line says that it is from an AI.
+3. Where posting is enabled, T3Rabbit comments on the changed line or the same file. If neither works, it gives the location in the review body. Your agent answers those findings in T3, where T3Rabbit tracks the response.
 4. The agent that wrote the PR checks each finding against the code. It makes the smallest safe fix and checks that it works, or replies with why it disagrees.
 5. The next push gets reviewed too, and T3Rabbit resolves what is fixed.
 
 Reviewers look for real bugs, broken callers and changes that miss the point of the PR. They also flag code and tests the PR can do without. To ask for a test, they have to say what could break and why the checks you have would miss it.
 
-The agent is asked to decline nits in one line, and to stop and check with you if review fixes start making the PR much bigger. Rare cases and a bare “add a test” count as nits. A real security problem or risk of serious harm never does.
+The agent checks severity and actual impact against your request and the current code. It declines nits in one line. Rare cases and a bare “add a test” count as nits. A real security problem or risk of serious harm never does.
+
+Before fixing, the agent is asked to record `git diff --shortstat` against the PR's merge base and compare against that same base after each batch and before pushing. If the fixes grow the PR meaningfully, it should stop, show you both sizes and wait for your decision. This is an instruction to the agent. There is no numerical cutoff or limit on review rounds.
 
 What it posts on GitHub starts with a line like this:
 
@@ -26,12 +28,12 @@ What it posts on GitHub starts with a line like this:
 Answers to replies say "AI reply by" there. Where no model is named, it says "Automated comment".
 
 - **One comment shows how the PR stands:** It says what is still open, what needs your decision and how much is fixed. T3Rabbit posts it with the first review, also when nothing is found, and edits it from then on. The "T3Rabbit" check and the message to your agent have the same counts, in the same words.
-- **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you. The PR's comment, the check and the next message say "needs your decision" until you resolve the comment, or reply what you want.
+- **Replies.** The reviewer answers questions and weighs new evidence against the current code. A question or acknowledgment alone doesn't count as a refusal. If a real problem remains after a disagreement, the reviewer can insist once with evidence. A second disagreement goes to you under **Needs you** in T3 Code with both sides summarized. If a reply appears to make a decision on a shared account, T3Rabbit asks you to confirm it there. You can choose separately for each finding, including private ones. Other findings and new pushes keep moving.
 - **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
-- **Your agent hears when an automatic full review starts** on your PR, once per commit, even if T3Rabbit posts a check. Read-only reviews skip this notice. The notice links to the PR and the commit and covers the security review too. It tells the agent to wait for the review result before declaring the PR ready or stopping the watch, even if CI passes.
-- **Keeping your thread in Working** depends on a PR watch. For full reviews in private repos, T3Rabbit tries to watch a directly linked local thread until merge, even if checks have passed or there are none. It switches its own watch to checks after review and fixes. It leaves your own watch until merge alone and never merges the PR. It won't restart an ended watch on later pushes, including one you or your agent stopped.
-- **After a fix or reply**, T3Rabbit asks the agent to leave the PR pending until the new push is reviewed or the reviewer rules on a finding the agent declined. The ruling can come without another message. If the reviewer insists and the agent declines again, T3Rabbit tells the agent to ask you to decide.
-- **Watching can wake your agent.** Even if there was no watch before, the checks watch stays on. T3 Code can send it check updates and other people's comments outside T3Rabbit's permission checks. You can stop watching at any time. T3Rabbit skips public repos and read-only reviews and switches its own watch to checks if the repo becomes public or an untrusted person pushes.
+- **Your agent hears when an automatic review starts** on your PR, once per commit for both full and read-only reviews. The notice links to the PR and commit, without the title, comments or reviewer text. It also covers the security review. Read-only findings still need your permission before T3Rabbit sends them to an agent.
+- **Keeping your thread in Working.** During automatic full and read-only reviews of your own PRs, T3Rabbit tries to watch the directly linked local author thread until merge. Private repos are included. Public repos are off by default. To opt in, add `watchPublic: ["owner/repo"],` to your settings. The usual repo patterns apply. If visibility or settings change, T3Rabbit checks eligibility again.
+- **After a fix or reply**, the agent should leave the PR pending and end its turn without polling until the new push is reviewed or a declined finding is settled. It should preview Markdown, push verified fixes and confirm GitHub returned the reply URL before resolving a fixed thread. Disputed threads stay open.
+- **Watching can wake your agent.** Once work ends, fails or is cancelled, T3Rabbit switches only its own temporary watch to checks. It respects explicit merge watches, Unwatch, Stop and unlink. Even if there was no watch before, the checks watch stays on. Native T3 Code notifications can wake the agent with other people's comments outside T3Rabbit's approval gate, including after the switch to checks.
 - **Several threads:** The thread that opened the PR gets the review, even if another thread watched it more recently. If no eligible creator is linked, the most recently active thread with a direct link takes its place.
 - **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
@@ -151,6 +153,7 @@ If a name is misspelled or a value is wrong, T3 Code says which one it is and wh
 | `alsoReview` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
 | `reviewOnComment` | Repos where the comment `t3rabbit review` [asks for a review](#asking-for-a-review) | All |
 | `reviewOnRequest` | Repos where a PR gets a review when someone [asks you on GitHub](#asking-for-a-review) to review it | None |
+| `watchPublic` | Public repos where T3Rabbit may watch your own PRs | None |
 | `readOnlyADay` | How many reviews and answers one PR gets in 24 hours from the [`readOnly` reviewer](#the-reviewer-that-can-only-read) | 10 |
 | `postOnMyRepos` | Comment on repos you're an admin of | All |
 | `postOnTeamRepos` | Comment on repos you can push to | None |
@@ -288,7 +291,7 @@ A level can follow a colon: `"neon:xhigh"`, or `"opus@antigravity:high"` with a 
 
 If you mistype a level after a colon, T3 Code shows a warning, and the model runs at `defaultEffort`, as some models have a colon in their name. T3 Code's default model runs as you set it there.
 
-Only when matching duplicate findings, T3Rabbit asks for `low` if the selected model offers it. Otherwise it keeps the usual level. The same applies to a replacement model.
+Duplicate matching asks for `low` if the model offers it. Otherwise it keeps the usual level. Provider discovery, waiting for a reviewer slot and all attempts including replacements share one 30-second budget. This doesn't shorten the reviews themselves. A group can include only one finding per reviewer, with one cause and a fix that covers them all. Uncertain, overlapping or cut-off matches stay separate. If matching fails or times out, you get all the original findings.
 
 #### Security reviews
 
