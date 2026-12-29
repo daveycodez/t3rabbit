@@ -45,7 +45,9 @@ export type AgentTurnInput = Parameters<WorkflowAgents["Service"]["start"]>[0];
  */
 export interface World {
   readonly definitions: ReadonlyArray<WorkflowDefinition>;
-  /** Every agent turn the workflows asked for, in order. */
+  /** Start notices run alongside reviews. Record them separately so either can go first. */
+  readonly starts: ReadonlyArray<AgentTurnInput>;
+  /** The other turns, in order, apart from the short questions below. */
   readonly turns: ReadonlyArray<AgentTurnInput>;
   /** The short questions among them, which `turns` leaves out: whether a security review is needed, and which findings are the same. */
   readonly asides: ReadonlyArray<AgentTurnInput>;
@@ -120,6 +122,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
     ),
     database,
   );
+  const starts: Array<AgentTurnInput> = [];
   const turns: Array<AgentTurnInput> = [];
   const asides: Array<AgentTurnInput> = [];
   const asked = new Map<string, AgentTurnInput>();
@@ -138,7 +141,8 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
       }
       if (!asked.has(input.key)) {
         asked.set(input.key, input);
-        (/: needs security\?\/|\/which are the same( \d+)?\//.test(input.key) ? asides : turns).push(input);
+        if (/^> \*\*T3Rabbit\*\*(?: has started|\n\nStarted) reviewing /.test(input.prompt)) starts.push(input);
+        else (/: needs security\?\/|\/which are the same( \d+)?\//.test(input.key) ? asides : turns).push(input);
         if (its.thread === undefined) made.set(`thread-${input.key}`, input);
       }
       return yield* Effect.succeed({
@@ -184,6 +188,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
     );
   return {
     definitions,
+    starts,
     turns,
     asides,
     server: (use) =>

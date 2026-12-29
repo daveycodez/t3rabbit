@@ -238,7 +238,14 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
   }); });
   // The app's own connection, which refuses the sign-in for the tools.
   const app = new WebSocketServer({ server, verifyClient: ({ req }: any) => req.headers.authorization === "Bearer tok-app" && !read().appClosed && !read().appDrops });
-  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]); if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); if (m.tag === "projects.ensureScratch" && read().homeHangs) return void socket.on("close", () => edit((s) => { s.homeClosed = true; })); if (m.tag === "projects.ensureScratch") return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: makeHome() })); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
+  app.on("connection", (socket: any) => socket.on("message", (data: any) => { const m = JSON.parse(String(data)); calls.push([m.tag, undefined]);
+    if (m.tag === V2.ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
+      const command = Schema.decodeUnknownSync(V2.OrchestrationV2Command)(m.payload);
+      if (!read().refuseWatch) applyWatch(command);
+      if (read().dropReply) return socket.close();
+      return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().refuseWatch ? { _tag: "Failure" } : { _tag: "Success" } }));
+    }
+    if (m.tag === "workflows.resume") return void Effect.runPromise(engine.resume(m.payload.runId)).then(() => { resumed.push(m.payload.runId); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: "Success" } })); }); if (m.tag === "projects.ensureScratch" && read().homeHangs) return void socket.on("close", () => edit((s) => { s.homeClosed = true; })); if (m.tag === "projects.ensureScratch") return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: makeHome() })); socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: read().settingsDown ? { _tag: "Failure", cause: "can't read settings" } : { _tag: "Success", value: settings() } })); }));
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const port = (server.address() as any).port; answersAt(port);
   return { calls, port, close: () => { for (const c of app.clients) c.terminate(); server.closeAllConnections(); server.close(); } };
@@ -304,6 +311,8 @@ const rev2 = (points: any[], o: any = {}) => ({ output: { points: points.map((p)
 const E1 = (is: string, reason = "because") => ({ earlier: { E1: { is, reason } } });
 const sql = (q: string) => { const isRead = /^\s*SELECT\b/i.test(q), db = new DatabaseSync(process.env.STEPS_DB!, { readOnly: isRead, timeout: 3000 }); try { if (isRead) return db.prepare(q).all() as any[]; db.exec(q); return []; } finally { db.close(); } };
 const runsOf = (name = "t3rabbit") => sql(`SELECT run_id AS id, status, detail, title, idempotency_key AS key FROM workflow_runs WHERE workflow = '${name}' ORDER BY started_at, rowid`);
+/** Runs for results, reminders and usage news, apart from the start notice for each push. */
+const afterStart = () => runsOf("t3rabbit-message").filter((one: any) => !one.key.endsWith("/started"));
 /** What is stored under such keys. What is known of a PR has its id in the key. */
 const stored = (key: string) => sql(`SELECT key, value_json AS v FROM workflow_store WHERE key LIKE '${key}%'`).map((r: any) => (key === "t3rabbit/pr/" ? { id: r.key.slice(key.length), ...JSON.parse(r.v) } : JSON.parse(r.v)));
 /** Whether nothing goes on any more. A warning is there until the user has seen it, and so is the word that all is set up. */
@@ -414,9 +423,9 @@ const PLACES = [
 ] as const;
 const TOLD_A = "a.txt:1: **Minor: T**\n\n  Wrong value", TOLD_B = "src/long.ts:50: **Major: T**\n\n  Bad word", TOLD_C = "**Minor: T**\n\n  Say so";
 
-/** A repo that gets nothing on GitHub, with its thread on another device. */
-/** Without the message that a review has started, which such a repo gets. */
+/** Without notices about waiting for usage. */
 const after = (w: any) => w.turns.filter((t: any) => !isNews(t)).map((t: any) => `${stepOf(t)}${t.thread ? `@${t.thread}` : ""}`);
+/** A repo that gets nothing on GitHub, with its thread on another device. */
 const HERE = { pr: { perm: "READ" }, threads: [], devices: [device("a")] };
 const OK = { output: { rulings: { E1: { is: "dropped", reason: "Fair" } } } };
 const STILL = { output: { rulings: { E1: { is: "still needed", reason: "It is" } } } };
@@ -646,7 +655,85 @@ const FOUND_A = { claude: { points: [A] }, codex: { points: [A] } };
 const fixers = (w: any) => said2(w, "tell").filter((t: any) => t.prompt.includes(FIX)).map((t: any) => t.thread);
 const FOREIGN = { ...THEIRS, pr: { by: "octocat", perm: "READ", private: false }, threads: [ASKER], reads: FOUND_A };
 
+/** Give the test engine the two tables the app uses for a PR watch, as T3 Code makes them. */
+const watching = Effect.fn(function* (mode?: "checks" | "merged") {
+  const empty = new DatabaseSync(yield* Effect.promise(emptyDatabase), { readOnly: true }), db = new DatabaseSync(process.env.STEPS_DB!);
+  for (const { sql } of empty.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_threads','orchestration_command_receipts')").all()) db.exec(String(sql));
+  const link = { host: "github.com", repository: "me/app", number: 7, url, linkedAt: ago(2), source: "created", snapshot: null, stack: null };
+  putThread(db, "T-author", 1, { pullRequests: [{ ...link, ...(mode && { watch: { ...newWatch(ago(1)), ...(mode === "merged" && { until: mode }) } }) }] });
+  empty.close(); db.close();
+});
+const newWatch = (startedAt: string) => ({ startedAt, headSha: null, failedChecks: [], passed: true, passedChecks: ["CI"], conflicting: false, remarksThrough: startedAt, remarkIds: [], wakes: 0 });
+const currentWatch = () => JSON.parse(sql("SELECT payload_json AS t FROM orchestration_v2_projection_threads WHERE thread_id = 'T-author'")[0].t).pullRequests[0]?.watch;
+const watches = () => read().watches ?? [];
+/** Changing a watch keeps its start and the news it gave already. */
+const applyWatch = (command: any) => {
+  const { type, commandId, threadId, host, repository, number, until, watching, link } = command;
+  if (eq("command", [type, threadId, host, repository, number, watching, link], ["thread.pull-request.watch", "T-author", "github.com", "me/app", 7, true, undefined]).length) throw new Error(JSON.stringify(command));
+  const db = new DatabaseSync(process.env.STEPS_DB!, { timeout: 3000 }), now = new Date(Date.now()).toISOString(), was = currentWatch();
+  const watch = { ...(was ? { ...was, requestedAt: now } : newWatch(now)), until: until === "merged" ? until : undefined };
+  db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pullRequests[0].watch', json(?)) WHERE thread_id = 'T-author'").run(JSON.stringify(watch));
+  put(db, "orchestration_command_receipts", { command_id: commandId, aggregate_id: threadId, aggregate_kind: "thread", command_type: type, status: "accepted", accepted_at: now });
+  db.close(); edit((s) => (s.watches ??= []).push(until));
+};
+
 const scenarios: any[] = [
+  // ---- The author's PR watch
+  test("PR watch: no GitHub checks, a security review, a finding and an accepted reply", { pr: { perm: "READ" }, hold: true }, () => ({
+    review: rev2([], { needsSecurityReview: true }), security: { output: { points: [B] }, held: () => read().hold }, tell: { reply: "Not needed", held: () => read().fixing }, replies: OK,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "security").length > 0); const during = watches();
+    edit((s) => { s.hold = false; s.fixing = true; }); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w).length > 0); yield* tick2(w, wf); const fixing = watches();
+    edit((s) => { s.fixing = false; }); yield* until(over); yield* go(w, wf);
+    return [...eq("one start including security", w.starts.length, 1), ...eq("during", [during, fixing], [["merged"], ["merged"]]), ...eq("watches", watches(), ["merged", "checks"]), ...eq("turns", turns(w), ["review", "security", "tell@T-author", "replies"]), ...has("finding", said(w)[0] ?? "", "Bad word")];
+  })),
+  test("PR watch: checks have passed, and a newer push waits for the first review", { hold: true }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching("checks"); const before = currentWatch(); yield* on(w, wf); const first = push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1 && w.starts.length === 1);
+    const second = push(); yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
+    const notice = (sha: string) => `> **T3Rabbit** has started reviewing [PR #7](${url}) at [${sha.slice(0, 7)}](${url}/commits/${sha}). Wait for the review result before declaring it ready or stopping the watch, even if CI passes.`;
+    return [...eq("one notice per commit", w.starts.map((t: any) => t.prompt), [notice(first), notice(second)]),
+      ...eq("watches", watches(), ["merged", "checks"]), ...eq("reviewed", said(w, "review").length, 2), ...eq("delivered", said(w).length, 1), ...eq("kept", [currentWatch().startedAt, currentWatch().passedChecks], [before.startedAt, ["CI"]])];
+  })),
+  ...["before", "during", "at the end of"].map((when) => test(`PR watch: a request to watch until merge ${when} the review`, { hold: true, pr: { perm: "READ" } }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(when === "before" ? "merged" : undefined); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length > 0);
+    const renew = () => sql("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pullRequests[0].watch.requestedAt', '2099-01-01T00:00:00.000Z')");
+    if (when === "during") renew();
+    edit((s) => { s.hold = false; }); yield* until(over);
+    if (when === "at the end of") {
+      yield* tick2(w, wf); yield* until(over);
+      const hold = path.join(F, "hold-sign-in"); fs.writeFileSync(hold, ""); const look = yield* Effect.forkChild(tick2(w, wf));
+      yield* until(() => fs.readFileSync(path.join(F, "auth.log"), "utf8").split("t3rabbit watch").length === 3); renew(); fs.rmSync(hold); yield* Fiber.join(look);
+    }
+    yield* go(w, wf);
+    return [...eq("notice", w.starts.length, 1), ...eq("requests", watches(), when === "before" ? [] : ["merged"]), ...eq("still watched", currentWatch()?.until, "merged"), ...eq("turns", turns(w), ["review", "tell@T-author"])];
+  }))),
+  test("PR watch: a refusal leaves the usual messages and review", { refuseWatch: true, pr: { perm: "READ" } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(); yield* pushes(w, wf); return [...eq("notice", w.starts.length, 1), ...eq("result", said(w).length, 1), ...eq("left", stored("t3rabbit/watch/"), [])];
+  })),
+  ...["made public", "a stranger pushes"].map((how) => test(`PR watch: switch to checks while the review still runs when ${how}`, { hold: true, pr: { perm: "READ" } }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(); yield* on(w, wf); const before = push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1);
+    if (how === "made public") {
+      // Another PR needs a thread lookup, which fails after the change in visibility was seen.
+      opensPr(8); edit((s) => { s.prs[0].private = false; s.listDown = 1; });
+    } else {
+      const after = push(); edit((s) => { s.prs[0].activity = [{ by: "mallory", before, after }, { type: "branch_creation", by: "me", after: before }]; });
+    }
+    yield* tick2(w, wf); const during = watches(); edit((s) => { s.hold = false; }); yield* until(over);
+    return eq("before the reviewer finished", during, ["merged", "checks"]);
+  }))),
+  ...["cancelled", "stopped", "unwatched", "unlinked", "closed", "checks requested"].map((how) => test(`PR watch: ${how} during review`, { hold: true }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1);
+    const change = (to: string) => sql(`UPDATE orchestration_v2_projection_threads SET payload_json = ${to}`);
+    if (how === "stopped") change("json_remove(json_set(payload_json, '$.pullRequests[0].endedWatch', json_set(json_extract(payload_json, '$.pullRequests[0].watch'), '$.stoppedAt', '2026-01-01T00:00:00.000Z')), '$.pullRequests[0].watch')");
+    if (how === "unwatched") change("json_remove(json_set(payload_json, '$.pullRequests[0].endedWatch', json_extract(payload_json, '$.pullRequests[0].watch')), '$.pullRequests[0].watch')");
+    if (how === "unlinked") change("json_remove(payload_json, '$.pullRequests[0]')");
+    if (how === "checks requested") change("json_remove(payload_json, '$.pullRequests[0].watch.until')");
+    if (how === "cancelled") yield* wf.cancel(runsOf()[0].id);
+    if (how === "closed") edit((s) => { s.prs[0].state = "CLOSED"; });
+    edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
+    if (how === "stopped" || how === "unwatched") { push(); yield* go(w, wf); }
+    return [...eq("watches", watches(), how === "cancelled" || how === "closed" ? ["merged", "checks"] : ["merged"]), ...eq("left", stored("t3rabbit/watch/"), [])];
+  }))),
   // ---- Someone asks for a review
   test("an agent asks for a review of a PR in a repo on no list: once the user allows it, its thread gets the result, and GitHub nothing", FOREIGN, () => ({ tell: { reply: "ok" } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); const before = hub(), said1 = yield* asksFor(w, wf, `${url}/files?w=1#x`, "T-asks"); yield* go(w, wf); const early = turns(w); yield* allow(w, wf); yield* go(w, wf); const once = turns(w); push(); const back = later(20 * 60_000); yield* go(w, wf); back(); const [p = ""] = said(w);
@@ -654,7 +741,7 @@ const scenarios: any[] = [
   })),
   test("an agent asks for a review of the user's PR that another thread has: that makes the changes, the one that asked gets a report, and later pushes go by themselves", { threads: [thread(), ASKER] }, () => ({ review: [rev2([A]), rev2([])], tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); yield* asksFor(w, wf, url, "T-asks"); yield* go(w, wf); const once = turns(w); push(); yield* go(w, wf);
-    return [...eq("first", once.sort(), ["review", "tell@T-asks", "tell@T-author"]), ...eq("comments", comments().length, 1), ...eq("makes the changes", fixers(w), ["T-author"]), ...eq("then", turns(w).filter((t: string) => t.startsWith("review")).length, 2)];
+    return [...eq("only the automatic review", w.starts.map((t: any) => [t.thread, t.prompt.includes(pr().sha)]), [["T-author", true]]), ...eq("first", once.sort(), ["review", "tell@T-asks", "tell@T-author"]), ...eq("comments", comments().length, 1), ...eq("makes the changes", fixers(w), ["T-author"]), ...eq("then", turns(w).filter((t: string) => t.startsWith("review")).length, 2)];
   })),
   test("the user's PR in a repo that review leaves out: nothing until they ask, and then every push", { threads: [thread()] }, () => ({ review: [rev2([A]), rev2([])], tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); const before = turns(w); talks(COMMENT); yield* go(w, wf); const once = turns(w); push(); yield* go(w, wf);
@@ -867,9 +954,9 @@ const scenarios: any[] = [
   })),
   test("a stranger pushed to the user's PR, and another thread asks: each message needs its own yes, and one whose thread is gone needs another", { can: { mallory: "none" }, threads: [thread(), ASKER], reads: FOUND_A }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     const waiting = () => runsOf("t3rabbit-permission").filter((r: any) => r.status === "waiting"), say = Effect.fn(function* (one: any, choice: string) { yield* wf.signal({ runId: one.id, wait: "may it?" }, { choice }, { id: `m${++k}` }); yield* w.reaches(wf, one.id, ...ENDS); }), tells = () => turns(w).filter((one: string) => one.startsWith("tell"));
-    yield* on(w, wf); const { sha: was, activity } = pr(), sha = push(); edit((s) => { s.prs[0].activity = [{ by: "mallory", before: was, after: sha }, ...(activity ?? [{ type: "branch_creation", by: "me", after: was }])]; }); yield* asksFor(w, wf, url, "T-asks"); const back = later(6 * 60_000); yield* go(w, wf); const both2 = waiting(), isFor = (one: any) => one.key.endsWith(" T-asks");
+    yield* watching(); yield* on(w, wf); const { sha: was, activity } = pr(), sha = push(); edit((s) => { s.prs[0].activity = [{ by: "mallory", before: was, after: sha }, ...(activity ?? [{ type: "branch_creation", by: "me", after: was }])]; }); yield* asksFor(w, wf, url, "T-asks"); const back = later(6 * 60_000); yield* go(w, wf); const both2 = waiting(), isFor = (one: any) => one.key.endsWith(" T-asks");
     yield* say(both2.find((one: any) => !isFor(one)), "Don't"); yield* go(w, wf, 1); const still = waiting().map(isFor); yield* say(waiting()[0], "Send it"); edit((s) => { s.threads[1].archived = true; }); yield* go(w, wf, 2); const early = tells(), again = waiting(); yield* say(again[0], "Send it"); yield* go(w, wf, 2); back();
-    return [...eq("asked", both2.map(isFor).sort(), [false, true]), ...eq("after the no", still, [true]), ...eq("asked again", again.length, 1), ...eq("told", [early, tells()], [[], ["tell@T-author"]]), ...eq("makes the changes", fixers(w), []), ...eq("left", stored("t3rabbit/untold"), [])];
+    return [...eq("no watch", watches(), []), ...eq("no start notice", w.starts, []), ...eq("asked", both2.map(isFor).sort(), [false, true]), ...eq("after the no", still, [true]), ...eq("asked again", again.length, 1), ...eq("told", [early, tells()], [[], ["tell@T-author"]]), ...eq("makes the changes", fixers(w), []), ...eq("left", stored("t3rabbit/untold"), [])];
   }), READS),
   test("a stranger pushed to the user's PR, another thread asks, and only older findings are open: the report has nothing of theirs and needs no yes, also after a no to the other message", { can: { mallory: "none" }, threads: [thread(), ASKER], reads: { codex: [{ points: [A] }, { points: [], ...E1("still needed") }] } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); yield* settled(w, wf, 0, "mallory"); yield* allow(w, wf, "Don't"); yield* asksFor(w, wf, url, "T-asks"); const back = later(20 * 60_000); yield* go(w, wf); const asked2 = mayIt(); yield* allow(w, wf, "Don't"); yield* go(w, wf, 2); back();
@@ -1089,7 +1176,7 @@ const scenarios: any[] = [
   })),
   test("only once in full: a push while the reminder waits in the queue: the thread still has what it was told before that", {}, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: [{ reply: "" }, FIXES], remind: () => ({ reply: "", held: () => true }) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w, "remind").length === 1); const key = w.turns.at(-1).key; edit((s) => { s.queue = { "T-author": [[key, "x"]] }; }); push(); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 2); yield* until(over);
-    return [...eq("runs", runsOf("t3rabbit-message").map((one: any) => one.status), ["cancelled", "skipped"]), ...has("second", said(w)[1] ?? "", `${NEW}${told(1, TOLD_B)}\n\n${KNOWN}${named("Wrong value", "a.txt:1")}`)];
+    return [...eq("runs", afterStart().map((one: any) => one.status), ["cancelled", "skipped"]), ...has("second", said(w)[1] ?? "", `${NEW}${told(1, TOLD_B)}\n\n${KNOWN}${named("Wrong value", "a.txt:1")}`)];
   })),
   test("only once in full: a new thread pushes before T3Rabbit has looked whether it is done: the next message only names what it has", { threads: [] }, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); let back = later(61_000); yield* go(w, wf, 2); back(); back = later(12 * 60_000); yield* go(w, wf, 1); back(); const back2 = later(13 * 60_000), early = said(w).length; push(); yield* go(w, wf, 3); back2();
@@ -1367,8 +1454,8 @@ const scenarios: any[] = [
     return eq("comment", comments(), [{ at: "a.txt:1", says: "**Minor: T**\n\nWrong value", resolved: true, replies: ["No", "Dropped: ok"] }]);
   })))),
   (() => { let agent: any; return { name: "the computer crashes during a review: it goes on, and posts once", agent: (t: any) => (agent ??= by({ review: () => ({ ...rev2([A]), held: () => read().hold }), tell: FIXES }))(t), check: (w: any) => Effect.gen(function* () {
-    agent = undefined; reset({ hold: true }); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1); return []; }));
-    return yield* w.server(Effect.fn(function* (wf: any) { edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf); return [...eq("reviews", posted().length, 1), ...eq("comments", comments().length, 1), ...eq("turns", turns(w), ["review", "tell@T-author"])]; }));
+    agent = undefined; reset({ hold: true, dropReply: true }); yield* w.server(Effect.fn(function* (wf: any) { yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1); return []; }));
+    return yield* w.server(Effect.fn(function* (wf: any) { edit((s) => { s.hold = s.dropReply = false; }); yield* until(over); yield* go(w, wf); return [...eq("one start", w.starts.length, 1), ...eq("watches", watches(), ["merged", "checks"]), ...eq("reviews", posted().length, 1), ...eq("comments", comments().length, 1), ...eq("turns", turns(w), ["review", "tell@T-author"])]; }));
   }) }; })(),
   (() => { let agent: any; return { name: "the computer is off when something is pushed", agent: (t: any) => (agent ??= by({ review: rev2([]) }))(t), check: (w: any) => Effect.gen(function* () {
     agent = undefined; reset(); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); return []; })); push(); push();
@@ -1490,7 +1577,7 @@ const scenarios: any[] = [
   }))),
   test("out of usage, all that could read a reply: that news doesn't take back a message with findings that is still in the queue", () => ({ usage: allOut() }), () => ({ review: rev2([A]), replies: LIMIT, tell: { reply: "", held: () => read().busy } }), Effect.fn(function* (w: any, wf: any) {
     const says = RUNS(read().usage.codex[0].resetsAt); edit((s) => { s.busy = true; }); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 1); const { key } = w.turns.at(-1); edit((s) => { s.queue = { "T-author": [[key, "x"]] }; });
-    reply(0, "No"); yield* tick2(w, wf); yield* until(() => runsOf("t3rabbit-message")[1]?.status === "skipped"); const found = runsOf("t3rabbit-message")[0]?.status, check = checks(sha).at(-1); edit((s) => { s.busy = false; });
+    reply(0, "No"); yield* tick2(w, wf); yield* until(() => afterStart()[1]?.status === "skipped"); const found = afterStart()[0]?.status, check = checks(sha).at(-1); edit((s) => { s.busy = false; });
     return [...eq("news", news(w), [WAITS(says)]), ...eq("the findings", found, "waiting"), ...eq("check", check, `pending: ${says}`), ...has("the comment still has what is open", talk()[0] ?? "", "- **Open:** [T]")];
   })),
   test("out of usage, all of them, on a PR without a thread: it gets no new one for that", () => ({ usage: allOut(), threads: [] }), () => ({ review: LIMIT }), Effect.fn(function* (w: any, wf: any) {
@@ -1581,7 +1668,7 @@ const scenarios: any[] = [
 
   // ---- where it goes
   test("someone else's repo: only the thread is told", { pr: { perm: "READ", private: false } }, () => ({ review: rev2([A, B]), tell: { reply: "Skipped B, it is fine" }, replies: { ending: "failed", detail: "limit" } }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(over); return [...eq("news", news(w), [`> **T3Rabbit**\n\nStarted reviewing ${L7}.@T-author`]), ...eq("on GitHub", [posted(), comments(), checks()], [[], [], []]), ...has("private", said(w)[0]!, FIX_HERE), ...has("findings", said(w)[0]!, `${ONLY}\n\n- ${TOLD_A}\n\n- ${TOLD_B}`), ...eq("remembered", stored("t3rabbit/pr/")[0].answer, "Skipped B, it is fine")];
+    yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(over); return [...eq("no public watch", watches(), []), ...eq("notice", w.starts.map((t: any) => t.thread), ["T-author"]), ...eq("on GitHub", [posted(), comments(), checks()], [[], [], []]), ...has("private", said(w)[0]!, FIX_HERE), ...has("findings", said(w)[0]!, `${ONLY}\n\n- ${TOLD_A}\n\n- ${TOLD_B}`), ...eq("remembered", stored("t3rabbit/pr/")[0].answer, "Skipped B, it is fine")];
   })),
   test("someone else's repo: the next review knows what the agent said", { pr: { perm: "READ" } }, () => ({ review: [rev2([A, B]), rev2([], { earlier: { E1: { is: "fixed", reason: "" }, E2: { is: "dropped", reason: "" } } })], tell: [() => { push(); return { reply: "Skipped B, it is fine" }; }, { reply: "" }] }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf); const p = said(w, "review")[1]!; return [...has("points", p, "- E2 src/long.ts:50: **Major: T**\n  | \n  | Bad word"), ...has("answer", p, "Skipped B, it is fine"), ...has("message", said(w)[1]!, "nothing left to fix."), ...eq("no extra reading", said(w, "replies"), []), ...eq("kept", stored("t3rabbit/pr/")[0].kept, [])];
@@ -1610,7 +1697,7 @@ const scenarios: any[] = [
     return [...eq("reads", said(w, "replies").length, 1), ...has("points", p, "- E2 src/long.ts:50: **Major: T**\n  | \n  | Bad word"), ...has("answer", p, "Both are fine as they are"), ...eq("messages", said(w).length, 1), ...eq("left", [s.kept, s.answer, s.unread], [[], undefined, undefined]), ...eq("on GitHub", [posted(), comments(), checks()], [[], [], []])];
   })),
   test("someone else's repo: skipped with a bad one, the reviewer insists once", { pr: { perm: "READ" } }, () => ({ review: rev2([A, B]), tell: [{ reply: "No to both" }, { reply: "Still no" }], replies: { output: { rulings: { E1: { is: "still needed", reason: "It crashes" }, E2: { is: "dropped", reason: "Fair" } } } } }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); yield* go(w, wf, 7); return [...eq("reads", said(w, "replies").length, 1), ...eq("messages", said(w).length, 2), ...has("reply", said(w)[1]!, `${ASTRA}\n\nRead your replies on ${L7}: 1 finding. This change is still needed. ${FIX_HERE}`), ...has("details", said(w)[1]!, `${MINE}\n\n${KNOWN}- a.txt:1: T\n\n  Still needed: It crashes`), ...eq("kept", stored("t3rabbit/pr/")[0].kept, [{ where: "a.txt:1", problem: "**Minor: T**\n\nWrong value", insisted: true }]), ...eq("news", news(w).length, 1)];
+    yield* pushes(w, wf); yield* go(w, wf, 7); return [...eq("reads", said(w, "replies").length, 1), ...eq("messages", said(w).length, 2), ...has("reply", said(w)[1]!, `${ASTRA}\n\nRead your replies on ${L7}: 1 finding. This change is still needed. ${FIX_HERE}`), ...has("details", said(w)[1]!, `${MINE}\n\n${KNOWN}- a.txt:1: T\n\n  Still needed: It crashes`), ...eq("kept", stored("t3rabbit/pr/")[0].kept, [{ where: "a.txt:1", problem: "**Minor: T**\n\nWrong value", insisted: true }]), ...eq("one start", w.starts.length, 1)];
   })),
   test("someone else's repo: the review after an insisted one still has it", { pr: { perm: "READ" } }, () => ({ review: [rev2([A]), rev2([], E1("still needed"))], tell: [{ reply: "No" }, () => { push(); return { reply: "Did something else" }; }, { reply: "Leave me" }], replies: { output: { rulings: { E1: { is: "still needed", reason: "It crashes" } } } } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf, 8); return [...eq("reviews", said(w, "review").length, 2), ...has("answer", said(w, "review")[1]!, "Did something else"), ...eq("reads", said(w, "replies").length, 1), ...eq("messages", said(w).length, 3), ...eq("last", said(w)[2], `${ASTRA}\n\nReviewed ${L7}: 1 finding, 1 needs your decision. Nothing new.\n\n${LEAVE}a.txt:1: T`)];
@@ -1637,11 +1724,17 @@ const scenarios: any[] = [
   })),
   test("a security problem that the first reviewer finds stays off a public repo too", { pr: { private: false } }, () => ({ review: rev2([A, { ...B, isSecurity: true }]), replies: { ending: "failed", detail: "limit" } }), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w).length > 0); return [...eq("comments", comments().map((c: any) => c.says), ["**Minor: T**\n\nWrong value"]), ...eq("hidden", JSON.stringify(read().prs[0]).includes("Bad word"), false), ...has("message", said(w)[0] ?? "", "- src/long.ts:50: **Major · Security: T**\n\n  Bad word")]; })),
   test("a push while the reviewer reads the replies: the next review answers them", {}, () => ({ review: [rev2([A]), rev2([], E1("fixed"))], tell: [() => { reply(0, "No"); return { reply: "" }; }, { reply: "" }], replies: () => { push(); return { output: { rulings: { E1: { is: "still needed", reason: "x" } } } }; } }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); yield* go(w, wf, 6); return [...eq("comments", comments(), [{ at: "a.txt:1", says: "**Minor: T**\n\nWrong value", resolved: true, replies: ["No", "Fixed: because"] }]), ...eq("messages", said(w).length, 2), ...eq("check", checks().at(-1), "success: Nothing left to fix")]; })),
+  test("a new push takes back the queued start notice before the old review ends", { hold: true, newsHeld: true }, () => ({ review: { ...rev2([]), held: () => read().hold } }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => w.starts.length === 1 && said(w, "review").length === 1);
+    edit((s) => { s.queue = { "T-author": [[w.starts[0].key, "x"]] }; }); const sha = push(); yield* tick2(w, wf);
+    const first = runsOf("t3rabbit-message")[0].status; edit((s) => { s.hold = s.newsHeld = false; s.queue = {}; }); yield* until(over); yield* go(w, wf);
+    return [...eq("taken back", first, "cancelled"), ...eq("new notice", w.starts.map((t: any) => t.prompt.includes(sha)), [false, true]), ...eq("results", said(w).length, 1)];
+  })),
   test("news that waits in the queue is taken back once the review is done", { pr: { perm: "READ" } }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
-    edit((s) => { s.hold = true; s.newsHeld = true; }); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => news(w).length === 1 && said(w, "review").length === 1); const key = w.turns.find(isNews).key; edit((s) => { s.queue = { "T-author": [[key, "x"]] }; s.hold = false; }); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(over); edit((s) => { s.newsHeld = false; });
+    edit((s) => { s.hold = true; s.newsHeld = true; }); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => w.starts.length === 1 && said(w, "review").length === 1); const key = w.starts[0].key; edit((s) => { s.queue = { "T-author": [[key, "x"]] }; s.hold = false; }); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(over); edit((s) => { s.newsHeld = false; });
     return [...eq("runs", runsOf("t3rabbit-message").map((r: any) => r.status), ["cancelled", "skipped"]), ...eq("messages", said(w).length, 1)];
   })),
-  test("no news for a thread on a device that is off", { pr: { perm: "READ" }, threads: [], devices: [device("a")] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* on(w, wf); yield* go(w, wf, 1); edit((s) => { s.devices[0].status = "unreachable"; }); yield* go(w, wf, 1); push(); yield* go(w, wf, 2); t3.close(); return [...eq("reviews", said(w, "review").length, 1), ...eq("news", news(w), [])]; })),
+  test("no news for a thread on a device that is off", { pr: { perm: "READ" }, threads: [], devices: [device("a")] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* on(w, wf); yield* go(w, wf, 1); edit((s) => { s.devices[0].status = "unreachable"; }); yield* go(w, wf, 1); push(); yield* go(w, wf, 2); t3.close(); return [...eq("reviews", said(w, "review").length, 1), ...eq("starts", w.starts, []), ...eq("news", news(w), [])]; })),
   test("a message that a review leaves while threads are listed isn't lost", { threads: [] }, () => ({ review: rev2([A]), replies: () => ({ output: { rulings: { E1: { is: "still needed", reason: "x" } } }, held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); const back = later(61_000); yield* tick2(w, wf); yield* until(over); reply(0, "No"); edit((s) => { s.hold = true; }); yield* tick2(w, wf); yield* until(() => said(w, "replies").length === 1); const early = said(w).length;
     edit((s) => { s.threads = [thread()]; s.slowList = true; }); const { runId } = yield* wf.start("t3rabbit-watch", { scheduledAt: new Date(Date.now()).toISOString() }, { idempotencyKey: `slow${++k}` }); yield* until(() => read().listing === true); edit((s) => { s.hold = false; }); yield* until(() => runsOf()[1]?.status === "completed"); edit((s) => { s.slowList = false; }); yield* w.reaches(wf, runId, ...ENDS); yield* go(w, wf, 2); back();
@@ -1664,7 +1757,7 @@ const scenarios: any[] = [
   test("no thread has it: reviewed after a minute, and what it found opens a new one", { threads: [] }, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); const early = said(w, "review").length; let back = later(61_000); yield* go(w, wf, 2); back(); const kept = stored("t3rabbit/untold").length, soon = opened().length; back = later(12 * 60_000); yield* go(w, wf, 2); back(); back = later(20 * 60_000); yield* go(w, wf, 3); back();
     const [one] = opened();
-    return [...eq("early", early, 0), ...eq("comments", comments().length, 1), ...eq("model", w.turns[0]?.model.model, "gpt-6.3-astra"), ...eq("kept for a while", kept, 1), ...eq("no thread yet", soon, 0), ...eq("then one", opened().length, 1), ...eq("where", [one?.title, one?.project, one?.base, one?.local], ["Check 1 finding: Add it (app#7)", "p1", "origin/main", false]), ...has("text", one?.text ?? "", "left [1 minor comment]"), ...has("text", one?.text ?? "", "Check out the PR's branch"), ...eq("then none left", stored("t3rabbit/untold").length, 0), ...eq("turns", turns(w), ["review", "remind@T-new1"])];
+    return [...eq("no start", w.starts, []), ...eq("early", early, 0), ...eq("comments", comments().length, 1), ...eq("model", w.turns[0]?.model.model, "gpt-6.3-astra"), ...eq("kept for a while", kept, 1), ...eq("no thread yet", soon, 0), ...eq("then one", opened().length, 1), ...eq("where", [one?.title, one?.project, one?.base, one?.local], ["Check 1 finding: Add it (app#7)", "p1", "origin/main", false]), ...has("text", one?.text ?? "", "left [1 minor comment]"), ...has("text", one?.text ?? "", "Check out the PR's branch"), ...eq("then none left", stored("t3rabbit/untold").length, 0), ...eq("turns", turns(w), ["review", "remind@T-new1"])];
   })),
   test("the new thread is renamed at once: it still gets the next review", { threads: [] }, () => ({ review: [rev2([A, B]), rev2([], { earlier: { E1: { is: "fixed", reason: "" }, E2: { is: "fixed", reason: "" } } })] }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); let back = later(61_000); yield* go(w, wf, 2); back(); back = later(12 * 60_000); yield* tick2(w, wf); back(); edit((s) => { s.threads[0].title = "Mine now"; }); push(); back = later(13 * 60_000); yield* go(w, wf); back();
@@ -1691,6 +1784,24 @@ const scenarios: any[] = [
     return [...eq("soon", soon, 0), ...eq("then", opened().length, 1)];
   })),
   test("a thread that is linked while the review runs gets the message", { threads: [] }, () => ({ review: () => { edit((s) => { s.threads = [thread()]; }); return rev2([]); } }), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); const back = later(61_000); yield* go(w, wf); back(); return eq("turns", turns(w), ["review", "tell@T-author"]); })),
+  ...[false, true].map((first) => test(`PR creator: a more active thread watches both PRs and is listed ${first ? "first" : "last"}`, {}, () => ({
+    review: [rev2([A]), rev2([])], tell: [() => { reply(0, "No"); return { reply: "" }; }, FIXES], replies: STILL,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching();
+    const links = [url, url8].map((url, i) => ({ url, number: 7 + i, host: "github.com", repository: "me/app", source: "agent", linkedAt: ago(1), snapshot: null, stack: null, watch: { ...newWatch(ago(1)), until: "merged" } }));
+    const observer = thread({ threadId: "T-watching", updatedAt: ago(0), pullRequests: links.map(({ url, source }) => ({ url, source, watching: true })) });
+    const authors = [thread({ pullRequests: [{ url, source: "created" }] }), thread({ threadId: "T-eight", pullRequests: [{ url: url8, source: "created", watching: true }] })];
+    const db = new DatabaseSync(process.env.STEPS_DB!);
+    putThread(db, "T-watching", 0, { pullRequests: links }); putThread(db, "T-eight", 1, { pullRequests: [{ ...links[1], source: "created" }] }); db.close();
+    edit((s) => { s.threads = first ? [observer, ...authors] : [...authors, observer]; });
+    yield* pushes(w, wf); yield* go(w, wf, 2); opensPr(8); yield* go(w, wf); push(); yield* go(w, wf);
+    const told = () => said2(w, "tell").map((t: any) => t.thread);
+    const messages = told(), starts = w.starts.map((t: any) => t.thread), fixes = fixers(w);
+    edit((s) => { s.threads.find((t: any) => t.threadId === "T-author").pullRequests = []; }); push(); yield* go(w, wf);
+    return [...eq("starts", starts, ["T-author", "T-eight", "T-author"]), ...eq("finding and follow-up", fixes, ["T-author", "T-author"]),
+      ...eq("messages", messages, ["T-author", "T-author", "T-eight", "T-author"]), ...eq("after unlink", [w.starts.at(-1)?.thread, told().at(-1)], ["T-watching", "T-watching"]),
+      ...eq("only the first creator needed a watch", watches(), ["merged", "checks", "merged", "checks"])];
+  }))),
   test("two threads have it: the one that was active last", { threads: [thread(), thread({ threadId: "T-last", updatedAt: "2026-06-01T00:00:00Z" })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); return eq("turns", turns(w), ["review", "tell@T-last"]); })),
   test("one only has it by its stack: the other one, however old", { threads: [thread(), thread({ threadId: "T-stack", updatedAt: "2026-06-01T00:00:00Z", pullRequests: [{ url, source: "stack" }] })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); return eq("turns", turns(w), ["review", "tell@T-author"]); })),
   test("a helper has it: its thread", { threads: [thread({ threadId: "T-boss", pullRequests: [], model: "gpt-6.3-astra" }), thread({ threadId: "T-help", relationshipToParent: "subagent", parentThreadId: "T-boss" })] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); return [...eq("turns", turns(w), ["review", "tell@T-boss"]), ...eq("model", w.turns[0].model.model, "claude-opus-5-6")]; })),
@@ -1802,15 +1913,15 @@ const scenarios: any[] = [
   test("a thread that moved to another device", { threads: [thread({ archived: true, movedTo: { environmentId: "a", threadId: "a1" } })], devices: [device("a")] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { const t3 = yield* tools({ a: [thread({ threadId: "a1", pullRequests: [] })] }); yield* pushes(w, wf); t3.close(); return [...eq("turns", turns(w), ["review", "tell@a1"]), ...eq("where", w.turns[1].environment, "a")]; })),
   test("a device that can only be read is left out", { threads: [], devices: [{ ...device("a"), access: "read-only" }] }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { const t3 = yield* tools({ a: [thread({ threadId: "a1" })] }); yield* on(w, wf); push(); yield* tick2(w, wf); const back = later(61_000); yield* go(w, wf); back(); t3.close(); return eq("turns", turns(w), ["review"]); })),
   test("devices can't be listed: this computer's threads still get theirs, and the user hears of it", { linksDown: true }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); const got = turns(w); const back = later(45 * 60_000); yield* tick2(w, wf); yield* Effect.sleep(200); back(); return [...eq("turns", got, ["review", "tell@T-author"]), ...eq("warned", runsOf("t3rabbit-warning").length, 1)]; })),
-  test("a message that fails is sent again", {}, () => ({ review: rev2([]), tell: () => read().works ? { reply: "" } : { ending: "failed", detail: "overloaded" } }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); const first1 = said(w).length; edit((s) => { s.works = true; }); const back = later(6 * 60_000); yield* go(w, wf, 2); back(); return [...eq("first", first1 >= 1, true), ...eq("messages", new Set(said(w)).size, 1), ...eq("runs", runsOf("t3rabbit-message").length, 2), ...eq("left", stored("t3rabbit/untold"), [])]; })),
+  test("a message that fails is sent again", {}, () => ({ review: rev2([]), tell: () => read().works ? { reply: "" } : { ending: "failed", detail: "overloaded" } }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); const first1 = said(w).length; edit((s) => { s.works = true; }); const back = later(6 * 60_000); yield* go(w, wf, 2); back(); return [...eq("first", first1 >= 1, true), ...eq("messages", new Set(said(w)).size, 1), ...eq("runs", afterStart().length, 2), ...eq("left", stored("t3rabbit/untold"), [])]; })),
   test("the user stops the agent: it isn't sent again", {}, () => ({ review: rev2([A]), tell: { ending: "stopped", detail: "The turn was stopped." } }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); const back = later(2 * 60 * 60_000); yield* go(w, wf, 2); back(); return eq("messages", said(w).length, 1); })),
   test("an older message that still waits in the queue is taken back", {}, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: [() => ({ reply: "", held: () => true }), FIXES] }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w).length === 1); const key = w.turns.at(-1).key; edit((s) => { s.queue = { "T-author": [[key, "x"]] }; }); push(); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 2); yield* until(over);
-    return [...eq("runs", runsOf("t3rabbit-message").map((r: any) => r.status), ["cancelled", "skipped"]), ...has("message", said(w)[1]!, ": 2 findings. This review left [1 major comment]"), ...has("all of it, as the thread has had none", said(w)[1]!, `${ONLY}\n\n${NEW}${told(1, TOLD_B)}\n\n${OLD}${told(0, TOLD_A)}`)];
+    return [...eq("runs", afterStart().map((r: any) => r.status), ["cancelled", "skipped"]), ...has("message", said(w)[1]!, ": 2 findings. This review left [1 major comment]"), ...has("all of it, as the thread has had none", said(w)[1]!, `${ONLY}\n\n${NEW}${told(1, TOLD_B)}\n\n${OLD}${told(0, TOLD_A)}`)];
   })),
   test("an agent at work on an older message is not stopped", {}, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: [() => ({ reply: "", held: () => read().busy }), FIXES] }), Effect.fn(function* (w: any, wf: any) {
     edit((s) => { s.busy = true; }); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 1); push(); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 2); edit((s) => { s.busy = false; }); yield* until(over);
-    return [...eq("runs", runsOf("t3rabbit-message").map((r: any) => r.status), ["skipped", "skipped"]), ...has("what it is at already is only named", said(w)[1] ?? "", `${NEW}${told(1, TOLD_B)}\n\n${KNOWN}${named("Wrong value", "a.txt:1")}\n\n`)];
+    return [...eq("runs", afterStart().map((r: any) => r.status), ["skipped", "skipped"]), ...has("what it is at already is only named", said(w)[1] ?? "", `${NEW}${told(1, TOLD_B)}\n\n${KNOWN}${named("Wrong value", "a.txt:1")}\n\n`)];
   })),
   test("a message about a commit that is replaced by then isn't sent", { threads: [], devices: [device("a", "unreachable")] }, () => ({ review: [rev2([A]), rev2([], E1("fixed"))] }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); const back = later(61_000); yield* tick2(w, wf); yield* until(over); push(); yield* tick2(w, wf); yield* tick2(w, wf); back(); const b2 = later(3 * 61_000); yield* go(w, wf, 2); edit((s) => { s.threads = [thread()]; }); yield* go(w, wf, 2); b2(); return eq("messages", said(w).map((m: string) => m.includes("nothing left to fix")), [true]);
@@ -2673,6 +2784,22 @@ const scenarios: any[] = [
   test("use: Infinity: all on the list review", { threads: [SONNET] }, () => { const all = meet(3); return { review: (t: any) => all(t, rev2([])) }; }, Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); return [...eq("models", models(w).sort(), ["review 2: gemini-4-neon", "review 3: claude-opus-5-6", "review: gpt-6.3-astra"]), ...has("message", said(w)[0] ?? "", `${ASTRA}, ${NEON} and Claude Opus 5.6\n\n`)];
   }), listed('"astra", "neon", "opus", "neon@antigravity"', "Infinity")),
+  test("matching duplicates uses low on the security list and its replacement, without changing either review", { threads: [SONNET] }, () => ({
+    review: rev2([A]), security: { output: { points: [A] } }, same: (t: any) => t.model.instanceId === "antigravity" ? LIMIT : { output: { same: [["F1", "F2"]] } }, tell: FIXES,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf);
+    const options = ({ model }: any) => [model.instanceId, ...model.options.map(({ id, value }: any) => `${id} ${value}`)];
+    return [...eq("reviews", w.turns.filter((t: any) => t.model).map(options).sort(), [["antigravity", "thought_level xhigh"], ["codex", "reasoningEffort medium", "serviceTier default"]]),
+      ...eq("matching", w.asides.map(options), [["antigravity", "thought_level low"], ["claudeAgent", "effort low"]]), ...eq("comments", comments().length, 1)];
+  }), both(listed('"astra:medium"'), secures('"neon:xhigh", "opus:medium"', ", always: true"))),
+  test("matching duplicates leaves the default at high when it lacks low and preserves other options on its fallback", {
+    providers: [CODEX, { ...OPENCODE, models: [{ id: "omlx/qwen4-35b", options: [{ id: "variant", values: ["medium", "high"] }] }] }],
+    projects: [{ ...HOME_PROJECT, defaultModelSelection: { instanceId: "opencode", model: "omlx/qwen4-35b", options: [{ id: "variant", value: "high" }] } }, APP],
+    fallbackModel: { instanceId: "codex", model: "gpt-6.3-astra", options: [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "priority" }] },
+  }, () => ({ review: rev2([A]), security: { output: { points: [A] } }, same: (t: any) => t.model.instanceId === "opencode" ? LIMIT : { output: { same: [["F1", "F2"]] } }, tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf);
+    return [...eq("matching", w.asides.map((t: any) => t.model.options), [[{ id: "variant", value: "high" }], [{ id: "reasoningEffort", value: "low" }, { id: "serviceTier", value: "priority" }]]), ...eq("comments", comments().length, 1)];
+  }), both(listed('"astra"'), secures('"default"', ", always: true"))),
   test("two reviewers find the same problem: one comment names both", { threads: [SONNET] }, () => ({ review: (t: any) => rev2(/astra/.test(t.model.model) ? [A, C] : [{ ...A, problem: "Not the right value", severity: "major" }]), same: { output: { same: [["F1", "F3"]] } }, tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); const [one] = w.asides.filter((t: any) => stepOf(t) === "which are the same");
     return [...eq("comments", comments().map((c: any) => c.says), ["**README.md:1**\n\n**Minor: T**\n\nSay so", "**Major: T**\n\nNot the right value"]), ...eq("signed", signers(), ["GPT-6.3 Astra", `GPT-6.3 Astra and ${NEON}`]), ...eq("in a thread of its own", [one?.own, one?.prompt.includes("/pull/")], [undefined, false]), ...has("message", said(w)[0] ?? "", "1 major, 1 minor")];
@@ -3401,7 +3528,7 @@ const scenarios: any[] = [
   ...["late", "hours late", "late, and its database can't be read for a while,"].map((how) => test(`as new: T3 Code is ${how} with the cleanup of a cancelled review: what the new one says stays, and an old message goes without waiting for it`, { threads: [thread()], hold: true }, () => ({ review: [rev2([A]), { ...rev2([]), held: () => true }, rev2([], E1("fixed"))], tell: [{ reply: "", held: () => read().hold === true }, { reply: "" }] }), Effect.fn(function* (w: any, wf: any) {
     yield* queued(w, wf); const sha = push(); let back = later(3 * 60_000); yield* tick2(w, wf); yield* tick2(w, wf); back(); yield* until(() => said(w, "review").length === 2);
     const { id } = runsOf()[1], cleaned = () => sql(`SELECT status FROM workflow_steps WHERE run_id = '${id}' AND name = 'onEnd'`)[0]?.status, isDue = (ended: string) => sql(`UPDATE workflow_steps SET status = 'failed', attempts = 1, ended_at = ${ended} WHERE run_id = '${id}' AND name = 'onEnd'`), isLate = how === "hours late", file = path.join(t3Folder, "userdata/statev2.sqlite");
-    yield* wf.cancel(id, "x"); yield* until(() => cleaned() === "completed"); isDue(`'${new Date(Date.now() + DAY).toISOString()}'`); renamed("me/new"); const message = () => runsOf("t3rabbit-message")[0].status, before = message(); back = later(4 * 60_000); yield* tick2(w, wf); yield* tick2(w, wf); if (how.includes("database")) { fs.renameSync(file, `${file}.away`); yield* tick2(w, wf); fs.renameSync(`${file}.away`, file); } back();
+    yield* wf.cancel(id, "x"); yield* until(() => cleaned() === "completed"); isDue(`'${new Date(Date.now() + DAY).toISOString()}'`); renamed("me/new"); const message = () => afterStart()[0].status, before = message(); back = later(4 * 60_000); yield* tick2(w, wf); yield* tick2(w, wf); if (how.includes("database")) { fs.renameSync(file, `${file}.away`); yield* tick2(w, wf); fs.renameSync(`${file}.away`, file); } back();
     const during = [message(), runsOf().length]; edit((s) => { s.hold = false; s.queue = {}; }); if (isLate) yield* goesAt(w, wf, 65, 67); const was = isLate ? [lastOn(sha), stored("t3rabbit/pr/")] : []; isDue("NULL"); yield* wf.sweep; yield* until(() => cleaned() === "completed"); const then = isLate ? [lastOn(sha), stored("t3rabbit/pr/")] : []; yield* goesAt(w, wf, ...(isLate ? [69, 71] : [5, 7]));
     return [...eq("before the cleanup is done", [before, ...during], ["waiting", "cancelled", 2]), ...eq("cleaned", cleaned(), "completed"), ...eq("changed by it", then, was), ...eq("reviews", runsOf().map((one: any) => one.status), ["completed", "cancelled", "completed"]), ...eq("last", lastOn(sha), ["me/new", "success: Nothing left to fix"])];
   }))),
@@ -3412,8 +3539,8 @@ const scenarios: any[] = [
   }), READS),
   test("the user's PR is merged while its message waits in the queue, and 500 newer messages wait too: it is taken back", { threads: [thread()], hold: true }, () => ({ review: rev2([A]), tell: { reply: "", held: () => read().hold === true } }), Effect.fn(function* (w: any, wf: any) {
     yield* queued(w, wf); edit((s) => { s.prs[0].state = "MERGED"; }); const names = sql("SELECT name FROM pragma_table_info('workflow_runs')").map((one: any) => one.name), as: Record<string, string> = { run_id: "'fake' || n", idempotency_key: "'PR_x@' || n || ' T-x'", started_at: "'2099-01-01T00:00:00.000Z'" };
-    sql(`WITH RECURSIVE many(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM many WHERE n < 500) INSERT INTO workflow_runs (${names.join(", ")}) SELECT ${names.map((one: string) => as[one] ?? `r.${one}`).join(", ")} FROM workflow_runs r, many WHERE r.workflow = 't3rabbit-message'`);
-    const many = runsOf("t3rabbit-message").filter((one: any) => one.status === "waiting").length; yield* tick2(w, wf); sql("DELETE FROM workflow_runs WHERE run_id LIKE 'fake%'"); const now = runsOf("t3rabbit-message").map((one: any) => one.status); edit((s) => { s.hold = false; }); return [...eq("waiting", many, 501), ...eq("then", now, ["cancelled"])];
+    sql(`WITH RECURSIVE many(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM many WHERE n < 500) INSERT INTO workflow_runs (${names.join(", ")}) SELECT ${names.map((one: string) => as[one] ?? `r.${one}`).join(", ")} FROM workflow_runs r, many WHERE r.workflow = 't3rabbit-message' AND r.status = 'waiting'`);
+    const many = afterStart().filter((one: any) => one.status === "waiting").length; yield* tick2(w, wf); sql("DELETE FROM workflow_runs WHERE run_id LIKE 'fake%'"); const now = afterStart().map((one: any) => one.status); edit((s) => { s.hold = false; }); return [...eq("waiting", many, 501), ...eq("then", now, ["cancelled"])];
   })),
   ...["was shown before", "wasn't shown yet"].map((how) => test(`as new: T3 Code gets to the cleanup of a cancelled review that ${how} after more than an hour, and GitHub takes long to answer that: the new one only starts after it, so what that says stays`, {}, () => ({ review: [{ ...rev2([]), held: () => true }, rev2([])] }), Effect.fn(function* (w: any, wf: any) {
     const gate = path.join(F, "gate"), stands = () => fs.existsSync(`${gate}.at`); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); const back = later(61_000); yield* tick2(w, wf); back(); yield* until(() => said(w, "review").length === 1);
@@ -3438,7 +3565,7 @@ const scenarios: any[] = [
     return [...eq("stood still", stood, true), ...eq("meanwhile", during, ["running", "reviewing"]), ...eq("then", [cleaned(), its().is, its().failed ?? null], ["completed", "ended", null]), ...eq("last", lastOn(sha), ["me/app", "error: The review was cancelled."])];
   }), (s) => s.replace("      const off = whyOff(pr, now);\n      const isWaiting", (is) => `      yield* Effect.promise(async () => { const fs = await import("node:fs"), gate = process.env.FAKE + "/gate"; if (!fs.existsSync(gate) || fs.existsSync(gate + ".at")) return; fs.writeFileSync(gate + ".at", ""); while (fs.existsSync(gate)) await new Promise((go) => setTimeout(go, 20)); });\n${is}`)),
   test("as new: a fix for a teammate's PR waits in a thread's queue, the repo gets a name that nobody follows, and someone asks for a review there, all before a look: that look takes the fix back, and the ask counts", { ...THEIRS, threads: [thread()], hold: true, pr: { by: "octocat", private: false } }, () => ({ review: [rev2([{ ...A, isSecurity: true }]), rev2([])], tell: { reply: "", held: () => read().hold === true } }), Effect.fn(function* (w: any, wf: any) {
-    yield* queued(w, wf); const before = runsOf("t3rabbit-message")[0]?.status, isFix = said(w)[0]?.includes(FIX_HERE); renamed("you/new"); const back = later(12 * 60_000); talks(COMMENT, { url: "https://github.com/you/new/pull/7", pr: "PR_0" }); yield* tick2(w, wf); back(); const its = stored("t3rabbit/pr/")[0], then = [runsOf("t3rabbit-message")[0]?.status, its.asks?.length, its.closed ?? null]; edit((s) => { s.hold = false; s.queue = {}; }); yield* goesAt(w, wf, 14, 25);
+    yield* queued(w, wf); const before = afterStart()[0]?.status, isFix = said(w)[0]?.includes(FIX_HERE); renamed("you/new"); const back = later(12 * 60_000); talks(COMMENT, { url: "https://github.com/you/new/pull/7", pr: "PR_0" }); yield* tick2(w, wf); back(); const its = stored("t3rabbit/pr/")[0], then = [afterStart()[0]?.status, its.asks?.length, its.closed ?? null]; edit((s) => { s.hold = false; s.queue = {}; }); yield* goesAt(w, wf, 14, 25);
     return [...eq("before", [before, isFix], ["waiting", true]), ...eq("after that look", then, ["cancelled", 1, null]), ...eq("reviews", runsOf().length, 2), ...eq("refused", runsOf("t3rabbit-no-review").length, 0)];
   }), TEAM),
   test("as new: GitHub can't tell yet whether someone is on the team, the repo gets a name that nobody follows, and someone asks for a review there: it gets one", { threads: [ASKER], reads: { codex: { points: [] } } }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
@@ -3663,7 +3790,7 @@ const scenarios: any[] = [
     if (more === null) fs.writeFileSync(path.join(t3Folder, "userdata/server-runtime.json"), ""); else answersAt(usual, t3Folder, process.pid, more);
     edit((s) => { s.busy = true; s.port = usual; }); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 1); const { key } = w.turns.at(-1); edit((s) => { s.queue = { "T-author": [[key, "x"]] }; });
     push(); yield* tick2(w, wf); yield* until(() => runsOf()[1]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 2); edit((s) => { s.busy = false; }); yield* until(over);
-    return [...eq("reviews", runsOf().map((r: any) => r.status), ["completed", "completed"]), ...eq("comments", comments().length, 2), ...eq("messages", runsOf("t3rabbit-message").map((r: any) => r.status), ["skipped", "skipped"])];
+    return [...eq("reviews", runsOf().map((r: any) => r.status), ["completed", "completed"]), ...eq("comments", comments().length, 2), ...eq("messages", afterStart().map((r: any) => r.status), ["skipped", "skipped"])];
   }))),
 ];
 

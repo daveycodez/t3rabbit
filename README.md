@@ -28,6 +28,11 @@ Answers to replies say "AI reply by" there. Where no model is named, it says "Au
 - **One comment shows how the PR stands:** It says what is still open, what needs your decision and how much is fixed. T3Rabbit posts it with the first review, also when nothing is found, and edits it from then on. The "T3Rabbit" check and the message to your agent have the same counts, in the same words.
 - **Replies:** Reply to a comment and T3Rabbit answers. If it still wants the change, it says so once more, and then it's up to you. The PR's comment, the check and the next message say "needs your decision" until you resolve the comment, or reply what you want.
 - **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
+- **Your agent hears when an automatic full review starts** on your PR, once per commit, even if T3Rabbit posts a check. Read-only reviews skip this notice. The notice links to the PR and the commit and covers the security review too. It tells the agent to wait for the review result before declaring the PR ready or stopping the watch, even if CI passes.
+- **Keeping your thread in Working** depends on a PR watch. For full reviews in private repos, T3Rabbit tries to watch a directly linked local thread until merge, even if checks have passed or there are none. It switches its own watch to checks after review and fixes. It leaves your own watch until merge alone and never merges the PR. It won't restart an ended watch on later pushes, including one you or your agent stopped.
+- **After a fix or reply**, T3Rabbit asks the agent to leave the PR pending until the new push is reviewed or the reviewer rules on a finding the agent declined. The ruling can come without another message. If the reviewer insists and the agent declines again, T3Rabbit tells the agent to ask you to decide.
+- **Watching can wake your agent.** Even if there was no watch before, the checks watch stays on. T3 Code can send it check updates and other people's comments outside T3Rabbit's permission checks. You can stop watching at any time. T3Rabbit skips public repos and read-only reviews and switches its own watch to checks if the repo becomes public or an untrusted person pushes.
+- **Several threads:** The thread that opened the PR gets the review, even if another thread watched it more recently. If no eligible creator is linked, the most recently active thread with a direct link takes its place.
 - **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
 - **Any other PR:** It gets one review each time you [ask for it](#asking-for-a-review).
@@ -283,6 +288,8 @@ A level can follow a colon: `"neon:xhigh"`, or `"opus@antigravity:high"` with a 
 
 If you mistype a level after a colon, T3 Code shows a warning, and the model runs at `defaultEffort`, as some models have a colon in their name. T3 Code's default model runs as you set it there.
 
+Only when matching duplicate findings, T3Rabbit asks for `low` if the selected model offers it. Otherwise it keeps the usual level. The same applies to a replacement model.
+
 #### Security reviews
 
 `securityReviewers` works the same way. They go to other models than the normal review, if there are any. A security review looks for every security problem, however rare. It says how each could happen, who could be harmed, how badly and the smallest safe fix. A failure or a wrong setting alone doesn't make it a security problem.
@@ -361,6 +368,8 @@ No test can get to the real GitHub: they have no sign-in and no way to go online
 Run the full suite locally before opening a PR. On PRs, GitHub checks syntax and whitespace without downloading T3 Code. The Tests workflow runs the full suite daily and on request against both T3 Code's latest release and its `main` branch.
 
 T3 Code has no way yet for a workflow to delete the threads it made, or to take back a message that still waits. For those two, T3Rabbit [uses parts of T3 Code](https://github.com/daveycodez/t3rabbit/issues/12) that can change with any update. If they aren't as it knows them, it leaves old threads and messages where they are, and that stops no review.
+
+To change a PR watch, T3Rabbit uses the app's connection. It reads the thread and the receipt of its own request to check that nobody asked for the watch again. If it can't tell, it leaves the watch alone and reviews go on.
 
 Reviews themselves use one such part: T3Rabbit reads T3 Code's settings the way its app does, to see which models are off and which is the default. If an update changes that, reviews wait until it works again, and T3 Code shows a warning. T3Rabbit has "No project" made in the same way. If that no longer works, T3 Code asks you to pick "No project" for a new thread, which makes it too.
 
