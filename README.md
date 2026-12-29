@@ -17,7 +17,11 @@ Reviews your pull requests with the AI subscriptions you already use in [T3 Code
 
 Reviewers look for real bugs, broken callers and changes that miss the point of the PR. They also flag code and tests the PR can do without. To ask for a test, they have to say what could break and why the checks you have would miss it.
 
-The agent checks severity and actual impact against your request and the current code. It declines nits in one line. Rare cases and a bare “add a test” count as nits. A real security problem or risk of serious harm never does.
+General reviewers reconstruct the goal, exclusions and available checks. They trace the main use case from a real caller through defaults and supported settings, including assumptions in passing mocks. A broken promise blocks the change. On later pushes they can follow unchanged code, but new findings must come from the change.
+
+For trusted automatic reviews of your own PRs, T3Rabbit can select up to five statements from the PR description, commit subjects and changed documentation. It matches requests and recent corrections locally in the unique creator thread. Only the selected repository text goes to the general reviewers. Conversation text, search terms and message metadata stay out of the review. This needs a direct local creator link and matching account, pusher, repository, branch and commit. If any check fails or the four-second lookup times out, the review goes ahead without this context. It uses the same reviewer turns.
+
+The agent checks severity and actual impact against your request and the current code. It verifies each fix and the affected workflow directly. At handoff it reports the outcome, what it actually checked and any remaining gaps. It declines nits in one line. Rare cases and a bare “add a test” count as nits. A real security problem or risk of serious harm never does.
 
 Before fixing, the agent is asked to record `git diff --shortstat` against the PR's merge base and compare against that same base after each batch and before pushing. If the fixes grow the PR meaningfully, it should stop, show you both sizes and wait for your decision. This is an instruction to the agent. There is no numerical cutoff or limit on review rounds.
 
