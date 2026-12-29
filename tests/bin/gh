@@ -116,6 +116,7 @@ if (a.join(" ") === "api user") {
   } else if (q.includes("unfinished:")) {
     say({ node: { state: mine.state, unfinished: { nodes: (mine.reviews ?? []).filter((r) => r.state === "PENDING").map(({ id }) => ({ id })) } } });
   } else if (q.includes("drafts:")) {
+    fs.appendFileSync(path.join(F, "gh.log"), "all that is posted\n");
     const all = mine.reviews ?? [], threads = mine.threads ?? [], to = v.before ? +v.before : threads.length, from = Math.max(0, to - 100); say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}` }, reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, reviewThreads: { pageInfo: { hasPreviousPage: from > 0, startCursor: String(from) }, nodes: threads.slice(from, to).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map(written) } })) } } });
   } else if (q.includes("reviewThreads(")) {
     const from = v.after ? +v.after : 0, to = from + (s.page ?? 3), all = mine.threads ?? [];

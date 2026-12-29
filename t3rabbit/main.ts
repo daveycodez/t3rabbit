@@ -1079,8 +1079,7 @@ const waitIn = (sent: ReadonlyArray<Sent>, now: number, window: number, most: nu
   return 0;
 };
 /** How long it takes until so many posts have room, and GitHub doesn't block the account any more. */
-const waitToPost = (db: DatabaseSync, now: number, posts: number) => {
-  const sent = sentIn(db, now);
+const waitToPost = (db: DatabaseSync, sent: ReadonlyArray<Sent>, now: number, posts: number) => {
   const of = (one: Sent) => one.posts;
   return Math.max(0, (blockIn(db)?.until ?? 0) - now, spentUntil(db, "graphql") - now, spentUntil(db, "rest") - now, waitIn(sent, now, HOUR, postsAnHour(), posts, of), waitIn(sent, now, MINUTE, postsAMinute(), posts, of));
 };
@@ -1088,8 +1087,7 @@ const waitToPost = (db: DatabaseSync, now: number, posts: number) => {
  * How long it takes until there is room for so many more requests, which take `ms` in all. `part` is how much of the limits
  * they may use. If they take more than that by themselves, nothing else may count any more.
  */
-const waitForRoom = (db: DatabaseSync, now: number, api: Api, part: number, asks: number, points: number, ms: number | null) => {
-  const sent = sentIn(db, now);
+const waitForRoom = (sent: ReadonlyArray<Sent>, now: number, api: Api, part: number, asks: number, points: number, ms: number | null) => {
   const its = (what: "cost" | "points" | "ms") => (one: Sent) => (one.api === api ? one[what] : 0);
   const wait = (window: number, limit: number, more: number, of: (one: Sent) => number) => waitIn(sent, now, window, share(limit) * part, Math.min(more, share(limit) * part), of);
   return Math.max(
@@ -1105,14 +1103,14 @@ const waitToSend = (db: DatabaseSync, now: number, api: Api, posts: number, part
   const sent = sentIn(db, now);
   const lastPost = posts === 0 ? undefined : sent.find((one) => one.posts > 0);
   return Math.max(
-    posts === 0 ? 0 : waitToPost(db, now, posts),
+    posts === 0 ? 0 : waitToPost(db, sent, now, posts),
     (blockIn(db)?.until ?? 0) - now,
     spentUntil(db, api) - now,
     // One after another, also with another T3 Code on this computer.
     sent.some((one) => one.isOver === 0 && Math.abs(now - one.at) < LOST) ? 200 : 0,
     // GitHub wants a second between two that change something.
     lastPost === undefined ? 0 : Math.min(1000, lastPost.at + 1000 - now),
-    waitForRoom(db, now, api, part, 1, posts > 0 ? 5 : 1, ms),
+    waitForRoom(sent, now, api, part, 1, posts > 0 ? 5 : 1, ms),
   );
 };
 const hourly = (one: Sent) => (one.api === "graphql" ? one.cost : 0);
@@ -1200,12 +1198,13 @@ const whenRoom = <A, E, R>(posts: number, work: Effect.Effect<A, E, R>): Effect.
         for (;;) {
           const { full, wait } = yield* counts((db) => {
             const now = Date.now();
-            const last = sentIn(db, now).slice(0, 10);
+            const sent = sentIn(db, now);
+            const last = sent.slice(0, 10);
             const asks = AT_ONCE * 2 ** Math.min(tries, 1);
             const ms = asks * Math.max(TAKES / 2, last.reduce((sum, one) => sum + one.ms, 0) / Math.max(1, last.length));
             isLong = tries > 1 || ms >= share(60_000);
-            const full = waitToPost(db, now, Math.min(posts, postsAMinute()));
-            return { full, wait: Math.max(full, ...(["graphql", "rest"] as const).map((api) => waitForRoom(db, now, api, 1, asks, 2 * asks, isLong ? Infinity : ms))) };
+            const full = waitToPost(db, sent, now, Math.min(posts, postsAMinute()));
+            return { full, wait: Math.max(full, ...(["graphql", "rest"] as const).map((api) => waitForRoom(sent, now, api, 1, asks, 2 * asks, isLong ? Infinity : ms))) };
           });
           isFull = full > 0 || wait > MINUTE;
           mine.isWaiting = wait > 0 && !isFull;
@@ -2289,34 +2288,28 @@ const Posted = Schema.Struct({ url: Schema.String, gone: Schema.String, loose: S
 const postReview = (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) =>
   inTurn(postsIn(points.length), "waits", postNow(pr, runId, says, points, diff));
 const postNow = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runId: string, says: string, points: ReadonlyArray<Point & { readonly by: string }>, diff: string) {
-  const look = Effect.gen(function* () {
-    const all: Array<any> = [];
-    for (let before: string | null = null; ; ) {
-      const { viewer, node }: any = yield* graphql(
-        `query($id: ID!, $before: String) {
-          viewer { id }
-          node(id: $id) { ... on PullRequest {
-            baseRepository { id }
-            reviews(last: 100) { nodes { url body state lastEditedAt author { ... on User { id } } } }
-            drafts: reviews(last: 1, states: PENDING) { nodes { id } }
-            reviewThreads(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { comments(first: 1) { nodes { body lastEditedAt author { ... on User { id } } } } } }
-          } }
-        }`,
-        { id: pr.id, before },
-      );
-      all.push(...node.reviewThreads.nodes.map((thread: any) => thread.comments.nodes[0]));
-      // A review can be more than that by itself.
-      if (node.reviewThreads.pageInfo.hasPreviousPage) {
-        before = node.reviewThreads.pageInfo.startCursor;
-        continue;
-      }
-      const computer = yield* computerIn(node.baseRepository, viewer);
-      // Others can copy a note, and edit what it is on.
-      const own = [...node.reviews.nodes, ...all].filter((one) => one?.author?.id === viewer.id && one.lastEditedAt === null);
-      return { computer, own, hasDraft: node.drafts.nodes.length > 0, find: (note: string) => own.find(({ body }) => body.trim().endsWith(note.trim())) };
-    }
-  });
-  const { computer, own: posts, hasDraft, find } = yield* look;
+  const threads: Array<any> = [];
+  let found: any;
+  // A review can have more than 100 comments by itself.
+  do {
+    found = yield* graphql(
+      `query($id: ID!, $before: String) {
+        viewer { id }
+        node(id: $id) { ... on PullRequest {
+          baseRepository { id }
+          reviews(last: 100) { nodes { url body state lastEditedAt author { ... on User { id } } } }
+          drafts: reviews(last: 1, states: PENDING) { nodes { id } }
+          reviewThreads(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { comments(first: 1) { nodes { body lastEditedAt author { ... on User { id } } } } } }
+        } }
+      }`,
+      { id: pr.id, before: found?.node.reviewThreads.pageInfo.startCursor ?? null },
+    );
+    threads.push(...found.node.reviewThreads.nodes);
+  } while (found.node.reviewThreads.pageInfo.hasPreviousPage);
+  const { viewer, node } = found;
+  const computer = yield* computerIn(node.baseRepository, viewer);
+  // Others can copy a note, and edit what it is on.
+  const posts = [...node.reviews.nodes, ...threads.map((thread) => thread.comments.nodes[0])].filter((one) => one?.author?.id === viewer.id && one.lastEditedAt === null);
   /** The note of the review itself. It also says which points got no comment, as their comments can't be told apart later. */
   const reviewNote = (nths: ReadonlyArray<number>) => mark(`${runId}#${nths.join(",")}`, "review", computer);
   const noteOf = (nth: number) => mark(`${runId}#${nth}`, "comment", computer);
@@ -2330,11 +2323,11 @@ const postNow = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runI
   let gone = yield* mayNotWrite(pr);
   if (gone !== "") return { url: "", gone, loose: [] };
   const inTheWay = Effect.fail(new OwnReview());
-  if (hasDraft) return yield* inTheWay;
+  if (node.drafts.nodes.length > 0) return yield* inTheWay;
   /** Goes on if GitHub didn't take something for what is in it. After anything else, the next try starts over. */
   const onlyRefused = Effect.fn(function* (error: Error & { readonly stdout?: string }) {
     if (!error.message.includes("(HTTP 422)") && !/"type":\s*"UNPROCESSABLE"/.test(error.stdout ?? "")) return yield* Effect.fail(error);
-    if ((yield* look).hasDraft) return yield* inTheWay;
+    if (yield* hasOwnReview(pr.id)) return yield* inTheWay;
   });
   /** Before anyone else can edit it. */
   const keep = (comments: ReadonlyArray<{ readonly id: string; readonly body: string }>) =>
@@ -2363,7 +2356,7 @@ const postNow = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], runI
   const onLines: Array<{ readonly nth: number; readonly path: string; readonly named: string; readonly thread: { readonly path: string; readonly body: string; readonly line: number; readonly startLine?: number | null } }> = [];
   for (const [nth, { where: at, problem, by }] of points.entries()) {
     // It was posted before this was cut off.
-    if (find(noteOf(nth))) continue;
+    if (posts.some(({ body }) => body.trim().endsWith(noteOf(nth).trim()))) continue;
     const where = cutTo(at, 1000);
     const words = cutTo(problem, COMMENT_ROOM);
     const bodyOf = (says: string) => `${labeled(by)}${says}${noteOf(nth)}`;
