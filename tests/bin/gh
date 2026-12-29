@@ -22,13 +22,13 @@ const v = {}; a.forEach((x, i) => { if (a[i - 1] === "-f" || a[i - 1] === "-F") 
 if (a.includes("--input")) { const { variables, ...body } = JSON.parse(a[a.indexOf("--input") + 1]); Object.assign(v, variables, body); for (const x in v) if (v[x] === null) delete v[x]; }
 /** What a question costs, as GitHub counts it: by how many lists it has to read. */
 const COSTS = / rateLimit \{ cost \} \}$/, asksCost = COSTS.test(v.query ?? ""), cost = Math.max(1, Math.round((v.query?.match(/ID:/g)?.length ?? 0) * 2 / 100)); if (asksCost) v.query = v.query.replace(/ ?rateLimit \{ cost \} \}$/, "}");
-/** In a test with a clock of its own, all that GitHub gets is noted, and takes some of its time. A review counts as a post, and so does each of its comments. */
+/** In a test with a clock of its own, all that GitHub gets is noted, and takes some of its time. That of a clone is git's. A review counts as a post, and so does each of its comments. */
 const C = path.join(F, "clock"), ahead = fs.existsSync(C) ? Number(fs.readFileSync(C, "utf8")) : 0, isPost = v.query === undefined ? a.includes("--input") : v.query.includes("mutation"), refused = s.blocks !== undefined && (isPost || s.blocks.all) && (s.blocks.nth === undefined ? Date.now() + ahead < s.blocks.until : s.blocks.nth++ % 2 === 0);
-if (fs.existsSync(C)) { const at = Date.now() + ahead, ms = s.takes ?? 200 + (Math.floor(at) * 7919) % 700; fs.writeFileSync(`${C}.gh`, String(ahead + ms)); fs.renameSync(`${C}.gh`, C); fs.appendFileSync(path.join(F, "sent.log"), JSON.stringify({ at, ms, api: a[1] === "graphql" ? "graphql" : "rest", cost, points: isPost ? 5 : 1, posts: isPost ? 1 + (v.threads?.length ?? 0) : 0, refused }) + "\n"); }
+if (fs.existsSync(C)) { const at = Date.now() + ahead, ms = a[0] === "repo" ? 0 : s.takes ?? 200 + (Math.floor(at) * 7919) % 700; fs.writeFileSync(`${C}.gh`, String(ahead + ms)); fs.renameSync(`${C}.gh`, C); fs.appendFileSync(path.join(F, "sent.log"), JSON.stringify({ at, ms, api: a[1] === "graphql" ? "graphql" : "rest", cost, points: isPost ? 5 : 1, posts: isPost ? 1 + (v.threads?.length ?? 0) : 0, refused }) + "\n"); }
 /** As if another T3 Code on this computer had sent that much, and it only stops to count after so many minutes. */
 const fill = (minutes, its) => { const { DatabaseSync } = require("node:sqlite"), db = new DatabaseSync(path.join(F, "home/.t3rabbit/github.sqlite"), { timeout: 5000 }), one = { cost: 0, posts: 0, ...its }; db.prepare("INSERT INTO sent (at, api, cost, points, posts, ms, isOver) VALUES (?, 'graphql', ?, 0, ?, 0, 1)").run(Date.now() + ahead - 3_600_000 + minutes * 60_000, one.cost, one.posts); db.close(); };
 // How long ago it was asked what may be posted, for each post. In between, there is no room for a while: after the 1st, 3rd, 6th, 10th and so on, so that this never keeps step with T3Rabbit.
-if (s.fills || s.ages) { const at = Date.now() + ahead; if (/reviewThreads\(first: 100/.test(v.query ?? "")) s.readAt = at; if (/IssueComment|addComment/.test(v.query ?? "") && s.readAt) (s.reads ??= []).push(at - s.readAt); if (isPost) (s.ages ??= []).push(at - s.askedAt); else if (/id url state headRefOid|comments\(first: 100, after/.test(v.query ?? "")) { s.askedAt = at; s.asked = (s.asked ?? 0) + 1; if (s.fills && Number.isInteger((Math.sqrt(8 * s.asked + 1) - 1) / 2)) fill(3, { cost: 1250 }); } save(); }
+if (s.fills || s.ages) { const at = Date.now() + ahead; if (/comments\(first: 100, after/.test(v.query ?? "")) s.readAt = at; if (/IssueComment|addComment/.test(v.query ?? "") && s.readAt) (s.reads ??= []).push(at - s.readAt); if (isPost) (s.ages ??= []).push(at - s.askedAt); else if (/id url state headRefOid|comments\(first: 100, after/.test(v.query ?? "")) { s.askedAt = at; s.asked = (s.asked ?? 0) + 1; if (s.fills && Number.isInteger((Math.sqrt(8 * s.asked + 1) - 1) / 2)) fill(3, { cost: 1250 }); } save(); }
 // With `nth`, it refuses every other post.
 // The ways in which GitHub says that it was too much: over a limit that it doesn't show, over the hour's, or for one kind of post.
 if (refused) {
@@ -46,13 +46,8 @@ const git = (...x) => cp.execFileSync("/usr/bin/git", ["-C", path.join(F, "origi
 const has = (p, file, line) => { const d = git("diff", "--no-ext-diff", "--no-textconv", `main...${p.sha}`, "--", file); if (d === "") return false; if (line === undefined) return true; return [...d.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)].some((m) => line >= +m[1] && line < +m[1] + +(m[2] ?? 1)); };
 /** The branch a PR comes from, on a repo of its own if it has a `fork`. */
 const head = (p) => ({ headRefName: p.branch ?? `pr/${p.number}`, headRepository: p.fork === null ? null : { nameWithOwner: p.fork ?? p.repo } });
-// What gh 2.90 says itself, and the head of what GitHub answers it with. `scopes` is null for a token that doesn't say what it is for.
-if (s.gh === "signed out") die("To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.");
-if (s.gh === "refused") die("gh: Bad credentials (HTTP 401)");
-if (a.join(" ") === "api user") {
-  if (s.down) die("error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com");
-  const { scopes = "gist, read:org, repo, workflow" } = s; answer(JSON.stringify({ login: "me", bio: "X-Oauth-Scopes: repo" }), { more: scopes === null ? [] : [`X-Oauth-Scopes: ${scopes}`] });
-} else if (v.query?.includes("state headRefOid baseRefName")) {
+/** What a PR is right now. Other questions can ask that along with their own. */
+const prNow = () => {
   fs.appendFileSync(path.join(F, "pr.log"), "pr now\n");
   // Someone pushes right after the last look.
   if (s.movesOn) { s.prs[0].sha = "f".repeat(40); delete s.movesOn; save(); }
@@ -63,14 +58,26 @@ if (a.join(" ") === "api user") {
   // Something changes right before this answer, after so many others.
   if (s.viewThen) { if (--s.viewThen.left < 0) { Object.assign(p, s.viewThen.pr); delete s.viewThen; } save(); }
   if (typeof s.viewDown === "number" && s.viewDown > 0) { s.viewDown--; if (s.viewDown === 0) s.viewDown = true; save(); } else if (s.viewDown) die("could not connect");
-  const its = { id: idOf(p), url: `https://github.com/${p.movedTo ?? p.repo}/pull/${p.number}`, state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } }; say(v.id ? { node: its } : { repository: { pullRequest: its } });
+  return { id: idOf(p), url: `https://github.com/${p.movedTo ?? p.repo}/pull/${p.number}`, state: p.state, headRefOid: p.sha, ...head(p), baseRefName: p.base ?? "main", viewerDidAuthor: p.by === undefined, author: p.by === null ? null : { __typename: p.by?.endsWith("[bot]") ? "Bot" : "User", login: p.by?.replace("[bot]", "") ?? "me" }, baseRepository: { nameWithOwner: p.movedTo ?? p.repo, viewerPermission: p.perm ?? "ADMIN", isPrivate: p.private ?? true } };
+};
+// What gh 2.90 says itself, and the head of what GitHub answers it with. `scopes` is null for a token that doesn't say what it is for.
+if (s.gh === "signed out") die("To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.");
+if (s.gh === "refused") die("gh: Bad credentials (HTTP 401)");
+if (a.join(" ") === "api user") {
+  if (s.down) die("error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com");
+  const { scopes = "gist, read:org, repo, workflow" } = s; answer(JSON.stringify({ login: "me", bio: "X-Oauth-Scopes: repo" }), { more: scopes === null ? [] : [`X-Oauth-Scopes: ${scopes}`] });
+} else if (v.query?.includes("state headRefOid baseRefName") && !v.query.includes("viewer { id }")) {
+  const its = prNow(); say(v.id ? { node: its } : { repository: { pullRequest: its } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect"); if (s.locked) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
-  fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("on IssueComment {") ? "one comment" : q.includes("issueComments") ? "own comments" : q.includes("user-review-requested") ? "requests" : q.includes("{ state url number") ? "one pr" : q.includes("unfinished:") ? "own review" : q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("before: $before") ? "older" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
+  fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("on IssueComment {") ? "one comment" : q.includes("issueComments") ? "own comments" : q.includes("user-review-requested") ? "requests" : q.includes("{ state url number") ? "one pr" : q.includes("thread: node(") ? "thread" : q.includes("unfinished:") ? "own review" : q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after: $after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("before: $before") ? "older" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
   const at = s.failOn?.findIndex((f) => q.includes(f.on) && --f.left < 0) ?? -1; let after = false;
   // One with `sets` or `pr` doesn't fail: something else changes while GitHub answers.
   if (at >= 0) { const [f] = s.failOn.splice(at, 1); if (f.sets || f.pr) { Object.assign(s, f.sets); Object.assign(s.prs[0], f.pr); save(); } else { if (!f.after) { save(); die("HTTP 502"); } after = true; } } else if (s.failOn) save();
-  const mine = s.prs.find((p) => idOf(p) === v.id);
+  const its = q.includes("state headRefOid baseRefName") ? prNow() : {}, mine = s.prs.find((p) => idOf(p) === v.id);
+  /** The first of the comments on the PR itself, two to a page. */
+  const talk = (from = 0, all = mine.talk ?? []) => ({ pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) });
+  const repoOf = { ...its.baseRepository, id: `R ${mine?.repo}` };
   const byThread = (t) => s.prs.find((p) => p.threads?.some((x) => x.id === t));
   // A PR is the user's own unless it says who opened it with `by`: null is a deleted account, and one with [bot] is a bot.
   const open = s.prs.filter((p) => p.state === "OPEN" && !p.refused), isMine = (p) => p.by === undefined, repos = [...new Set([...s.prs.map((p) => p.repo), ...(s.repos ?? [])])].filter((r) => !s.lost?.includes(r)), first = (repo) => s.prs.find((p) => p.repo === repo) ?? {};
@@ -106,9 +113,11 @@ if (a.join(" ") === "api user") {
   else if (q.includes("pr0:")) {
     say(Object.fromEntries([...q.matchAll(/(pr\d+): node\(id: "([^"]+)"\)/g)].map(([, as, id]) => [as, { reviewThreads: older(s.prs.find((p) => idOf(p) === id) ?? die("Could not resolve to a node")) }])));
   } else if (q.includes("before: $before") && !q.includes("drafts:")) { say({ node: { reviewThreads: older(mine, +v.before) } });
-  } else if (q.includes("comments(first: 100, after")) {
-    const from = v.after ? +v.after : 0, all = mine.talk ?? [];
-    say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}`, nameWithOwner: mine.movedTo ?? mine.repo, viewerPermission: mine.perm ?? "ADMIN", isPrivate: mine.private ?? true }, comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) } } });
+  } else if (q.includes("comments(first: 100, after: $after")) {
+    say({ viewer: { id: s.account ?? "U1" }, node: { ...its, baseRepository: repoOf, comments: talk(v.after ? +v.after : 0) } });
+  } else if (q.includes("thread: node(")) {
+    const one = mine.threads?.find((t) => t.id === v.thread); if (!one) die(`gh: Could not resolve to a node with the global id of '${v.thread}'`);
+    say({ viewer: { id: s.account ?? "U1" }, node: { ...its, baseRepository: repoOf, unfinished: { nodes: (mine.reviews ?? []).filter((r) => r.state === "PENDING").map(({ id }) => ({ id })) } }, thread: { isResolved: one.resolved, comments: { nodes: one.comments.map(written) } } });
   } else if (q.includes("addComment(")) {
     if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const p = s.prs.find((p) => idOf(p) === v.subject), c = id("IC"); (p.talk ??= []).push({ id: c, body: v.body, by: "me" }); (s.talked ??= []).push(v.body); save(); if (!after) say({ addComment: { commentEdge: { node: { id: c } } } });
   } else if (q.includes("updateIssueComment(")) {
@@ -120,7 +129,7 @@ if (a.join(" ") === "api user") {
     const all = mine.reviews ?? [], threads = mine.threads ?? [], to = v.before ? +v.before : threads.length, from = Math.max(0, to - 100); say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}` }, reviews: { nodes: all.slice(-100).map(written) }, drafts: { nodes: all.filter((r) => r.state === "PENDING").slice(-1).map((r) => ({ id: r.id })) }, reviewThreads: { pageInfo: { hasPreviousPage: from > 0, startCursor: String(from) }, nodes: threads.slice(from, to).map((t) => ({ path: t.path, comments: { nodes: t.comments.slice(0, 1).map(written) } })) } } });
   } else if (q.includes("reviewThreads(")) {
     const from = v.after ? +v.after : 0, to = from + (s.page ?? 3), all = mine.threads ?? [];
-    say({ viewer: { id: s.account ?? "U1" }, node: { baseRepository: { id: `R ${mine.repo}` }, reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) }, reviewThreads: { pageInfo: { hasNextPage: to < all.length, endCursor: String(to) }, nodes: all.slice(from, to).map((t) => ({ id: t.id, isResolved: t.resolved, viewerCanResolve: isMine(mine) || ["ADMIN", "MAINTAIN", "WRITE"].includes(mine.perm ?? "ADMIN"), path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map((c, i) => ({ id: `C ${t.id} ${i}`, ...written(c) })) } })) } } });
+    say({ viewer: { id: s.account ?? "U1" }, node: { ...its, baseRepository: repoOf, comments: talk(), reviews: { nodes: (mine.reviews ?? []).slice(-100).map(written) }, reviewThreads: { pageInfo: { hasNextPage: to < all.length, endCursor: String(to) }, nodes: all.slice(from, to).map((t) => ({ id: t.id, isResolved: t.resolved, viewerCanResolve: isMine(mine) || ["ADMIN", "MAINTAIN", "WRITE"].includes(mine.perm ?? "ADMIN"), path: t.path, line: t.line ?? null, startLine: t.startLine ?? null, originalLine: null, originalStartLine: null, comments: { nodes: t.comments.map((c, i) => ({ id: `C ${t.id} ${i}`, ...written(c) })) } })) } } });
   } else if (q.includes("addPullRequestReview(")) {
     const p = s.prs.find((p) => idOf(p) === v.pr); if (s.forbidden) refuse("Resource not accessible", "FORBIDDEN"); if (s.draftNow) { delete s.draftNow; (p.reviews ??= []).push({ id: "D", state: "PENDING", body: "my notes", url: "d" }); save(); } if (p.reviews?.some((r) => r.state === "PENDING")) refuse("User can only have one pending review per pull request");
     // One that is wrong is enough for none of it to be taken.
@@ -141,7 +150,7 @@ if (a.join(" ") === "api user") {
   if (from + 2 < all.length) at.searchParams.set("after", from + 2); else at.searchParams.delete("after");
   answer(JSON.stringify(all.slice(from, from + 2).map((one) => ({ activity_type: one.type ?? "push", before: one.before ?? none, after: one.after ?? none, actor: one.by === null ? null : { login: one.by, type: type(one.by) } }))), { more: from + 2 < all.length ? [`Link: <${at}>; rel="next"`] : [] });
 } else if (a[0] === "api" && a[1].endsWith("/permission")) {
-  const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); let is = s.can?.[who]; if (Array.isArray(is)) { is = is.length > 1 ? is.shift() : is[0]; save(); } if (is == null) die("Must have push access to view collaborator permission. (HTTP 403)"); answer(JSON.stringify({ permission: is, role_name: is }));
+  const who = a[1].split("/").at(-2); fs.appendFileSync(path.join(F, "gh.log"), `can ${who} push\n`); if (s.canTakes?.who === who && s.canTakes.left-- > 0) save(); else if (s.canTakes?.who === who) { const { ms, sets } = s.canTakes; delete s.canTakes; Object.assign(s, sets); save(); fs.writeFileSync(`${C}.gh`, String(Number(fs.readFileSync(C, "utf8")) + ms)); fs.renameSync(`${C}.gh`, C); } let is = s.can?.[who]; if (Array.isArray(is)) { is = is.length > 1 ? is.shift() : is[0]; save(); } if (is == null) die("Must have push access to view collaborator permission. (HTTP 403)"); answer(JSON.stringify({ permission: is, role_name: is }));
 } else if (a[0] === "api" && a[1].includes("/issues/comments?")) {
   fs.appendFileSync(path.join(F, "gh.log"), "all comments\n"); if (s.talkDown) die("HTTP 502"); const at = new URL(a[1], "https://api.github.com/"), repo = at.pathname.split("/").slice(2, 4).join("/"), since = Date.parse(at.searchParams.get("since")), page = +at.searchParams.get("page");
   answer(JSON.stringify((s.comments ?? []).filter((c) => c.url.startsWith(`https://github.com/${repo}/`) && Date.parse(c.updatedAt) >= since).slice((page - 1) * 100, page * 100).map((c) => ({ node_id: c.id, body: c.body, created_at: c.createdAt, updated_at: c.updatedAt, html_url: `${c.isIssue ? c.url.replace("/pull/", "/issues/") : c.url}#issuecomment-1`, user: c.by === null ? null : { login: c.by ?? "me", type: c.by?.endsWith("[bot]") ? "Bot" : "User" } }))));

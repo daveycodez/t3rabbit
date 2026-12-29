@@ -100,7 +100,7 @@ These [settings](#settings) and habits help:
 GitHub blocks an account that posts or asks too much in a short time. Then you and your agents can't comment or open PRs either. So T3Rabbit uses at most half of each limit that [GitHub names](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), for all repos and PRs together, and leaves the rest to you and your agents.
 
 - **Posts:** At most 20 in a minute and 100 in an hour. A review counts as one, and so does each finding, answer and check. What is over that waits its turn, first come, first served, and nothing is left out. A review with many findings goes up in parts. On a quiet day, a review doesn't wait for this.
-- **Everything it asks GitHub:** One request at a time. With many repos to ask about, it checks less often than `checkEverySeconds` says.
+- **Everything it asks GitHub:** One request at a time. With many repos to ask about, it checks less often than `checkEverySeconds` says. GitHub has two APIs, each with its own limit for the hour. If nothing is left for one, only the posts that need it wait, but T3Rabbit looks for new pushes once both have room.
 - **After a restart:** The count goes on, as it is kept in `~/.t3rabbit`. All T3 Codes that you run on one computer share it.
 - **Several computers:** They don't know of each other, so each only uses its share. That is set up for two. With more, [set `computers`](#more-than-one-computer).
 - **If GitHub blocks your account anyway:** T3Rabbit sends nothing for as long as GitHub says, or else for 5 minutes. Then it tries one thing. If GitHub still refuses, it waits twice as long, up to an hour. If not, the rest follows. T3 Code tells you once, and there is nothing to do.
