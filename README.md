@@ -341,7 +341,7 @@ tests/run.sh              # everything
 tests/run.sh "a new PR"   # tests with this in their name
 ```
 
-GitHub runs them on every PR, and once a day against T3 Code's latest release and its `main` branch. That shows if a new version of T3 Code breaks something before people get it. For each of the two, the tests are split into shares that run at the same time.
+Run the full suite locally before opening a PR. On PRs, GitHub checks syntax and whitespace without downloading T3 Code. The Tests workflow runs the full suite daily and on request against both T3 Code's latest release and its `main` branch.
 
 T3 Code has no way yet for a workflow to delete the threads it made, or to take back a message that still waits. For those two, T3Rabbit [uses parts of T3 Code](https://github.com/daveycodez/t3rabbit/issues/12) that can change with any update. If they aren't as it knows them, it leaves old threads and messages where they are, and that stops no review.
 
