@@ -37,7 +37,7 @@ Each distinct reviewed commit counts once. Retries and replies add no rounds. Se
 
 What it posts on GitHub starts with a line like this:
 
-> **T3Rabbit** · AI review by GPT-6.3 Astra and Claude Opus 5.6
+> ![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.svg) **T3Rabbit** · AI review by GPT-6.3 Astra and Claude Opus 5.6
 
 T3Rabbit confirms a posted reply URL before resolving a fixed finding. A retry can reuse the confirmed reply. Answers to replies say "AI reply by" there. Where no model is named, it says "Automated comment".
 

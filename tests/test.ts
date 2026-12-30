@@ -354,12 +354,15 @@ const opens = Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); push(); 
 const isNews = (t: any) => /All findings settled on |Fixes remain paused on |Started reviewing |has started reviewing |\n\nEvery reviewer is out of usage\./.test(t.prompt);
 const news = (w: any) => w.turns.filter(isNews).map((t: any) => `${t.prompt}@${t.thread}`);
 /** Compare wording without delivery and finding IDs. Protocol tests inspect the raw prompt and schema. */
-const said = (w: any, name = "tell") => w.turns.filter((t: any) => stepOf(t) === name && !isNews(t)).map((t: any) => (t.prompt as string).replace(/^- F\d+\. /gm, "- ").replace(/^(> \*\*T3Rabbit\*\* · .+) · (?:Review `[^`]+`|[0-9a-f]{7})\n/, "$1\n"));
+const said = (w: any, name = "tell") => w.turns.filter((t: any) => stepOf(t) === name && !isNews(t)).map((t: any) => (t.prompt as string).replace(/^- F\d+\. /gm, "- ").replace(/^(> \u2060!\[\]\(\S+\) \*\*T3Rabbit\*\* · .+) · (?:Review `[^`]+`|[0-9a-f]{7})\n/, "$1\n"));
 const mark = /\n\n<!-- t3rabbit:\w+:\S+ -->$/;
-const SIGN = "> **T3Rabbit** · ", ASTRA = `${SIGN}GPT-6.3 Astra`, OPUS = `${SIGN}Claude Opus 5.6`, NEON = "Gemini 4 Neon";
+const THREAD_LABEL = "> \u2060![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.png) **T3Rabbit**";
+const GITHUB_SIGN = "> ![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.svg) **T3Rabbit** · ";
+const SIGN = `${THREAD_LABEL} · `, ASTRA = `${SIGN}GPT-6.3 Astra`, OPUS = `${SIGN}Claude Opus 5.6`, NEON = "Gemini 4 Neon";
 /** What a review and a finding start with on GitHub. */
-const AI = `${SIGN}AI review by `, BY_ASTRA = `${AI}GPT-6.3 Astra`, BY_OPUS = `${AI}Claude Opus 5.6`;
-const signer = (body: string, what = "(?:review|reply)") => new RegExp(`^> \\*\\*T3Rabbit\\*\\* · AI ${what} by (.+)\n\n`).exec(body)?.[1];
+const AI = `${GITHUB_SIGN}AI review by `, BY_ASTRA = `${AI}GPT-6.3 Astra`, BY_OPUS = `${AI}Claude Opus 5.6`;
+const signer = (body: string, what = "(?:review|reply)") => body.startsWith(GITHUB_SIGN)
+  ? new RegExp(`^AI ${what} by (.+)\n\n`).exec(body.slice(GITHUB_SIGN.length))?.[1] : undefined;
 const plain = (body: string, what: "review" | "reply") => { const is = mark.test(body), by = signer(body, what); if (is !== (by !== undefined)) return `${is ? "UNSIGNED" : "SIGNED"} ${body}`; return body.replace(mark, "").replace(/^.+\n\n/, ""); };
 const signers = (i = 0) => (pr(i).threads ?? []).flatMap((t: any) => t.comments.map((c: any) => signer(c.body) ?? "-"));
 const comments = (i = 0) => (pr(i).threads ?? []).filter((t: any) => t.comments[0].state !== "PENDING").map((t: any) => ({ at: `${t.path}${t.line ? `:${t.startLine ? `${t.startLine}-` : ""}${t.line}` : ""}`, says: plain(t.comments[0].body, "review"), resolved: t.resolved, replies: t.comments.slice(1).map((c: any) => plain(c.body, "reply")) }));
@@ -591,7 +594,7 @@ const full = (resetsAt?: string, more = {}) => ({ id: "primary", kind: "session"
 /** All three reviewers are out: Astra is back first, or whichever has the least minutes. */
 const allOut = (codex = 60, claude = 180, antigravity = 120) => ({ codex: [full(inMinutes(codex))], claudeAgent: [full(inMinutes(claude), { id: "five_hour" })], antigravity: [full(inMinutes(antigravity), { id: "gemini-5h" })] });
 const OUT_OF = "Every reviewer is out of usage.", RUNS = (iso: string, who = "GPT-6.3 Astra") => `${OUT_OF} The review runs ${timeSaid(iso)}, when ${who} is back.`;
-const WAITS = (says: string) => `${SIGN}${L7}\n\n${says}@T-author`, BACK = (who = "GPT-6.3 Astra") => `> **T3Rabbit**\n\n${who} is back and has started reviewing ${L7}.@T-author`;
+const WAITS = (says: string) => `${SIGN}${L7}\n\n${says}@T-author`, BACK = (who = "GPT-6.3 Astra") => `${THREAD_LABEL}\n\n${who} is back and has started reviewing ${L7}.@T-author`;
 /** How many minutes the reviews were to wait, each time that they did. */
 const naps = () => sql("SELECT result_json AS r FROM workflow_steps WHERE name LIKE '%: failed%' AND ended_at IS NOT NULL ORDER BY started_at, rowid").map(({ r }: any) => Math.round(JSON.parse(r) / 6000) / 10);
 /** Until so many reviewers have failed, and the next one has its turn if there is one. */
@@ -1499,7 +1502,7 @@ const scenarios: any[] = [
   test("PR watch: checks have passed, and a newer push waits for the first review", { hold: true }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
     yield* watching("checks"); const before = currentWatch(); yield* on(w, wf); const first = push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1 && w.starts.length === 1);
     const second = push(); yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
-    const notice = (sha: string) => `> ![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.png) **T3Rabbit** has started reviewing [PR #7](${url}) at [${sha.slice(0, 7)}](${url}/commits/${sha}). Wait for the review result before declaring it ready or stopping the watch.`;
+    const notice = (sha: string) => `${THREAD_LABEL} has started reviewing [PR #7](${url}) at [${sha.slice(0, 7)}](${url}/commits/${sha}). Wait for the review result before declaring it ready or stopping the watch.`;
     return [...eq("one notice per commit", w.starts.map((t: any) => t.prompt), [notice(first), notice(second)]),
       ...eq("watches", watches(), ["merged", "checks"]), ...eq("reviewed", said(w, "review").length, 2), ...eq("delivered", said(w).length, 1), ...eq("kept", [currentWatch().startedAt, currentWatch().passedChecks], [before.startedAt, ["CI"]])];
   })),
@@ -1783,7 +1786,7 @@ const scenarios: any[] = [
   ...([["is closed", { state: "MERGED" }, url, "The PR is no longer open."], ["can't be seen", { gone: true }, url, "GitHub can't find it, or doesn't let your account see it."], ["isn't one", {}, "https://github.com/me/app/issues/7", "The link has to be that of a PR on GitHub."]] as const).flatMap(([what, its, link, why]) => ["T-asks", undefined].map((thread) => test(`asked for a review of a PR that ${what}, ${thread ? "in a thread" : "by nobody known"}: the answer says why there is none`, { threads: [ASKER], pr: its }, () => ({}), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); const end = yield* asksFor(w, wf, link, thread); yield* go(w, wf, 1); return [...eq("end", end, `stopped: ${why}`), ...eq("told", said(w).map((p) => p.includes(why)), thread ? [true] : []), ...eq("warned", warnings().filter((one) => one.includes("which someone asked for")).length, thread ? 0 : 1), ...eq("reviews", runsOf().length, 0), ...eq("left", stored("t3rabbit/pr/").flatMap((one: any) => one.asks ?? []), [])];
   })))),
-  test("a comment on a closed PR gets the answer there", { ...FOREIGN, pr: { by: "octocat", state: "MERGED" } }, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); talks(COMMENT); yield* go(w, wf, 4); return [...eq("notes", notes(), ["> **T3Rabbit** · Automated comment\n\nThis PR gets no review. The PR is no longer open."]), ...eq("reviews", runsOf().length, 0)]; })),
+  test("a comment on a closed PR gets the answer there", { ...FOREIGN, pr: { by: "octocat", state: "MERGED" } }, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); talks(COMMENT); yield* go(w, wf, 4); return [...eq("notes", notes(), [`${GITHUB_SIGN}Automated comment\n\nThis PR gets no review. The PR is no longer open.`]), ...eq("reviews", runsOf().length, 0)]; })),
   test("the PR closes before its review starts: whoever asked hears why there is none", FOREIGN, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* on(w, wf); yield* asksFor(w, wf, url, "T-asks"); edit((s) => { s.prs[0].state = "CLOSED"; }); yield* go(w, wf, 3); return [...eq("told", turns(w), ["tell@T-asks"]), ...has("why", said(w)[0] ?? "", "The PR is no longer open."), ...eq("reviews", runsOf().length, 0)]; })),
   test("asked before anyone looked at GitHub: it is reviewed", FOREIGN, () => ({}), Effect.fn(function* (w: any, wf: any) { yield* asksFor(w, wf, url, "T-asks"); yield* go(w, wf, 3); return eq("reviews", runsOf().length, 1); })),
   test("a PR is on another GitHub than github.com: its repo's name doesn't go to github.com", { host: "github.acme.com" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
@@ -3819,15 +3822,15 @@ const scenarios: any[] = [
   }), both(listed('"astra"'), secures('"neon"'))),
   test("the first line of everything on GitHub says that it is from an AI, as the README shows", {}, () => ({ review: rev2([A]), "review 2": rev2([B]), replies: OK }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); reply(0, "No need"); yield* go(w, wf); const firsts = (bodies: string[]) => [...new Set(bodies.map((body) => body.split("\n\n")[0]))], all = `${BY_ASTRA} and Claude Opus 5.6`, under = pr().threads.map((t: any) => t.comments.map((c: any) => c.body));
-    return [...eq("review", firsts(posted()), [all]), ...eq("findings", firsts(under.map(([one]: string[]) => one)), [BY_ASTRA, BY_OPUS]), ...eq("answer", firsts(under[0].slice(2)), [`${SIGN}AI reply by GPT-6.3 Astra`]), ...eq("comment", firsts(talked()), [all]),
+    return [...eq("review", firsts(posted()), [all]), ...eq("findings", firsts(under.map(([one]: string[]) => one)), [BY_ASTRA, BY_OPUS]), ...eq("answer", firsts(under[0].slice(2)), [`${GITHUB_SIGN}AI reply by GPT-6.3 Astra`]), ...eq("comment", firsts(talked()), [all]),
       ...eq("README", fs.readFileSync(path.join(D, "../README.md"), "utf8").split("\n").filter((line) => line.trim() === all).length, 1)];
   }), listed('"astra", "opus"', 2)),
   test("the first line of the one comment says that it is automated while no model is known", { providers: [OPENCODE, { ...CODEX, constraints: ["Timed out while checking Codex."] }], defaultModel: "qwen4-35b" }, () => ({ review: rev2([]) }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* sleeps("review"); return eq("comment", talk(), [`${SIGN}Automated comment\n\nReviewing ${short(sha)}…`]);
+    yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* sleeps("review"); return eq("comment", talk(), [`${GITHUB_SIGN}Automated comment\n\nReviewing ${short(sha)}…`]);
   })),
   test("a finding and an answer from another computer are known by what they end with, and their first line isn't read as their words", {}, () => ({ review: rev2([], E1("still needed")), replies: OK }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); const sha = push(), at = (ago: number) => new Date(Date.now() - ago).toISOString(), its = (first: string, says: string, kind: string, ago: number) => ({ body: `${first}\n\n${says}\n\n<!-- t3rabbit:${kind}:r0:other-computer -->`, url: kind, createdAt: at(ago), state: "SUBMITTED", by: "me" });
-    edit((s) => { Object.assign(s.prs[0], { reviews: [], threads: [{ id: "T_old", path: "a.txt", line: 1, resolved: false, comments: [its(BY_OPUS, "**Minor: T**\n\nWrong value", "comment", -1000), its(`${SIGN}AI reply by Claude Opus 5.6`, "Still needed: It crashes", "insist", -2000)] }] }); });
+    edit((s) => { Object.assign(s.prs[0], { reviews: [], threads: [{ id: "T_old", path: "a.txt", line: 1, resolved: false, comments: [its(BY_OPUS, "**Minor: T**\n\nWrong value", "comment", -1000), its("> **T3Rabbit** · AI reply by Claude Opus 5.6", "Still needed: It crashes", "insist", -2000)] }] }); });
     yield* looks(w, wf); const brief = said(w, "review")[0] ?? "", first = talk(); push(); yield* looks(w, wf);
     return [...has("finding", brief, "Wrong value"), ...has("answer", brief, "The reviewer replied: Still needed: It crashes"), ...eq("no first line", /AI (?:review|reply) by/.test(brief), false), ...eq("warned", warnings(), [`waiting: ${TOO}`]), ...has("first", first[0] ?? "", `Reviewed ${short(sha)}: 1 finding`), ...eq("its own comment again", talk().length, 1)];
   })),
