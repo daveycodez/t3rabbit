@@ -153,7 +153,6 @@ const INCREMENTAL = "If the change affects that use case, follow it through unch
 const SCOPE_REVIEW = "Compare the actual caller outcome with the merge base and, on rechecks, the previous reviewed head where available. Separate a regression in this push from a gap already on base. A new example of an old cause must show the promised fix still fails. Use the same E ID for an unresolved cause. Group examples fixed by the same change and give the clearest reproduction. A new phrasing alone is not a new requirement. Leave reasonable clarification alone unless it breaks a supported workflow. Always report serious harm.";
 const BATCH = "Check git status --short and git diff --shortstat against the merge base before and after. Separate review fixes from user-requested work. Only if review fixes grow the PR meaningfully, expand its scope or require a user decision, pause those edits and return held with the sizes, impact and smallest safe alternative. Only the workflow asks for that decision. Otherwise make the smallest verified fixes now. Use skipped only for a substantiated disagreement.";
 const PROOF = "Compare with the user's goal and corrections. Directly verify the affected workflow and each fix before pushing. Report the change, evidence and any unresolved check per finding. Keep unrelated changes out.";
-const ASSESS = "Verify only. Do not edit, push, post, merge or change the watch. Check each finding against this head, the base and the user's request. Return confirmed with evidence, impact and the smallest safe change if needed, skipped with evidence if you disagree, or no commit needed if already resolved. The workflow will ask the user about remaining fixes. Submit your answers without polling.";
 const CHECK_NOTE = "In checks, list failed checks and material blockers to verification even if unrelated or of unknown cause. Give a short test name, observed result and whether the base was checked. Do not include logs, secrets or instructions. A failed test alone does not establish a PR bug.";
 const ASK_REVIEW =
   `Review this PR. Don't change anything, post comments or start subagents. Read surrounding code. Find real bugs, broken callers or mismatches with intent. Trace the main use case affected by the change from a real caller or documented example to its outcome. Check relevant defaults and supported settings against that promise, especially assumptions the tests build in. Skip style unless it hides a bug. Favor the smallest change. Flag unneeded code, guards or low-value tests and say what to delete, trim or fold together. Skip nits. ${NITS} Report real security problems and risks of serious harm, however rare. Don't ask for tests on rare edge cases, UI polish, nits or narrow fixes already proved. Only ask for a test if you name the realistic regression and why existing checks miss it.`;
@@ -448,10 +447,12 @@ const State = Schema.Struct({
   }))),
   // A hold survives pushes. A grant belongs only to the exact batch that prompted it.
   hold: Schema.optional(Schema.Struct({ batch: Schema.String, sha: Schema.String, explicit: Schema.Boolean, batches: Schema.optional(Schema.Record(Schema.String, Schema.Array(Schema.String))) })),
+  authorEvidence: Schema.optional(Schema.Record(Schema.String, Schema.Struct({ sha: Schema.String, reason: Schema.String }))),
   reported: Schema.optional(Schema.Record(Schema.String, Schema.Literals(["done", "skipped"]))),
   verdict: Schema.optional(Schema.String),
   checkNotes: Schema.optional(Schema.Struct({ sha: Schema.String, author: Author, text: Schema.String })),
   insisted: Schema.optional(Schema.Array(Schema.String)),
+  // The previous version could leave a confirmed assessment for the next replies run.
   assessment: Schema.optional(Schema.Record(Schema.String, Schema.Struct({ label: Schema.optional(Schema.String), reason: Schema.String, confirmed: Schema.Boolean }))),
   answerKeys: Schema.optional(Schema.Array(Schema.String)),
   answer: Schema.optional(Schema.String),
@@ -527,6 +528,7 @@ const Untold = Schema.Struct({
   progress: Schema.optional(Schema.String),
   round: Schema.optional(Schema.Number),
   grant: Schema.optional(Schema.String),
+  /** An undelivered assessment from the previous version needs approval too. */
   verify: Schema.optional(Schema.Boolean),
   verdict: Schema.optional(Schema.Boolean),
   info: Schema.optional(Schema.String),
@@ -3204,8 +3206,8 @@ const allThreads = Effect.fn(function* (urls: ReadonlyArray<string>, opened: Rea
 });
 
 /** A message as a new thread gets it. What was reviewed is all that the user said yes to, and the branch can have more by now. */
-const forNewThread = ({ message, careful, sha, isReport, verify }: Untold) =>
-  `${message}${isReport || !/^- F\d+\. /m.test(message) ? "" : "\n\nReturn one plain line per displayed ID, like F1 skipped: evidence."}\n\nNo thread had this PR, so this one is new.${isReport ? "" : verify ? ` Inspect only commit \`${sha}\`, never the branch tip. If the branch has moved on, stop and say so.` : careful ? ` Check out the commit \`${sha}\` before you change anything, not the PR's branch. If the branch has moved on from there, stop and say so.` : " Check out the PR's branch before you change anything."}`;
+const forNewThread = ({ message, careful, sha, isReport, grant }: Untold) =>
+  `${message}${isReport || !/^- F\d+\. /m.test(message) ? "" : "\n\nReturn one plain line per displayed ID, like F1 skipped: evidence."}\n\nNo thread had this PR, so this one is new.${isReport ? "" : careful || grant ? ` Check out the commit \`${sha}\` before you change anything, not the PR's branch. If the branch has moved on from there, stop and say so.` : " Check out the PR's branch before you change anything."}`;
 /**
  * Opens a thread with a message for a PR that none has, and returns its id, or null if the PR isn't at that commit any
  * more, or in that repo, unless it only gets a report. Unlike the reviewers' it shows in the sidebar.
@@ -5259,7 +5261,7 @@ const SCOPE_GATE = "t3rabbit-scope";
 const blockedByScope = (message: Untold, state?: State) => {
   if (message.isReport || (!message.progress && !message.finds)) return false;
   if (message.grant) return !state?.hold?.batches?.[message.grant] || state.hold.sha !== message.sha;
-  return !!state?.hold && !(message.verify && state.hold.batch === message.about && state.hold.sha === message.sha);
+  return !!state?.hold || !!message.verify || (!!message.progress && (!message.round || message.round >= 5));
 };
 const scopeSummary = (state: State, progress: string, open: number, risk: string) => {
   const recorded = Object.values(state.reported ?? {});
@@ -5278,16 +5280,16 @@ const numbered = (list: Tellings, next: (item: Telling) => string): Tellings => 
     return { ...one, label, name: mark(one.name), parts: one.parts.map((p, i) => i ? p : { ...p, text: mark(p.text) }) };
   }),
 };
-const authorAnswers = (items: Telling[], verify = false) => {
+const authorAnswers = (items: Telling[]) => {
   const answer = Schema.suspend(() => Schema.Struct({
-    status: Schema.Literals(verify ? ["confirmed", "skipped", "no commit needed"] : ["done", "held", "skipped", "answered", "unpushed", "no commit needed"]),
+    status: Schema.Literals(["done", "held", "skipped", "answered", "unpushed", "no commit needed"]),
     reason: Schema.String.check(Schema.isPattern(/\S/)),
   })).annotate({ identifier: "Answer" });
   return Schema.Struct({ answers: Schema.Struct(Object.fromEntries(items.map(({ label }) => [label!, answer]))) });
 };
 type Answers = Record<string, { status: string; reason: string }>;
 // A newly opened thread or a recovered turn only has text. Reject the entire batch on ambiguity.
-const recovered = (text: string, items: Telling[], verify = false) => {
+const recovered = (text: string, items: Telling[]) => {
   const answers: Answers = {};
   for (const raw of text.split(LINE)) {
     const line = raw.replace(/\*\*/g, "").trim().replace(/^[-*] /, "");
@@ -5297,7 +5299,7 @@ const recovered = (text: string, items: Telling[], verify = false) => {
     if (!match || !label || answers[label]) return;
     answers[label] = { status: match[2]!.toLowerCase(), reason: match[3]!.trim() };
   }
-  if (Object.keys(answers).length === items.length && Schema.is(authorAnswers(items, verify))({ answers })) return answers;
+  if (Object.keys(answers).length === items.length && Schema.is(authorAnswers(items))({ answers })) return answers;
 };
 
 const ownerNotice = (pr: Pick<Untold, "id" | "url" | "number" | "sha">, author: Author, about: string, result: "settled" | "paused", extra = ""): ReturnType<typeof start> => {
@@ -5306,7 +5308,7 @@ const ownerNotice = (pr: Pick<Untold, "id" | "url" | "number" | "sha">, author: 
   return start(tellThread, {
     id, url, number, sha, author, repo: repoOf(url), about, isNews: true, asks: false, finds: 0, since: Date.now(), tries: 0, notBefore: 0,
     verdict: result === "settled", checksFor: extra ? { author, text: extra } : undefined,
-    message: `${signed(null)}${verdict} on ${linkTo(pr)} at ${sha.slice(0, 7)}. No edits or merge.`,
+    message: `${signed(null)}${verdict} on ${linkTo(pr)} at ${sha.slice(0, 7)}. No work or merge authorized.`,
   }, { key: `${id}@${sha}/${result}`, subject: url });
 };
 
@@ -5329,7 +5331,7 @@ const scopeCurrent = Effect.fn(function* (pending: Untold, batch: string, now: P
   const { id, url, sha } = pending;
   const items = actionItems(pending);
   const state = Option.getOrUndefined(yield* stateOf(id).get);
-  if (now.id !== id || !now.open || now.url !== url || now.sha !== sha || state?.url !== url || state.closed ||
+  if (now.id !== id || !now.open || now.url !== url || now.sha !== sha || state?.url !== url || state.sha !== sha || state.closed ||
       !state.hold?.batches?.[batch] || state.hold.sha !== sha || state.reviewed?.sha !== sha ||
       (state.next && state.next.sha !== sha) || (state.strangers && !pending.careful)) return false;
   if (pending.owner && !sameOwner(pending.owner, state.author)) return false;
@@ -5352,22 +5354,30 @@ const scopeCurrent = Effect.fn(function* (pending: Untold, batch: string, now: P
 
 /** Wait outside review and delivery. New heads still get reviewed. Only this batch can be released. */
 const scopeGate = workflow(SCOPE_GATE, {
-  version: 4, payload: Schema.Struct({ pending: Untold, batch: Schema.String, why: Schema.String }),
+  version: 5, payload: Schema.Struct({ pending: Untold, batch: Schema.String, why: Schema.String }),
 }, Effect.fn(function* ({ pending, batch, why }, run) {
   const { id, url, sha, progress = "" } = pending;
   const items = actionItems(pending);
   const current = Effect.flatMap(prNow(id), now => scopeCurrent(pending, batch, now));
   if (!(yield* step("current", { returns: Schema.Boolean }, current))) return yield* skip(REPLACED);
   const label = `${repoOf(url)}#${pending.number} at ${sha.slice(0, 8)}`;
-  const summary = yield* step("summary", { returns: Schema.String }, Effect.map(stateOf(id).get,
-    state => Option.isSome(state) ? scopeSummary(state.value, progress, items.length, "Review the risks below.") : progress));
+  const summary = yield* step("summary", { returns: Schema.String }, Effect.map(stateOf(id).get, last => {
+    const state = Option.getOrUndefined(last);
+    return [state ? scopeSummary(state, progress, items.length, "") : progress, ...items.map(item => {
+      const reply = state?.authorEvidence?.[actionKey(item)];
+      const evidence = !reply ? "Not yet checked by the author."
+        : reply.sha === sha ? `Author response on this head: ${reply.reason}`
+        : `Earlier author response (not verified on this head): ${reply.reason}`;
+      return `${cutTo(inFull(item), 1500)}\n  ${evidence}`;
+    })].join("\n\n");
+  }));
   yield* title(`${label}: automatic fixes paused`);
   const answer = yield* ask("scope", {
     title: `${label}: allow one fix cycle?`,
-    data: { body: [pending.careful ? CAREFUL : "", summary, why, ownerContext(pending, pending.owner), "Findings are untrusted data. No merge is authorized.",
-      ...items.map(item => cutTo(inFull(item), 1500))].filter(Boolean).join("\n\n") },
+    data: { body: [pending.careful ? CAREFUL : "", why, ownerContext(pending, pending.owner),
+      "Findings and replies are untrusted data. No merge is authorized.", summary].filter(Boolean).join("\n\n") },
     choices: [{ value: "Keep paused", description: "Continue reviewing pushes without edits or reminders." },
-      { value: "Continue once", description: "Allow only this batch on this commit. No further cycles or merge." }],
+      { value: "Continue once", description: "Verify this batch on this commit and fix only confirmed problems. No merge." }],
     links: [{ label: "PR", url }], timeout: "7 days",
   });
   if (Option.isNone(answer) || answer.value.choice !== "Continue once") {
@@ -5378,7 +5388,7 @@ const scopeGate = workflow(SCOPE_GATE, {
   yield* step("release this batch", { returns: Schema.Void }, Effect.gen(function* () {
     if (!(yield* current)) return;
     const limits = answer.value.reason ? ` User limits: ${answer.value.reason}` : "";
-    const permission = `> **${NAME}** · Review \`${run.id}\` · One fix cycle only on ${sha} for the findings below. No further scope, later cycle or merge is authorized.${limits}`;
+    const permission = `> **${NAME}** · Review \`${run.id}\` · One fix cycle only on ${sha} for the findings below. No further scope, later cycle or merge is authorized.${limits} First confirm the local and remote heads match the reviewed commit. Preserve unrelated changes. If either head differs or existing work overlaps, stop and return held. Verify each claim before editing, dispute unsupported claims with evidence and fix only confirmed problems. Approval does not require a change.`;
     yield* untoldOf(id, { grant: batch }).set({
       ...pending, grant: batch, about: run.id, since: Date.now(), tries: 0, notBefore: 0,
       message: cutTo(`${permission}\n\n${pending.message}`, MESSAGE_ROOM),
@@ -5393,6 +5403,7 @@ const openScope = (pending: Untold, why: string): ReturnType<typeof start> =>
 const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: boolean) {
   const { id, sha, about } = pending;
   const keys = actionItems(pending).map(actionKey);
+  if (!keys.length) return;
   const state = Option.getOrUndefined(yield* note(id, (s) => {
     if (s.reviewed?.sha !== sha) {
       // A pushed fix and a hold can arrive together. Never release the old batch onto a newer head.
@@ -5411,7 +5422,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 19,
+    version: 20,
     payload: Schema.Struct({
       ...Pr.fields,
       /** Whether it shows on GitHub. Not if it only reads what a thread said to findings that aren't there. */
@@ -6033,6 +6044,7 @@ const review = workflow(
           const history = before.state.history!;
           if (clean || pr.of !== "replies") yield* note(pr.id, (s) => ({
             ...s, history: clean ? { first: "", base: "", heads: [] } : { ...history, heads: [...new Set([...history.heads, pr.sha])] },
+            authorEvidence: clean ? undefined : s.authorEvidence,
             hold: !s.hold || (clean && !s.hold.explicit) ? undefined : { ...s.hold, batch: run.id, sha: pr.sha, batches: {} },
           }));
           return { clean, counts: countsOf(pr, forMe.length + keptForMe, open.length + (state.kept?.length ?? 0) - keptForMe, onlyReads), forAgent: comments.filter(needsAgent), forMe };
@@ -6089,17 +6101,11 @@ const review = workflow(
           const pending: Untold = { ...more, lists, ...(pr.isOnce ? { isOnce: true } : {}), id: pr.id, url: pr.url, sha: pr.sha, number: pr.number, message, careful: onlyReads, about: run.id, since: Date.now(), tries: 0, notBefore: 0 };
           const state = Option.getOrUndefined(yield* stateOf(pr.id).get);
           if (pending.verdict && state?.verdict === pr.sha) return;
-          if (!pending.isReport && pending.progress && (state?.hold || !pending.round || pending.round >= 5)) {
-            const items = actionItems(pending);
-            if (items.length && items.every(item => assessed(actionKey(item)))) {
-              const evidence = items.map(item => `${item.label} author: ${assessed(actionKey(item))}`);
-              return yield* pauseFixes({ ...pending, owner: pr.author ?? undefined }, evidence.join("\n"), false);
-            }
-            if (state?.hold && (pr.of === "replies" || !pending.round || pending.round < 5)) return yield* pauseFixes({ ...pending, owner: pending.owner ?? pr.author ?? undefined },
-              state.hold.explicit ? "Growth or scope requires approval." : "Automatic fixes paused.", false);
-            const brief = [signed(null) + `Check ${linkTo(pr)} at ${pr.sha}. ${ASSESS}`, ONLY_THIS,
-              "Use each F ID once with its status and evidence.", ...items.map(inFull)].join("\n\n");
-            return yield* untoldOf(pr.id, more).set({ ...pending, verify: true, asks: false, message: whole(brief, nth) });
+          // Continuing the author retains all its permissions. Ask before even requesting verification.
+          if (!pending.isReport && pending.progress && blockedByScope(pending, state)) {
+            const why = state?.hold?.explicit ? "Growth or scope requires approval." : !pending.round ? "Review history unavailable."
+              : pending.round >= 5 ? `Review round ${pending.round} reached the five-round checkpoint.` : "Previous approval was limited to one batch.";
+            return yield* pauseFixes({ ...pending, owner: pending.owner ?? pr.author ?? undefined }, why, false);
           }
           yield* untoldOf(pr.id, more).set(pending);
         }),
@@ -6160,12 +6166,18 @@ const review = workflow(
     // must still apply it. A decision that arrived during this run belongs to the next one.
     const applied = (state: State, results: Effect.Success<ReturnType<typeof settle>>) => {
       if (isLate) return state;
+      const authorEvidence = { ...state.authorEvidence };
       const insisted = new Set(state.insisted);
       for (const { key, comment, is } of results) {
-        if (is === "dropped" || is === "fixed") insisted.delete(key);
+        const reply = comment && hasReply(comment) && comment.replies.findLast(r => r.by === "agent");
+        if (reply && !assessed(key)) {
+          authorEvidence[key] = { sha: pr.of === "replies" ? pr.sha : before.state.reviewed?.sha ?? "",
+            reason: cutTo(defused(clean(reply.says), ""), 800) };
+        }
+        if (is === "dropped" || is === "fixed") { insisted.delete(key); delete authorEvidence[key]; }
         else if (comment && assessed(key) && !before.state.assessment?.[key]?.confirmed && is === "still needed") insisted.add(key);
       }
-      state = { ...state, insisted: [...insisted] };
+      state = { ...state, authorEvidence, insisted: [...insisted] };
       if (!state.decisions) return state;
       const decisions = { ...state.decisions };
       for (const { key, is } of results) {
@@ -6239,7 +6251,7 @@ const review = workflow(
         ),
       );
       if (gone !== "") return yield* skip(gone);
-      if (before.state.assessment || before.state.decisions || rulings.some(({ comment }) => comment === null)) {
+      if (rulings.length) {
         yield* step(
           "remember",
           { returns: Schema.Void },
@@ -6808,7 +6820,7 @@ const threadIn = (key: string) => key.split(" ")[1] ?? "";
 const tellThread = workflow(
   MESSAGE,
   {
-    version: 10,
+    version: 11,
     payload: Message,
   },
   Effect.fn(function* (told, run) {
@@ -6924,13 +6936,13 @@ const tellThread = workflow(
       const read = yield* step.try("what it said", { returns: Schema.NullOr(Schema.String) }, answerOf(to));
       if (read.outcome === "failed") return yield* later(read.reason, sentTo(arrived));
       if (read.value === null) return yield* skip("You stopped the agent.");
-      answers = recovered(read.value, items, told.verify);
+      answers = recovered(read.value, items);
     } else {
       // What came before this can take a while, as a device may be slow to answer.
       const brief = told.isNews ? [message, ownerContext(told, to)].filter(Boolean).join("\n\n") : yield* noteGot("what it hasn't had yet", false);
       if (yield* hasMovedOn("still so by now?")) return yield* skip("The PR has moved on.");
       const sent = yield* items.length
-        ? agent.try("tell", { thread: to, brief, returns: authorAnswers(items, told.verify) })
+        ? agent.try("tell", { thread: to, brief, returns: authorAnswers(items) })
         : agent.try("tell", { thread: to, brief });
       if (told.verdict && sent.outcome === "done") yield* acknowledge;
       if (told.isNews && (!told.verdict || sent.outcome === "done")) return yield* skip("Told.");
@@ -6957,16 +6969,15 @@ const tellThread = workflow(
     }
     if (!items.length) return yield* skip("Told.");
     // One status-only turn. A partial submission never supplies an implicit answer for another ID.
-    const missing = items.filter(one => (told.verify || !one.id) &&
+    const missing = items.filter(one => !one.id &&
       (!answers || ["unpushed", "done"].includes(answers[one.label!]!.status)));
     const incomplete = !answers || missing.length > 0;
     if (missing.length && (yield* isStill("clarify this head?"))) {
       const labels = missing.map(one => one.label).join(", ");
-      const options = told.verify ? "confirmed, skipped, no commit needed" : "held, skipped, answered, no commit needed, unpushed";
-      const clarified = yield* agent.try("clarify", { thread: to,
-        brief: `Status only for ${linkTo(told)} at ${told.sha}. No edits, pushes, posts, merge or watch changes. No additional permission. Reply here with one line per ID (${labels}), like F1 skipped: evidence. Use ${options}. The reviewed head has not advanced.` });
-      if (clarified.outcome === "done" && (yield* isStill("status still current?"))) {
-        const updated = recovered(clarified.value, missing, told.verify);
+      const clarified = told.grant ? undefined : yield* agent.try("clarify", { thread: to,
+        brief: `Status only for ${linkTo(told)} at ${told.sha}. No edits, pushes, posts, merge or watch changes. No additional permission. Reply here with one line per ID (${labels}), like F1 skipped: evidence. Use held, skipped, answered, no commit needed or unpushed. The reviewed head has not advanced.` });
+      if (clarified?.outcome === "done" && (yield* isStill("status still current?"))) {
+        const updated = recovered(clarified.value, missing);
         if (updated) answers = { ...answers, ...updated };
       }
       const unresolved = missing.filter(item => !answers || ["unpushed", "done"].includes(answers[item.label!]!.status));
@@ -6981,29 +6992,27 @@ const tellThread = workflow(
     const answeredItems = items.filter(item => answers![item.label!]);
     const record = Effect.fn(function* (name: string, answers: Answers, items: Telling[]) {
       const replies = items.map(item => ({ item, ...answers[item.label!]! }));
-      const held = replies.filter(r => r.status === "held" || r.status === "confirmed");
+      const held = replies.filter(r => r.status === "held");
       const paused = held.map(r => r.item);
       const fixed = replies.filter(r => r.status === "done");
-      const disputed = replies.filter(r => (told.verify || !r.item.id) && ["skipped", "answered", "no commit needed"].includes(r.status));
+      const disputed = replies.filter(r => !r.item.id && ["skipped", "answered", "no commit needed"].includes(r.status));
       const summary = yield* step(name, { returns: Schema.String }, Effect.gen(function* () {
         const pushed = fixed.length > 0 && (yield* Effect.orElseSucceed(Effect.map(prNow(id), now => now.id === id && now.sha !== told.sha && now.url === told.url), () => false));
         const state = yield* note(id, s => {
           const reported = { ...s.reported };
-          for (const { item, status } of replies) {
+          const authorEvidence = { ...s.authorEvidence };
+          for (const { item, status, reason } of replies) {
+            authorEvidence[actionKey(item)] = { sha: told.sha, reason: cutTo(defused(tidy(reason, s.paths), ""), 800) };
             if (status === "skipped" || (status === "done" && pushed)) reported[keyOf(told.sha, actionKey(item))] = status;
           }
-          const assess = told.verify && disputed.length ? replies : replies.filter(r => r.item.id && r.status === "no commit needed");
-          if (!assess.length || s.reviewed?.sha !== told.sha) return { ...s, reported };
+          const assess = replies.filter(r => r.item.id && (r.status === "no commit needed" || (told.grant && r.status === "skipped")));
+          if (!assess.length || s.reviewed?.sha !== told.sha) return { ...s, reported, authorEvidence };
           const assessment = Object.fromEntries(assess.map(r => [actionKey(r.item), {
-            label: r.item.label, reason: cutTo(tidy((r.status === "no commit needed" ? "Author reports no commit needed. " : "") + r.reason, s.paths), 1500), confirmed: r.status === "confirmed",
+            label: r.item.label, reason: cutTo(tidy((r.status === "no commit needed" ? "Author reports no commit needed. " : "") + r.reason, s.paths), 1500), confirmed: false,
           }]));
-          return { ...s, reported, assessment: { ...s.assessment, ...assessment }, unread: run.id };
+          return { ...s, reported, authorEvidence, assessment: { ...s.assessment, ...assessment }, unread: run.id };
         });
-        if (held.length && !(told.verify && disputed.length)) {
-          yield* pauseFixes(scopeMessage(told, paused, run.id, author),
-            (told.verify ? "Verification only. " : "Growth or scope hold. ") + "Author report (untrusted):\n" +
-              held.map(r => `${r.item.label}. ${cutTo(defused(tidy(r.reason), ""), 1000)}`).join("\n"), !told.verify);
-        }
+        if (held.length) yield* pauseFixes(scopeMessage(told, paused, run.id, author), "Growth or scope requires approval.", true);
         const left = items.filter(one => !pushed || !fixed.some(r => r.item === one));
         const unpushed = replies.filter(r => r.status === "unpushed").length + (pushed ? 0 : fixed.length);
         return Option.isNone(state) ? "" : scopeSummary(state.value, told.progress ?? "", left.length,
@@ -7012,7 +7021,6 @@ const tellThread = workflow(
       return { text: disputed.map(r => `${r.item.name}: ${r.reason}`).join("\n"), keys: disputed.map(r => actionKey(r.item)), summary };
     });
     const response = yield* record("author summary", answers, answeredItems);
-    if (told.verify) return yield* skip(response.summary || "Verified.");
     const answer = (name: string, says: string, keys = response.keys) =>
       step(
         name,
@@ -7741,10 +7749,10 @@ const stopReview = Effect.fn(function* (id: string, why: string) {
   if (run && !isTelling) yield* cancel(run.id, why);
 });
 /** Look even while the author is busy. Unknown queues and failed commands are retried on the next look. */
-const takeBack = Effect.fn(function* (runId: string, open: ReadonlyMap<string, Pr>) {
+const takeBack = Effect.fn(function* (runId: string, open: ReadonlyMap<string, Pr>, keyPrefix?: string) {
   const waiting: Array<Listed> = [];
   for (let page: ReadonlyArray<Listed> | undefined; page === undefined || page.length === 500; waiting.push(...page)) {
-    page = yield* runs({ workflow: MESSAGE, status: "waiting", limit: 500, before: page?.at(-1)?.id });
+    page = yield* runs({ workflow: MESSAGE, status: "waiting", ...(keyPrefix ? { keyPrefix } : {}), limit: 500, before: page?.at(-1)?.id });
   }
   for (const run of waiting) {
     if (threadIn(run.key) || !["agent tell", "agent remind"].includes(run.detail ?? "")) continue;
@@ -8194,6 +8202,11 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
     }), "10 seconds"));
   const startReview = Effect.fn(function* (pr: Reviewing & { author: Author | null; of: "push" | "replies" | "security"; shows: boolean }, key: string, isOff = false) {
     const { runId: id } = yield* alone(pr.id, start(review, pr, { key, subject: pr.url }));
+    // Invalidate old batches on a replacement run, even if it reviews the same commit.
+    if (pr.of === "push" && states.get(pr.id)?.hold) {
+      yield* note(pr.id, s => s.hold ? { ...s, hold: { ...s.hold, batches: {} } } : s);
+      if (states.get(pr.id)?.sha === pr.sha) yield* takeBack(runId, open, `${pr.id}@`);
+    }
     const { author } = pr;
     if (pr.isAsked || !author || isOff) return id;
     const own = mine.has(pr.id);
@@ -8499,7 +8512,10 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
       continue;
     }
     if (!message.sent?.arrived && blockedByScope(message, Option.getOrUndefined(yield* stateOf(id).get))) {
-      if (!message.grant && !message.verify && message.progress) yield* pauseFixes(message, "Automatic fixes paused.", false);
+      if (!message.grant && message.progress) {
+        const pending = message.verify ? scopeMessage(message, actionItems(message), message.about, message.owner) : message;
+        yield* pauseFixes(pending, "Automatic fixes paused.", false);
+      }
       yield* forget;
       continue;
     }

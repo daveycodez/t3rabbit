@@ -27,10 +27,11 @@ The agent checks severity and impact against your request and the current code. 
 
 Before fixing, the agent records `git diff --shortstat` against the PR's merge base. It compares against the same base after each batch and before pushing. It separates review fixes from work you requested. Meaningful growth from fixes, a scope expansion or a choice only you can make puts the affected edits on hold. T3Rabbit shows you the evidence and the smallest safe alternative.
 
-**From round 5 onward, the author verifies findings before you decide whether to allow edits.** T3Rabbit instructs the author to verify without editing, pushing or posting. The author thread retains its usual tool permissions. This instruction is not a sandbox. New heads at or beyond the checkpoint get their own verification, including after a pause. The reviewer weighs disagreements first. Only remaining fixes need your approval under **Needs you**. Read-only findings still need permission to reach the author.
+**From round 5 onward, T3Rabbit asks you before sending findings to the author for any work, including verification.** It also asks first if a hold exists or the review history is unavailable. Rounds 1 through 4 otherwise stay automatic. The private decision shows the commit, findings, severity, failed or blocked checks, size comparison and available author evidence. It labels earlier replies and claims the author has yet to check.
 
-- **Keep paused** leaves the findings open. T3Rabbit continues reviewing pushes. A reminder or timeout cannot authorize edits.
-- **Continue once** allows only the displayed batch on the reviewed commit. Separate approvals wait independently. A newer push invalidates the question. If only some findings remain open, those need a fresh decision. This never authorizes a merge.
+- **Keep paused** and timeouts authorize no work. New pushes still get reviewed.
+- **Continue once** lets the author verify only the displayed batch on that commit. The author must confirm both local and remote heads, preserve unrelated changes and pause for overlap. It can dispute unsupported claims and fix confirmed problems within your limits. The author retains its usual permissions. Approval never authorizes a merge.
+- Separate batches require separate decisions. A replacement review or push invalidates the old grant. If only some findings remain open, those need a fresh decision. Read-only reviews still need your permission to send findings to an agent.
 
 Each distinct reviewed commit counts once. Retries and replies add no rounds. Settling the last finding resets the count, the size comparison and the automatic round limit, including when a reply settles it. Unapproved scope holds remain. After **Continue once**, the next clean review clears that hold. Rounds, sizes and reported outcomes appear in private run details and decision prompts. A missing size never changes the round count.
 

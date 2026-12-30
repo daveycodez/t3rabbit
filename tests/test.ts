@@ -944,12 +944,40 @@ const parity105 = [
 ];
 
 const gates = () => runsOf("t3rabbit-scope");
-const chooseScope = Effect.fn(function* (w: any, wf: any, choice: string) {
+const chooseScope = Effect.fn(function* (w: any, wf: any, choice: string, reason?: string) {
   const run = gates().find((r: any) => r.status === "waiting");
-  yield* wf.signal({ runId: run.id, wait: "scope" }, { choice }, { id: "scope" + ++k });
+  yield* wf.signal({ runId: run.id, wait: "scope" }, reason ? { choice, reason } : { choice }, { id: "scope" + ++k });
   yield* w.reaches(wf, run.id, ...ENDS);
 });
 const scope111 = [
+  test("scope112: unknown history waits before delivery and expiry grants nothing", {}, () => ({
+    review: [rev2([]), rev2([A])],
+  }), Effect.fn(function* (w:any,wf:any) {
+    const first = yield* pushes(w,wf);
+    sql(`UPDATE workflow_store SET value_json = json_set(value_json, '$.history.heads', json('["${first}"]')) WHERE key LIKE 't3rabbit/pr/%'`);
+    push(); yield* go(w,wf); yield* until(()=>gates()[0]?.status==="waiting");
+    const prompt=questionsOf("t3rabbit-scope");
+    sql("UPDATE workflow_waits SET deadline = '2000-01-01T00:00:00.000Z' WHERE name = 'scope'");
+    yield* wf.sweep; yield* w.reaches(wf,gates()[0].id,...ENDS); yield* go(w,wf);
+    return [...has("unknown",prompt,"Review history unavailable"), ...eq("clean notice only",said(w).length,1),
+      ...eq("no work",[said(w,"remind"),said(w,"clarify"),gates()[0].status],[[],[],"skipped"])];
+  })),
+  ...[false,true].map(queued => test("scope112: replacement review supersedes an undelivered grant, queued=" + queued, {hold:true}, () => ({
+    review: [rev2([A]),rev2([],E1("still needed"))], tell:[{reply:"F1 held: Check wider scope"},{reply:"",held:()=>read().hold}],
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); yield* until(()=>gates()[0]?.status==="waiting");
+    yield* chooseScope(w,wf,"Continue once");
+    if (queued) {
+      yield* tick2(w,wf); yield* until(()=>said(w).length===2);
+      edit(s=>{s.queue={"T-author":[[said2(w,"tell")[1].key,"x"]]};});
+    }
+    yield* asksFor(w,wf,url,"T-author"); yield* tick2(w,wf);
+    const withdrawn=read().withdrawn;
+    edit(s=>{s.hold=false;s.queue={};}); yield* go(w,wf);
+    yield* until(()=>gates()[1]?.status==="waiting");
+    return [...eq("no stale work",said(w).length,queued?2:1), ...eq("replacement",gates().map(g=>g.status),["completed","waiting"]),
+      ...(queued ? eq("withdrawn",withdrawn,[said2(w,"tell")[1].key]) : [])];
+  }))),
   test("scope111: a one-cycle grant never authorizes a new finding on the next push", {}, () => ({
     review: [rev2([A]),rev2([B], { ...E1("fixed"), checks:[{status:"blocked",detail:"Playback unavailable"}] })],
     tell: [{reply:"F1 held: Wider change"}, () => { push(); return {reply:"F1 done: Pushed"}; }],
@@ -1002,21 +1030,26 @@ const scope111 = [
     return [...has("claim",said(w,"assessment")[0]??"","Already handled"), ...eq("verified",comments()[0].resolved,true),
       ...eq("no reminder or leak",[said(w,"remind"),hub().includes("Already handled")],[[],false])];
   })),
-  test("scope111: fifth round weighs the mixed batch before asking and carries checks through a pause", {}, ()=>({
+  test("scope112: private evidence and mixed answers after a single approved batch", {}, ()=>({
     review:[...Array(4).fill(rev2([A])),rev2([A,B,C],{checks:[{status:"failed",detail:"Worker check failed"}]})],
-    tell:[...Array(4).fill(FIXES),{reply:"F1 confirmed: Confirmed caller\nF2 skipped: Counterexample\nF3 skipped: Which line?"}],
-    assessment:{output:{rulings:{E2:{is:"still needed",reason:"Another caller"},E3:{is:"question",reason:"See line ten"}}}},
+    tell:[...Array(4).fill(FIXES), {output:{answers:{
+      F1:{status:"held",reason:"Wider scope"}, F2:{status:"skipped",reason:"Counterexample"}, F3:{status:"no commit needed",reason:"Already fixed"},
+    }}}],
+    assessment:{output:{rulings:{E1:{is:"still needed",reason:"Another caller"},E2:{is:"dropped",reason:"Verified"}}}},
   }), Effect.fn(function* (w:any,wf:any) {
     yield* on(w,wf);
     for(let i=0;i<5;i++){push();yield* go(w,wf);}
-    yield* go(w,wf);
-    const prompt=questionsOf("t3rabbit-scope");
-    yield* chooseScope(w,wf,"Keep paused"); yield* go(w,wf);
-    const notice=news(w).at(-1)??"";
-    return [...eq("one decision",gates().length,1), ...eq("adjudicated",said(w,"assessment").length,1),
-      ...["Counterexample","Confirmed caller","Another caller","See line ten","Worker check failed"].flatMap(t=>has("decision",prompt,t)),
-      ...eq("insistence saved", stored("t3rabbit/pr/")[0].insisted.length,1), ...has("private",notice,"Worker check failed"), ...has("answer",notice,"See line ten"),
-      ...eq("no silent release or leak", notice.includes("End silently")||hub().includes("Worker check failed"),false)];
+    yield* until(()=>gates()[0]?.status==="waiting");
+    const prompt=questionsOf("t3rabbit-scope"), before=said(w).length;
+    yield* chooseScope(w,wf,"Continue once","Only the counter"); yield* go(w,wf,7);
+    const approved=said(w)[4]??"", questions=questionsOf("t3rabbit-scope");
+    return [...eq("no work before approval",before,4), ...eq("one authorized turn",said(w).length,5),
+      ...["Not yet checked by the author", "Major", "Minor", "Worker check failed","Review round 5"].flatMap(t=>has("before",prompt,t)),
+      ...["Only the counter","local and remote heads","overlaps","Approval does not require a change","Worker check failed"].flatMap(t=>has("instructions",approved,t)),
+      ...eq("adjudicated once",said(w,"assessment").length,1), ...has("claim",said(w,"assessment")[0]??"","Already fixed"),
+      ...["Counterexample","Another caller","Wider scope"].flatMap(t=>has("evidence",questions,t)),
+      ...eq("separate decisions",gates().filter(g=>g.status==="waiting").length,2),
+      ...eq("private",/Counterexample|Wider scope|Only the counter|Worker check failed/.test(hub()),false)];
   })),
 ];
 
@@ -1031,19 +1064,21 @@ const scope108 = [
       ...[first, first+"\nF2 invalid: bad", first+"\nF1 held\n"+second, first+"\nF1 done: pushed\n"+second, "F1 done: pushed\nF1 done: pushed\n"+second].flatMap(reply => eq("invalid",read(reply),undefined))];
   })),
 
-  ...["dropped","still needed","question"].map(is => test("scope108: at round five verification ends in " + is, {}, () => ({
-    review: rev2([A]), tell: (t:any) => t.prompt.includes("Verify only") ? {reply:"F1 skipped: Caller already checks this"} : FIXES(),
+  ...["dropped","still needed","question"].map(is => test("scope112: rule on an authorized decline, " + is, {}, () => ({
+    review: rev2([A]), tell: [...Array(4).fill(FIXES), {reply:"F1 skipped: Caller already checks this"}],
     assessment: {output:{rulings:{E1:{is,reason:"Caller evidence from the reviewer"}}}},
   }), Effect.fn(function* (w:any,wf:any) {
     yield* on(w,wf);
-    for (let i=0;i<5;i++) { push(); yield* go(w,wf); }
-    yield* go(w,wf);
-    const prompt = questionsOf("t3rabbit-scope"), state = stored("t3rabbit/pr/")[0];
-    return [...eq("verified",said(w,"assessment").length,1), ...eq("fixes",fixers(w).length,4),
-      ...eq("ask only on actual disagreement",gates().length,is==="still needed"?1:0),
+    for(let i=0;i<5;i++){push();yield* go(w,wf);}
+    yield* until(()=>gates()[0]?.status==="waiting");
+    const before=said(w).length; yield* chooseScope(w,wf,"Continue once"); yield* go(w,wf,7);
+    const prompt=questionsOf("t3rabbit-scope"), state=stored("t3rabbit/pr/")[0];
+    return [...eq("author turns",[before,fixers(w).length],[4,5]), ...eq("ruling",said(w,"assessment").length,1),
+      ...eq("ask again only on disagreement",gates().length,is==="still needed"?2:1),
       ...eq("private",hub().includes("Caller already checks"),false),
-      ...(is==="dropped" ? [...eq("reset",state.history.heads,[]), ...has("released",news(w).at(-1)!,"All findings settled")] :
-        is==="still needed"?[...has("author",prompt,"Caller already checks"),...has("reviewer",prompt,"Caller evidence from the reviewer")]:[])];
+      ...(is==="dropped" ? [...eq("reset",state.history.heads,[]),...has("released",news(w).at(-1)!,"All findings settled")] :
+        is==="still needed"?[...has("author",prompt,"Caller already checks"),...has("reviewer",prompt,"Caller evidence from the reviewer")]:
+        has("question",said(w).at(-1)!,"Caller evidence from the reviewer"))];
   }))),
 
   test("scope108: failed and blocked checks go only to the owner on a clean head", {}, () => ({
@@ -1136,19 +1171,19 @@ const scope107 = [
   }, () => ({ review: rev2([]) }), Effect.fn(function* (w:any,wf:any) {
     yield* pushes(w,wf); return eq("withheld", focusResult().evidence, "");
   }))),
-  test("scope107: round five stops before editing and approval covers one head", {}, () => ({
-    review: Array.from({ length: 8 }, (_, i) => i === 5 ? rev2([], E1("still needed")) : rev2(i === 6 ? [] : [A])), tell: (t:any) => t.prompt.includes("Verify only") ? {reply:"F1 confirmed: verified the caller"} : FIXES(), paused: {reply:""},
+  test("scope112: approval precedes all work at five and covers only head six", {}, () => ({
+    review: Array.from({ length: 8 }, (_, i) => i === 5 ? rev2([], E1("still needed")) : rev2(i === 6 ? [] : [A])), tell: FIXES,
   }), Effect.fn(function* (w: any, wf: any) {
-    yield* on(w, wf); const counts = [];
-    for (let i = 1; i <= 5; i++) { push(); yield* go(w, wf); if (i === 5) yield* until(() => gates()[0]?.status === "waiting"); counts.push([fixers(w).length, gates().length]); }
+    yield* on(w, wf); const counts = [], heads = [];
+    for (let i = 1; i <= 5; i++) { heads.push(push()); yield* go(w, wf); if (i === 5) yield* until(() => gates()[0]?.status === "waiting"); counts.push([said(w).length, gates().length]); }
     const prompt = questionsOf("t3rabbit-scope");
     yield* chooseScope(w, wf, "Keep paused"); yield* go(w, wf);
-    push(); yield* go(w, wf); yield* until(() => gates()[1]?.status === "waiting");
+    heads.push(push()); yield* go(w, wf); yield* until(() => gates()[1]?.status === "waiting");
     if (gates()[1]?.status !== "waiting") return ["Missing sixth-round question"];
-    const sixth = [said(w, "review").length, fixers(w).length, gates().length];
+    const sixth = [said(w, "review").length, said(w).length, gates().length];
     yield* chooseScope(w, wf, "Continue once"); yield* go(w,wf); const resumed = said(w).at(-1) ?? ""; resolveAll(); push(); yield* go(w, wf); push(); yield* go(w, wf);
-    return [...eq("rounds", counts, [[1,0],[2,0],[3,0],[4,0],[4,1]]), ...has("fifth", prompt, "Review round 5"), ...has("proof", prompt, "verified the caller"), ...has("reference",resumed,"Compare review-driven growth since"), ...eq("before editing", said(w)[4].includes("Otherwise make"), false),
-      ...has("approved", resumed, "One fix cycle only"), ...eq("new push", sixth, [6,4,2]), ...eq("verify twice", said(w).filter(m=>m.includes("Verify only")).length,2),
+    return [...eq("rounds", counts, [[1,0],[2,0],[3,0],[4,0],[4,1]]), ...has("fifth", prompt, "Review round 5"), ...has("unchecked", prompt, "Not yet checked by the author"), ...has("reference",resumed,"Compare review-driven growth since"), ...has("exact head", resumed, heads[5]!),
+      ...has("approved", resumed, "One fix cycle only"), ...eq("new push", sixth, [6,4,2]), ...eq("no preflight", said(w).filter(m=>m.includes("Verify only")).length,0),
       ...eq("clean reset", gates().length, 2), ...has("round reset", progressNotes().at(-1) ?? "", "Review round 1")];
   })),
   test("scope107: held and declined private findings follow different paths", {pr:{perm:"READ"}}, () => ({
@@ -1172,7 +1207,7 @@ const scope107 = [
     yield* go(w,wf,4);
     return [...eq("pause",waiting,"waiting"), ...eq("still reviewed",said(w,"review").length,2), ...eq("no edits or reminders",[said(w).length,said(w,"remind").length],[1,0]),
       ...eq("open",comments()[0]?.resolved,false), ...eq("one fresh question",gates().filter(r=>r.status==="waiting").length,1),
-      ...eq("no public hold",hub().includes("Cumulative growth"),false)];
+      ...has("earlier response",questionsOf("t3rabbit-scope"),"Earlier author response (not verified on this head)"), ...eq("no public hold",hub().includes("Cumulative growth"),false)];
   }))),
   ...["Fix https://github.com/me/app/issues/8 from scratch and open a new PR against main. Do not read the previous thread, PR #21, or its branch or reuse any of that work.",
     "Fix me/app#8 and replace PR #21"].map((opening,i)=>test("scope107: replacement task " + i, {
