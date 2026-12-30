@@ -27,6 +27,7 @@ import WorkflowRunTagIndexMigration from "./.t3code/apps/server/src/persistence/
 import WorkflowRunReferenceLookupMigration from "./.t3code/apps/server/src/persistence/Migrations/125_WorkflowRunReferenceLookup.ts";
 import WorkflowRunResultPreviewsMigration from "./.t3code/apps/server/src/persistence/Migrations/131_WorkflowRunResultPreviews.ts";
 import WorkflowStepMessageMigration from "./.t3code/apps/server/src/persistence/Migrations/182_WorkflowStepMessage.ts";
+import { outputRequestProblem } from "./.t3code/apps/server/src/orchestration-v2/runOutput.ts";
 import type { WorkflowDefinition } from "./.t3code/apps/server/src/workflows/workflow.ts";
 import { WorkflowAgentError, 
   type AgentResult,
@@ -132,6 +133,10 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const lost = new Map<string, string>();
   const agents = WorkflowAgents.of({
     start: Effect.fn("gradeWorkflow.agents.start")(function* (its) {
+      if (its.outputSchema) {
+        const reason = outputRequestProblem(its.outputSchema, { text: its.prompt });
+        if (reason) return yield* new WorkflowAgentError({ reason });
+      }
       // A later turn there has what the thread was made with, and `own` instead of a thread that was there before.
       const first = its.thread === undefined ? undefined : made.get(its.thread);
       const input = first === undefined ? its : ({ ...first, ...Object.fromEntries(Object.entries(its).filter(([, value]) => value !== undefined)), model: first.model, thread: undefined, own: its.thread } as unknown as AgentTurnInput);
