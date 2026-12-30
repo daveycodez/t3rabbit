@@ -955,9 +955,9 @@ const scope108 = [
     const snippet = source.slice(source.indexOf("const authorAnswers ="), source.indexOf("const ownerNotice ="));
     const parse = new Function("Schema", `const LINE = /\\r?\\n/; ${stripTypeScriptTypes(snippet)}; return recovered;`)(Schema);
     const read = (text: string) => parse(text, [{label:"F1"},{label:"F2"}]);
-    const first = "**F1 held**: Growth", second = "F2 skipped: Caller already checks";
+    const first = "**F1 held**: Growth\nI have not pushed anything.", second = "F2 skipped: Caller already checks\nTests pass.";
     return [...eq("mixed", read(first+"\n"+second), {F1:{status:"held",reason:"Growth"},F2:{status:"skipped",reason:"Caller already checks"}}),
-      ...[first, first+"\nF2 invalid: bad", first+"\nF1 done: pushed\n"+second, "F1 done: pushed\nF1 done: pushed\n"+second].flatMap(reply => eq("invalid",read(reply),undefined))];
+      ...[first, first+"\nF2 invalid: bad", first+"\nF1 held\n"+second, first+"\nF1 done: pushed\n"+second, "F1 done: pushed\nF1 done: pushed\n"+second].flatMap(reply => eq("invalid",read(reply),undefined))];
   })),
 
   ...["dropped","still needed","question"].map(is => test("scope108: at round five verification ends in " + is, {}, () => ({
@@ -1010,15 +1010,37 @@ const scope108 = [
   })),
 ];
 const scope107 = [
-  test("scope107: a held GitHub finding stays separate from a real decline", {}, () => ({
-    review: rev2([A, B]), tell: () => { reply(1, "Intentional"); return { reply: "F1 held: GrowthCanary\nF2 skipped: Intentional" }; }, replies: OK,
+  test("scope107: a clean review retires an approved scope hold", {
+    threads: [], newSays: "F1 held: Needs approval\n\nI have not pushed anything.",
+  }, () => ({
+    review:[rev2([A]), rev2([], E1("fixed")), rev2([B])], tell:[{reply:"F1 unpushed: checking"}, {reply:""}, FIXES],
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* opens(w,wf); yield* until(() => gates()[0]?.status === "waiting"); yield* chooseScope(w,wf,"Continue once"); yield* go(w,wf);
+    push(); yield* go(w,wf); push(); yield* go(w,wf);
+    return [...eq("released", !!stored("t3rabbit/pr/")[0].hold, false), ...eq("only original question", gates().length,1), ...has("new finding",said(w).at(-1)!,"Bad word")];
+  })),
+  test("scope107: withdraw a queued approval after a finding is dropped", {hold:true}, () => ({
+    review:rev2([A,B]), tell:[{reply:"F1 held: A\nF2 held: B"}, {reply:"", held:()=>read().hold}], replies:OK,
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); yield* until(() => gates()[0]?.status === "waiting"); yield* chooseScope(w,wf,"Continue once");
+    yield* tick2(w,wf); yield* until(()=>said(w).length === 2);
+    const key=said2(w,"tell")[1].key;
+    edit(s=>{s.queue={"T-author":[[key,"x"]]};}); reply(1,"Not needed");
+    yield* tick2(w,wf); yield* until(()=>comments()[1].resolved); yield* tick2(w,wf);
+    const withdrawn=read().withdrawn; edit(s=>{s.hold=false;s.queue={};}); yield* until(over);
+    return [...eq("withdrew only the stale turn",withdrawn,[key]), ...eq("still open",comments().map(c=>c.resolved),[false,true])];
+  })),
+
+  ...[OK, STILL].map(ruling => test("scope107: held and declined GitHub findings, " + ruling.output.rulings.E1.is, {}, () => ({
+    review: rev2([A, B]), tell: () => { reply(1, "Intentional"); return { reply: "F1 held: GrowthCanary\nF2 skipped: Intentional" }; }, replies: ruling,
   }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf, 4);
     const [brief = ""] = said(w, "replies");
     return [...has("disagreement", brief, "Intentional"), ...eq("private hold", /Wrong value|GrowthCanary/.test(brief) || hub().includes("GrowthCanary"), false),
-      ...eq("only decline resolved", comments().map(c => c.resolved), [false,true]), ...eq("no reminders", said(w,"remind"), []),
-      ...eq("decision", gates()[0]?.status, "waiting")];
-  })),
+      ...eq("resolution", comments().map(c => c.resolved), [false,ruling === OK]), ...eq("no reminders", said(w,"remind"), []),
+      ...eq("independent questions", gates().filter(g => g.status === "waiting").length, ruling === OK ? 1 : 2),
+      ...(ruling === STILL ? eq("posted", comments()[1].replies, ["Intentional", "Still needed: It is"]) : [])];
+  }))),
   test("scope107: a scope approval on a read-only push does not give permission to send findings", {
     can: { mallory: "none" }, reads: { codex: { points:[B], ...E1("fixed") }, claude: { points:[B], ...E1("fixed") } },
   }, () => ({ review: rev2([A]), tell: { reply: "F1 held: Scope changed" } }), Effect.fn(function* (w:any,wf:any) {

@@ -27,12 +27,12 @@ The agent checks severity and impact against your request and the current code. 
 
 Before fixing, the agent records `git diff --shortstat` against the PR's merge base. It compares against the same base after each batch and before pushing. It separates review fixes from work you requested. Meaningful growth from fixes, a scope expansion or a choice only you can make puts the affected edits on hold. T3Rabbit shows you the evidence and the smallest safe alternative.
 
-**From round 5 onward, the author verifies findings before you decide whether to allow edits.** It cannot edit, push or post during verification. The reviewer weighs disagreements first. Only remaining fixes need your approval under **Needs you**. Read-only findings still need permission to reach the author.
+**From round 5 onward, the author verifies findings before you decide whether to allow edits.** T3Rabbit instructs the author to verify without editing, pushing or posting. The author thread retains its usual tool permissions. This instruction is not a sandbox. An existing pause goes straight to a decision without another verification turn. The reviewer weighs disagreements first. Only remaining fixes need your approval under **Needs you**. Read-only findings still need permission to reach the author.
 
 - **Keep paused** leaves the findings open. T3Rabbit continues reviewing pushes. A reminder or timeout cannot authorize edits.
 - **Continue once** allows only the displayed batch on the reviewed commit. A newer push invalidates the question. This never authorizes a merge.
 
-Each distinct reviewed commit counts once. Retries and replies add no rounds. Settling the last finding resets the count, the size comparison and the automatic round limit, including when a reply settles it. Explicit scope holds remain. Rounds, sizes and reported outcomes appear in private run details and decision prompts. A missing size never changes the round count.
+Each distinct reviewed commit counts once. Retries and replies add no rounds. Settling the last finding resets the count, the size comparison and the automatic round limit, including when a reply settles it. Unapproved scope holds remain. After **Continue once**, the next clean review clears that hold. Rounds, sizes and reported outcomes appear in private run details and decision prompts. A missing size never changes the round count.
 
 What it posts on GitHub starts with a line like this:
 
