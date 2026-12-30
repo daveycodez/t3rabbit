@@ -324,6 +324,12 @@ Duplicate matching asks for `low` if the model offers it. Otherwise it keeps the
 
 Each reviewer is first asked whether the PR needs a security review. If one says yes, it starts right then, while the others go on. A reviewer can also ask for one at the end.
 
+Each security attempt has 20 minutes in total, including any wait for permission. T3Rabbit never answers permission requests. General review timing is unchanged.
+
+If T3 confirms it stopped a timed-out security turn, T3Rabbit checks that the same review still owns the open PR at that commit. It allows one fresh attempt across the security reviewers, using the same model and permissions. The recovery instructions allow only reading existing files and the diff, prohibit commands, tests, probes and permission requests, and require reporting verification gaps. A manual or uncertain stop ends the attempt. Read-only reviews stay on their isolated tools and get no recovery turn.
+
+If recovery fails or only some security reviewers finish, T3Rabbit saves completed findings and check notes in a private T3 warning. It gives no clearance or fix request from the incomplete batch. The next push still needs security review from the last successful coverage point.
+
 With `always: true`, every push gets one, and nobody is asked:
 
 ```ts
@@ -333,7 +339,7 @@ securityReviewers: {
 },
 ```
 
-If it can't run just then, you get the rest of the review. The check stays pending until the security review is done, and the PR's comment says that it is still to come. T3Rabbit tries it until it works. If all its reviewers are out of usage, the check, the comment and the message to the thread say when it runs. On a public repo, only the thread hears which model that waits for. If you stop it, both say that the commit got none, until the next push gets one. Replies alone don't get one.
+If no security reviewer is available, you get the rest of the review. The check stays pending until the security review is done, and the PR's comment says that it is still to come. T3Rabbit tries it until it works. If all its reviewers are out of usage, the check, the comment and the message to the thread say when it runs. On a public repo, only the thread hears which model that waits for. If you stop it, both say that the commit got none, until the next push gets one. Replies alone don't get one.
 
 #### Who sees your code
 

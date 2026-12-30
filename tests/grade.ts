@@ -184,7 +184,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
         writeFileSync(`${file}.new`, JSON.stringify(state));
         renameSync(`${file}.new`, file);
       }
-      return yield* Effect.succeed("ended" as const);
+      return yield* Effect.succeed(state.confirmStop ? "stopped" as const : "ended" as const);
     }),
   });
   const engine = (loaded: ReadonlyArray<WorkflowDefinition>) =>

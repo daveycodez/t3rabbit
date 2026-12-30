@@ -4943,6 +4943,11 @@ const CHANGED = "It is reviewed again, as what may be posted in the repo changed
 const NOT_TRUSTED = "It is reviewed again, by a reviewer that can only read.";
 const OFF_LIST = "No review, as the settings leave this one out.";
 const STOPPED = "You stopped the reviewer.";
+const INCOMPLETE = "Review incomplete.";
+const SECURITY_TIMEOUT = "20 minutes";
+// T3 appends detail when the stop wasn't confirmed. Those turns may still be running.
+const STOPPED_ON_TIMEOUT = "the agent's turn was stopped: it was not done after 20m";
+const RECOVER_SECURITY = "Recovery attempt. Use only the existing diff and repository files through read-only file tools. Do not run shell commands, tests, project code or probes. Do not ask for permissions. Report material verification gaps in checks.";
 const LATER = "The security review can't run just now. It is tried again.";
 /** What the check says if one that every push has to get never came, as when the user stopped it. */
 const NOT_SECURED = "This commit got no security review. The next push gets one.";
@@ -4960,7 +4965,7 @@ const NOT_SUBMITTED = "Your own review was unfinished for 7 days, so this one wa
 const STILL_OWED = "The security review is still to come";
 
 /** Why a review can end early, in words that can be on its check. Any other reason can have anything in it. */
-const REASONS = [CLOSED, REPLACED, MOVED, CHANGED, NOT_TRUSTED, OFF_LIST, STOPPED, NO_MODEL, NO_READER, ALL_OFF];
+const REASONS = [CLOSED, REPLACED, MOVED, CHANGED, NOT_TRUSTED, OFF_LIST, STOPPED, INCOMPLETE, NO_MODEL, NO_READER, ALL_OFF];
 
 /** One that has reviewed: what it said, without the paths of this computer, and as it said it. */
 type Did = { readonly value: any; readonly said: any; readonly by: string };
@@ -4971,6 +4976,8 @@ type Went = {
   readonly gone: string;
   /** Whether the user stopped one. */
   readonly isStopped: boolean;
+  /** Number of security reviewers who started, set only if some coverage remains missing. */
+  readonly gap?: number;
   /** Why none has worked. */
   readonly why: string;
   /** All that were tried, if each of them is out of usage. */
@@ -5422,7 +5429,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 20,
+    version: 21,
     payload: Schema.Struct({
       ...Pr.fields,
       /** Whether it shows on GitHub. Not if it only reads what a thread said to findings that aren't there. */
@@ -5517,6 +5524,12 @@ const review = workflow(
     const onlyReads = pr.reviewer === "readOnly";
     const automatic = () => !pr.isOnce && !pr.isAsked && !pr.isFull && has(SETTINGS.review, pr.repo) &&
       (pr.of === "push" || before.state.reviewed?.automatic === true);
+    const coverageCurrent = (name: string) => step(name, { returns: Schema.String }, Effect.gen(function* () {
+      const gone = yield* stillSo(pr);
+      if (gone) return gone;
+      const [latest] = yield* runs({ workflow: "t3rabbit", keyPrefix: `${pr.id}@`, limit: 1 });
+      return latest?.id === run.id && latest.endedAt === null ? "" : REPLACED;
+    }).pipe(Effect.orElseSucceed(() => INCOMPLETE)));
     const saveDiscoveries = (name: string, bugs: Bug[] = []) =>
       !bugs.length || !("target" in files) ? Effect.void : step.try(`${name}: existing bugs`, { returns: Schema.Void },
         Effect.asVoid(store.entry(BACKGROUND + run.id, Background).update((last) => ({
@@ -5531,6 +5544,7 @@ const review = workflow(
      */
     const goRound = Effect.fn(function* (job: Job, able: Ready, round = 1, tries = 0, beside?: (begins: Turn) => Effect.Effect<void, any, any>) {
       const { name, list, use, ask, first: question, onSecurity } = job;
+      const security = name === "security";
       const { unsure, guarded } = able;
       const first = firstOf(able, use, tries);
       const key = `${name} ${round}`;
@@ -5553,9 +5567,10 @@ const review = workflow(
           ),
         );
       /** One turn. `goesOn` has it finish what others found something in already, though there is a newer push. */
-      const take = Effect.fn(function* ({ nth, model }: Turn, isFirst: boolean, goesOn: boolean) {
-        const its = `${name}${nth === 1 ? "" : ` ${nth}`}`;
-        const gone = yield* step(`${its}: still so?`, { returns: Schema.String }, stillSo(pr));
+      const take = Effect.fn(function* (turn: Turn, isFirst: boolean, goesOn: boolean, recovery = false) {
+        const { nth, model } = turn;
+        const its = recovery ? "security evidence only" : `${name}${nth === 1 ? "" : ` ${nth}`}`;
+        const gone = recovery ? "" : yield* step(`${its}: still so?`, { returns: Schema.String }, stillSo(pr));
         if (gone !== "" && !(goesOn && gone === REPLACED)) return { is: "gone" as const, gone };
         const { project, homeAt } = yield* step(
           `${its}: is it off for the project?`,
@@ -5591,7 +5606,13 @@ const review = workflow(
         if (onlyReads) {
           // It is asked once, so whether a security review is needed comes with the review.
           const { brief, returns } = ask(isFirst);
-          const read: any = yield* step.try(its, { returns }, readWith(pr, model, run.id, its, files.paths, brief, returns, 60, false));
+          const work = readWith(pr, model, run.id, its, files.paths, brief, returns, security ? 20 : 60, false);
+          // The read-only CLI has no T3 turn whose stop can be confirmed. Bound setup and execution together.
+          const read: any = yield* security
+            ? step.try(its, { returns: Schema.NullOr(returns as Schema.Codec<any>) }, work.pipe(Effect.timeoutOption(SECURITY_TIMEOUT), Effect.map(Option.getOrNull)))
+            : step.try(its, { returns }, work);
+          if (security && (read.outcome === "failed" ? read.reason.includes("it was not done after") : read.value === null))
+            return { is: "incomplete" as const };
           if (read.outcome === "failed") return yield* fails(read.reason);
           const { value } = read;
           if (value.needsSecurityReview) yield* onSecurity?.(value.securityReason) ?? Effect.void;
@@ -5614,8 +5635,24 @@ const review = workflow(
           } else if (failed(asked.reason).is !== "failed") return failed(asked.reason);
         }
         const { brief, returns } = ask(isFirst);
-        const got: any = yield* agent.try(its, { ...where, brief, returns, quiet: "10 minutes", timeout: "1 hour" } as any);
-        if (got.outcome === "failed") return yield* fails(got.reason, got.thread);
+        if (recovery) {
+          const current = yield* coverageCurrent("security retry: current");
+          if (current === INCOMPLETE) return { is: "incomplete" as const };
+          if (current) return { is: "gone" as const, gone: current };
+        }
+        const got: any = yield* agent.try(its, { ...where, brief: recovery ? RECOVER_SECURITY + "\n\n" + brief : brief,
+          returns, quiet: "10 minutes", timeout: security ? SECURITY_TIMEOUT : "1 hour" } as any);
+        if (got.outcome === "failed") {
+          if (security && !recovery && got.reason === STOPPED_ON_TIMEOUT) return { is: "timeout" as const, turn };
+          if (security && /could not be stopped|may still be running|it was not done after/.test(got.reason)) return { is: "incomplete" as const };
+          if (recovery) return failed(got.reason);
+          return yield* fails(got.reason, got.thread);
+        }
+        if (recovery) {
+          const current = yield* coverageCurrent("security retry: still current");
+          if (current === INCOMPLETE) return { is: "incomplete" as const };
+          if (current) return { is: "gone" as const, gone: current };
+        }
         // It may only have seen now that one is needed.
         if (got.value.needsSecurityReview) yield* onSecurity?.(clean(got.value.securityReason)) ?? Effect.void;
         const value = clean(got.value);
@@ -5635,7 +5672,7 @@ const review = workflow(
             let turn = begins;
             for (let isAlone = false; ; ) {
               const went: Effect.Success<ReturnType<typeof take>> = yield* take(turn, at === 0, round === 1 && (failed.length === 0 || !isAlone || job.isBeside === true));
-              if (went.is === "done" || went.is === "gone" || went.is === "stopped") return { went, failed, outs, off, nth: turn.nth };
+              if (went.is !== "off" && went.is !== "failed") return { went, failed, outs, off, nth: turn.nth };
               if (went.is === "off") off.push(went);
               else {
                 failed.push(went.why);
@@ -5650,7 +5687,13 @@ const review = workflow(
         ),
       );
       const all = yield* Effect.all(places, { concurrency: "unbounded" });
-      const ends = all.map(({ went }) => went);
+      const ends: Array<Effect.Success<ReturnType<typeof take>> | null> = all.map(({ went }) => went);
+      // One fresh attempt across the entire security job, never per replacement or per sibling.
+      const index = ends.findIndex(one => one?.is === "timeout");
+      const timed = ends[index];
+      if (timed?.is === "timeout" && !ends.some(one => one?.is === "stopped" || one?.is === "incomplete" || one?.is === "gone"))
+        ends[index] = yield* inPool(take(timed.turn, index === 0, false, true));
+      const did = ends.flatMap(end => end?.is === "done" ? [end.did] : []);
       const failed = [...(able.failed === null ? [] : [able.failed]), ...all.flatMap((one) => one.failed)];
       const outs = all.flatMap((one) => one.outs);
       const off = all.flatMap((one) => one.off);
@@ -5661,7 +5704,9 @@ const review = workflow(
       const isMissing = failed.length === 0 && ends.every((end) => end === null) && unsure === null;
       if (failed.length === 0 && unsure !== null) failed.push(`T3 Code can't tell which models there are. ${unsure}`);
       return {
-        did: ends.flatMap((end) => (end?.is === "done" ? [end.did] : [])),
+        did,
+        // Count places, not replacement attempts. Ordinary total unavailability keeps its existing wait policy.
+        gap: security && did.length < first.length && ends.some(Boolean) ? first.length : undefined,
         gone: ends.flatMap((end) => (end?.is === "gone" ? [end.gone] : []))[0] ?? "",
         isStopped: ends.some((end) => end?.is === "stopped"),
         why: !isMissing ? failed.join("\n") : which.length > 0 ? ALL_OFF : onlyReads ? NO_READER : NO_MODEL,
@@ -5806,6 +5851,10 @@ const review = workflow(
           went = yield* begun.beside !== undefined && first.length > 0 ? begun.beside(goes, round, first) : goes;
         }
         const { did, gone, isStopped, isMissing, why, details } = went;
+        if (went.gap) {
+          if (gone) return yield* skip(gone);
+          return { did, failed: INCOMPLETE, gap: went.gap, stopped: isStopped };
+        }
         if (did.length > 0) return { did, failed: null };
         if (gone !== "") return yield* skip(gone);
         if (isStopped) return yield* stop(STOPPED);
@@ -6401,14 +6450,17 @@ const review = workflow(
     let secured: ReadonlyArray<Did> = [];
     /** Why the security review that is needed hasn't worked, if so. */
     let noSecurity: string | null = null;
+    let gap: number | undefined;
+    let stopped = false;
     let securityOuts: ReadonlyArray<Out> = [];
     if (isLate) {
       const job = securityJob(before.state.owed?.by ?? []);
       // The first try was beside the rest, and each run since is another one.
       const went = yield* goRound(job, yield* readyFor(job, 2 + (before.state.owed?.tries ?? 0)));
       if (went.gone !== "") return yield* skip(went.gone);
-      if (went.did.length === 0 && went.isStopped) return yield* stop(STOPPED);
-      if (went.did.length === 0) {
+      gap = went.gap;
+      stopped = went.isStopped;
+      if (!gap && went.did.length === 0) {
         yield* step(
           "again later",
           { returns: Schema.Void },
@@ -6492,15 +6544,33 @@ const review = workflow(
       const first = went as Went | null;
       if (first !== null) {
         secured = first.did;
-        if (secured.length === 0) {
-          if (first.gone !== "") return yield* skip(first.gone);
-          if (first.isStopped) return yield* stop(STOPPED);
+        if (first.gone !== "") return yield* skip(first.gone);
+        gap = first.gap;
+        stopped = first.isStopped;
+        if (!gap && secured.length === 0) {
           noSecurity = first.why;
           securityOuts = first.outs;
           // One that every push gets is tried by a run of its own, as neither what was found nor the next push waits for it.
-          if (!security.always || pr.isOnce) ({ did: secured, failed: noSecurity } = yield* reviewing(securityJob(did.map(({ by }) => by)), 3, { went: first }));
+          if (!security.always || pr.isOnce) ({ did: secured, failed: noSecurity, gap, stopped = false } = yield* reviewing(securityJob(did.map(({ by }) => by)), 3, { went: first }));
         }
       }
+    }
+    if (gap) {
+      const gone = yield* coverageCurrent("incomplete review: current");
+      if (gone && gone !== INCOMPLETE) return yield* skip(gone);
+      // Do not advance either diff baseline or hand an incomplete batch to a writer.
+      yield* step("save incomplete security review", { returns: Schema.Void }, Effect.gen(function* () {
+        yield* note(pr.id, state => ({ ...state, unsecured: reason ?? "" }));
+        const details = [...reviews, ...secured].flatMap(({ value, by }) => [
+          ...value.points.map((p: Found) => cutTo(`${nameOf(by)} · ${p.severity} · ${p.where} · ${p.title}\n${p.problem}`, 1400)),
+          ...((value.checks ?? []) as typeof CheckNotes.Type).map(c => cutTo(`${c.status} · ${c.detail}`, 480)),
+        ]);
+        yield* start(warning, {
+          problem: `${label} at ${pr.sha.slice(0, 7)} · Security review incomplete (${secured.length}/${gap} completed).`,
+          details: ["No clearance or fixes requested. Security review remains required on the next push.", ...details.map(line => defused(line, ""))],
+        }, { key: `coverage/${run.id}`, subject: pr.url });
+      }));
+      return yield* stop(stopped ? STOPPED : INCOMPLETE);
     }
     const isSecured = secured.length > 0;
     // Nobody looks at one that was only asked for again, so it can't come later.
