@@ -1921,8 +1921,7 @@ const nameOf = (model: string) =>
     .replace(/(^|-)([a-z])/g, (_, dash, letter) => `${dash && " "}${letter.toUpperCase()}`)
     .replaceAll("-", " ")
     .replace(/^Gpt /, "GPT-");
-// iOS treats a leading image as a full-width photo. A word joiner keeps the PNG inline.
-const THREAD_LABEL = `> \u2060![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.png?v=4a86ef3) **${NAME}**`;
+const THREAD_LABEL = `> 🐰 **${NAME}**`;
 const GITHUB_ICON = "![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.svg) ";
 /** What each message to a thread starts with: a bar with its name, and the model's. */
 const signed = (by: string | null) => `${THREAD_LABEL}${by === null ? "" : ` · ${by}`}\n\n`;
