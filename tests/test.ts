@@ -4202,7 +4202,12 @@ const scenarios: any[] = [
     return [...eq("before", before, ["pending: About to start", "pending: Reviewing", "pending: Nothing left to fix. The security review is still to come"]), ...eq("then", checks(sha).slice(before.length), ["error: The review isn't posted, as what may be posted in the repo changed."]), ...eq("comment", talk(), says)];
   }), both(listed('"astra"'), secures('"neon"', ", always: true"))),
   test("one comment: posting is turned off while a push waits for the review before it, and a security review is still due once that push had its own: the check doesn't wait any more, until something may be posted again", { threads: [SONNET] }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold === true }), security: LIMIT, replies: STILL, kept: STILL }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); edit((s) => { s.hold = true; }); push(); yield* tick2(w, wf); const sha = push(); yield* tick2(w, wf); const before = checks(sha); edit((s) => { s.prs[0].perm = "WRITE"; s.hold = false; }); let back = later(3 * 60_000); yield* go(w, wf, 2); back(); back = later(4.2 * 60_000); yield* go(w, wf); back();
+    yield* pushes(w, wf);
+    const started = said(w, "review").length;
+    edit((s) => { s.hold = true; }); push(); yield* tick2(w, wf);
+    // A push during checkout can supersede the review before the held agent starts.
+    yield* until(() => said(w, "review").length > started);
+    const sha = push(); yield* tick2(w, wf); const before = checks(sha); edit((s) => { s.prs[0].perm = "WRITE"; s.hold = false; }); let back = later(3 * 60_000); yield* go(w, wf, 2); back(); back = later(4.2 * 60_000); yield* go(w, wf); back();
     const off = checks(sha).slice(before.length), owed = stored("t3rabbit/pr/")[0].owed?.sha; edit((s) => { delete s.prs[0].perm; }); for (const minutes of [5.4, 6.6]) { back = later(minutes * 60_000); yield* go(w, wf); back(); }
     const last = checks(sha).at(-1), why = "The review isn't posted, as what may be posted in the repo changed."; return [...eq("before", before, ["pending: Waits for the review before it"]), ...eq("owed", owed, sha), ...eq("while it may not", off, [`error: ${why}`]), ...eq("then", last, "pending: Nothing left to fix. The security review is still to come")];
   }), both(listed('"astra"'), secures('"neon"', ", always: true"))),
