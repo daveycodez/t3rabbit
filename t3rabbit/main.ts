@@ -4791,7 +4791,7 @@ const focusOf = (sources: ReturnType<typeof intentSources>, items: any[], thread
   const direct = (item: any) => item.createdBy === "user" && !item.senderThreadId && ["web", "mobile"].includes(item.creationSource);
   const complete = (item: any) => item.textTruncated === false && item.text.length <= 20_000;
   const first = localRequest(opening, threadId) && opening.position === 0 && complete(opening);
-  const issue = first ? /(?:\bissue\s*#|\/issues\/)(\d+)\b/i.exec(opening.text)?.[1] : undefined;
+  const issue = first ? new RegExp(String.raw`(?:\bissue\s*#|/issues/|(?<![\w./-])${literally(pr.repo)}#)(\d+)\b`, "i").exec(opening.text)?.[1] : undefined;
   const manager = first && opening.createdBy === "agent" && opening.creationSource === "mcp" &&
     typeof opening.senderThreadId === "string" && opening.senderThreadId !== threadId &&
     mentionsRepo(taskText(opening.text, pr, issue), pr.repo) ? opening.senderThreadId : undefined;

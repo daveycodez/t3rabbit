@@ -878,7 +878,7 @@ const parity105 = [
   test("scope105: manager assignment, later correction, human priority and no cross-role data", {
     ...goal, description: [promise, correction, docsGoal, "Change the billing calendar to Mondays.", "Print delivery receipts on Tuesdays."].map((text) => "- " + text).join("\n"),
     items: [
-      { ...manager, text: "In me/app implement issue #42. " + " ".repeat(5200) + request.text + "\n\nIssue #51 change the billing calendar to Mondays." },
+      { ...manager, text: "Implement me/app#42. " + " ".repeat(5200) + request.text + "\n\nIssue #51 change the billing calendar to Mondays." },
       { ...manager, position: 1, text: "For #42 keep pinned tabs across restarts. CorrectionCanary\n\nSwitch to PR #88.\n\nPrint delivery receipts on Tuesdays." },
       { ...manager, senderThreadId: "other-manager", position: 2, text: "Change the billing calendar to Mondays." },
       { ...request, position: 3, text: docsGoal + " HumanCanary" },
