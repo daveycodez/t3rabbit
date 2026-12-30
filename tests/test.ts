@@ -356,7 +356,7 @@ const news = (w: any) => w.turns.filter(isNews).map((t: any) => `${t.prompt}@${t
 /** Compare wording without delivery and finding IDs. Protocol tests inspect the raw prompt and schema. */
 const said = (w: any, name = "tell") => w.turns.filter((t: any) => stepOf(t) === name && !isNews(t)).map((t: any) => (t.prompt as string).replace(/^- F\d+\. /gm, "- ").replace(/^(> \u2060!\[\]\(\S+\) \*\*T3Rabbit\*\* · .+) · (?:Review `[^`]+`|[0-9a-f]{7})\n/, "$1\n"));
 const mark = /\n\n<!-- t3rabbit:\w+:\S+ -->$/;
-const THREAD_LABEL = "> \u2060![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.png) **T3Rabbit**";
+const THREAD_LABEL = "> \u2060![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.png?v=4a86ef3) **T3Rabbit**";
 const GITHUB_SIGN = "> ![](https://raw.githubusercontent.com/daveycodez/t3rabbit/main/favicon.svg) **T3Rabbit** · ";
 const SIGN = `${THREAD_LABEL} · `, ASTRA = `${SIGN}GPT-6.3 Astra`, OPUS = `${SIGN}Claude Opus 5.6`, NEON = "Gemini 4 Neon";
 /** What a review and a finding start with on GitHub. */
