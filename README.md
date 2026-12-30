@@ -21,7 +21,9 @@ General reviewers reconstruct the goal, exclusions and available checks. They tr
 
 For trusted automatic reviews of your own PRs, T3Rabbit can select up to five statements from the PR description, commit subjects and changed documentation. In the unique local creator thread it matches human requests and corrections, plus assignments and corrections from the original manager if its opening message identifies the same repo. It skips unrelated numbered paragraphs and stops at a switch to another PR. A replacement assignment tied to a same-repo issue can name the old PR to exclude it. It checks the local thread database in read-only mode for a unique creator before and after selection. It reads up to four pages, with at most 20,000 characters per item. Only the selected repository text goes to the general reviewers. The private run records the selection result and which lookup timed out or failed. Conversation text, search terms and message metadata stay out of the review. This needs a direct local creator link, matching account, repository, branch and commit, and a complete history of pushes by you. Description edits must also be verifiably yours. If any check fails or the four-second lookup times out, the review goes ahead without this context. It uses the same reviewer turns.
 
-General and security reviewers report failed checks and material obstacles to verification separately, even if they found nothing to change or the cause is unclear. These observations go privately to the trusted author thread. The owner must reconcile them before reporting readiness, including after a pause. They stay out of GitHub, issue proposals, other requesters’ reports and finding comparisons. Read-only reviewers can trace the code but cannot run tests.
+When a change affects a rule, the general reviewer and the author check representative cases that should pass and cases that should fail across the changed branches. They group remaining failures of the same rule into one finding.
+
+General and security reviewers report what they ran, where they ran it and what blocked verification. When a check fails or a reviewer is blocked, the report groups observations by suite and revision, identifies results reported by the author, and includes available CI checks for that exact commit. One reviewer can run a suite that another couldn't. A missing result never counts as a pass. These observations go privately to the trusted author thread. The owner must reconcile them before reporting readiness, including after a pause. They stay out of GitHub, issue proposals, other requesters’ reports and finding comparisons. Read-only reviewers can trace the code but cannot run tests.
 
 The agent checks severity and impact against your request and the current code. It verifies the affected workflow and each fix, then returns evidence and any gaps for each finding. T3Rabbit assigns IDs such as `F1` and keeps them on reminders. A held item stays private and separate from a disagreement. For a missing or unclear private answer or an unconfirmed push, T3Rabbit can ask once for status alone. If that fails, it flags the blocker privately. A claim that no change is needed goes back to the reviewer.
 
@@ -90,9 +92,9 @@ Within two minutes T3Rabbit reports missing setup and how to fix it. When the re
 
 ### Private notices
 
-Reports go to the current PR author or the thread that requested a review. For setup, warnings and reports without an author, you can set `inboxThread` to the ID of an existing private thread on this computer. T3Rabbit never selects an unrelated thread by its name or activity.
+T3Rabbit saves private reports in `~/.t3rabbit/notices/` before sending them to the verified PR author or requester. If it can't verify a recipient, it keeps the report there. Read-only findings stay on disk and the requester gets a short notice. The optional `inboxThread` is for setup and service warnings. It never receives PR findings just because a PR lacks an author.
 
-If there is no trusted destination, delivery fails or the text is unsafe for an agent, T3Rabbit saves the report in a private text file under `~/.t3rabbit/notices/`. These files can contain sensitive findings. Keep them private and delete them when you no longer need them.
+A busy thread can take more than five minutes to open a report. T3Rabbit lets the message wait and tries to withdraw it if the PR closes, the commit changes or the recipient loses access. It retries a confirmed failure to start once after checking the destination again. An uncertain delivery stays private without an automatic resend. The workflow run shows storage failures and the location of reports kept locally. Keep those files private and delete them when you no longer need them.
 
 Reviewers run in T3 Code's "No project". If you never used that, T3Rabbit has T3 Code make it. T3 Code can't if its folder is inside a Git repo, and then you are told what to do.
 
@@ -100,7 +102,7 @@ Reviewers run in T3 Code's "No project". If you never used that, T3Rabbit has T3
 
 Replace the `t3rabbit` folder, and leave `t3rabbit.ts` as it is. Your settings stay, and T3 Code loads the new code without a restart. A new setting has its default until you set it.
 
-The watcher retires unanswered T3Rabbit questions from the previous version without choosing an answer. Previously recorded decisions are preserved. T3 Code can postpone an update if an older review or message is still running on a workflow version the update does not contain. A busy computer can miss file changes. Saving the settings file again in your editor triggers another reload.
+Before retiring an unanswered question, the watcher saves its contents in the private notices folder. It can return a current unresolved dispute or held batch to a verified owner. Old permission requests and issue drafts stay private. The upgrade preserves recorded decisions and stays paused on held work. It grants no permissions and publishes nothing. T3 Code can postpone an update if an older review or message is still running on a workflow version the update does not contain. A busy computer can miss file changes. Saving the settings file again in your editor triggers another reload.
 
 ### Remove
 
@@ -163,7 +165,7 @@ If a name is misspelled or a value is wrong, T3 Code says which one it is and wh
 | Setting | What it does | Default |
 |---|---|---|
 | `review` | Repos whose PRs get reviewed | All |
-| `inboxThread` | Existing private local thread ID for notices without an author | None |
+| `inboxThread` | Existing private local thread ID for setup and service warnings | None |
 | `alsoReview` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
 | `reviewOnComment` | Repos where the comment `t3rabbit review` [asks for a review](#asking-for-a-review) | All |
 | `reviewOnRequest` | Repos where a PR gets a review when someone [asks you on GitHub](#asking-for-a-review) to review it | None |

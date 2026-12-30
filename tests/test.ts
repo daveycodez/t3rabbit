@@ -803,7 +803,7 @@ const oldBugs = [
     yield* tick2(w, wf); yield* until(() => said(w, "choose issues").length === 1); push(); yield* tick2(w, wf);
     yield* until(() => runsOf()[1]?.status === "completed"); const states = runsOf().map(r => r.status);
     edit(s => { s.hold = false; }); yield* go(w, wf);
-    return [...eq("both done", states, ["completed", "completed"]), ...eq("no issue", read().issues, undefined), ...has("unfiled", summaryOf(w), BUG.title)];
+    return [...eq("both done", states, ["completed", "completed"]), ...eq("no issue", read().issues, undefined), ...has("unfiled", privateCopies(), BUG.title), ...eq("no stale handoff", summaryOf(w), "")];
   })),
   test("incidental: simultaneous PRs in an admin-managed organization share one issue", () => {
     const make = (number: number) => ({ number, repo: "acme/app", url: `https://github.com/acme/app/pull/${number}`, title: "Change", sha: "", state: "OPEN", threads: [], reviews: [] });
@@ -943,6 +943,81 @@ const parity105 = [
 
 const gates = () => runsOf("t3rabbit-scope");
 const scope111 = [
+  test("delivery: contradictory checks keep provenance and exact-head CI private", { checkRuns: true }, () => ({
+    review: rev2([], { needsSecurityReview: true, checks: [
+      { suite:"replay", revision:"head", source:"reviewer", status:"blocked", detail:"package missing" },
+      { suite:"replay", revision:"base", source:"author", status:"passed", detail:"13 on base" },
+    ] }),
+    security: { output: { points: [], checks: [
+      { suite:"replay", revision:"head", source:"reviewer", status:"passed", detail:"13 cases" },
+    ] } },
+  }), Effect.fn(function* (w:any,wf:any) {
+    const sha = yield* pushes(w,wf);
+    const message = said(w)[0] ?? "";
+    return [...has("revision", message, sha.slice(0,8)), ...has("ci",message,"Current job success"),
+      ...has("ran", message,"13 cases"), ...has("blocked",message,"package missing"), ...has("author",message,"author-reported"),
+      ...eq("grouped", message.split("replay · ").length,3),
+      ...eq("private",/Other commit/.test(message) || /Current job|package missing/.test(hub()),false)];
+  })),
+  ...["owner", "offline", "moved", "closed", "reassigned"].map(mode => test("delivery: private notice " + mode, { hold:true }, () => ({
+    review: rev2([A]), tell: {reply:"F1 held: Scope expanded"},
+    "private notice": { reply:"OK", held: () => read().hold },
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* go(w,wf,1);
+    push(); yield* tick2(w,wf);
+    const resume = later(61_000);
+    yield* tick2(w,wf); yield* until(() => runsOf()[0]?.status === "completed");
+    yield* tick2(w,wf); yield* until(() => said(w).length === 1);
+    yield* tick2(w,wf); yield* until(() => notices(w).length > 0);
+    resume();
+    if (!notices(w).length) return ["notice missing", ...going()];
+    const old = notices(w)[0].key;
+    const saved = privateCopies();
+    const status = stored("t3rabbit/notice/").find(r=>r.step==="private notice" && r.route)?.status;
+    edit(s => { s.queue = { "T-author": [[old,"queued"]] }; });
+    const back = later(360_000);
+    if (mode === "moved") push();
+    if (mode === "closed") edit(s=>{s.prs[0].state="CLOSED";});
+    if (mode === "reassigned") edit(s=>{s.threads=[thread({threadId:"T-other"})];});
+    if (mode === "offline") edit(s=>{s.gh="signed out";});
+    yield* tick2(w,wf);
+    back();
+    edit(s=>{s.hold=false;});
+    yield* until(() => gates()[0]?.status==="completed");
+    const got = stored("t3rabbit/notice/").find(r=>r.step==="private notice" && r.route);
+    const stale = ["moved","closed","reassigned"].includes(mode);
+    return [...has("saved first",saved,"Scope expanded"),...eq("before dispatch",status,"queued"),
+      ...eq("withdraw",read().withdrawn ?? [],stale?[old]:[]), ...eq("exact turn",got?.turn,old),
+      ...eq("one send",notices(w).length,1),...eq("outcome",got?.status,stale?"superseded":"delivered")];
+  }))),
+  test("delivery: private storage failure is visible and sends nothing", {}, () => ({
+    review: rev2([A]), tell: {reply:"F1 held: Scope expanded"},
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* go(w,wf,1);
+    const dir = path.join(process.env.HOME!, ".t3rabbit/notices");
+    if (fs.existsSync(dir)) fs.renameSync(dir,dir+"-prior");
+    fs.writeFileSync(dir,"blocked");
+    push(); yield* go(w,wf);
+    return [...has("visible",gates()[0]?.title ?? "","storage failed"), ...eq("no send",notices(w).length,0)];
+  })),
+  test("delivery: PR findings without a verified owner never enter a configured inbox", { threads:[ASKER] }, () => ({}),
+    Effect.fn(function* (w:any,wf:any) {
+      yield* go(w,wf,1);
+      const route = { id:"unowned", url, sha:"unrelated", author:null, careful:false };
+      yield* wf.start("t3rabbit-warning",{problem:"Private report", details:["private canary"],route},{idempotencyKey:"unowned"});
+      yield* until(over);
+      return [...has("saved",privateCopies(),"private canary"),
+        ...eq("no forwarded finding", JSON.stringify(w.turns).includes("private canary"), false)];
+    }),setting("inboxThread", '"T-asks"')),
+  test("delivery: an empty response remains uncertain with no second notice", {}, () => ({
+    review:rev2([A]),tell:{reply:"F1 held: Scope expanded"}, "private notice":{reply:""},
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf);yield* go(w,wf,2);
+    const receipts = stored("t3rabbit/notice/").filter(r=>r.route);
+    return [...eq("single notice",notices(w).length,1),...eq("uncertain",receipts.map(r=>r.status),["uncertain"]),
+      ...has("retained",privateCopies(),"Scope expanded")];
+  })),
+
   test("chat: unknown history reports the batch without asking or sending work", {}, () => ({
     review: [rev2([]), rev2([A], { checks: [{ status: "blocked", detail: "Playback unavailable" }] })],
   }), Effect.fn(function* (w:any,wf:any) {
@@ -4560,6 +4635,52 @@ const asReviewed = (w: any) => w.turns.filter((t: any) => stepOf(t) === "review"
 const loads = Effect.fn(function* (wf: any, act: () => void) { const { revision } = yield* wf.files.read; act(); for (let t = 0; t < 10_000; t += 50) { if ((yield* wf.files.read).revision !== revision) return true; yield* looksAgain(wf, t); yield* Effect.sleep(50); } return false; });
 
 scenarios.push(
+  installed(test("delivery: upgrade preserves populated waits exactly once and grants nothing", {}, () => ({}),
+    Effect.fn(function* (w:any, wf:any) {
+      const old = [["permission","may it?"],["existing","publish"],["existing","private summary"],["decision","decide"],["scope","scope"]];
+      for (const [workflow,name] of old) yield* wf.start("t3rabbit-"+workflow, {name,summary:"evidence "+name}, {idempotencyKey:"old-"+name});
+      yield* until(() => questions().length === old.length);
+      const changed = yield* loads(wf, () => update(wf.dir, SAYS_NEW));
+      // Simulate a failed first upgrade, then retry with writable storage.
+      const dir = path.join(process.env.HOME!, ".t3rabbit/notices");
+      fs.mkdirSync(path.dirname(dir), {recursive:true});
+      fs.writeFileSync(dir, "unwritable");
+      yield* tick2(w,wf);
+      const held = questions().length;
+      fs.unlinkSync(dir);
+      yield* go(w,wf,2);
+      const first = stored("t3rabbit/recovered/").sort();
+      yield* go(w,wf,2);
+      return [...eq("reloaded",changed,true),...eq("held on error",held,old.length), ...eq("saved once",first.length,old.length),
+        ...eq("no repeats",stored("t3rabbit/recovered/").sort(),first),
+        ...old.flatMap(([,name])=>has("body",privateCopies(),"recovered "+name)),
+        ...eq("no grant",[questions(),said(w),stored("t3rabbit/untold"),read().issues],[[],[],[],undefined])];
+    })), () => bothFiles().replace("const { workflow, step,", `
+      const workflow = (name, options, body) =>
+        ["t3rabbit-permission", "t3rabbit-existing", "t3rabbit-decision", "t3rabbit-scope"].includes(name)
+          ? T3.workflow(name, {version: options.version, payload: Schema.Unknown}, input =>
+              T3.ask(input.name, {title:"Old review", data:{body:"recovered "+input.name}, choices:["Yes","No"]}))
+          : T3.workflow(name, options, body);
+      const { step,`)),
+  installed(test("delivery: upgrade returns the current held batch once without granting edits", {}, () => ({
+    review:rev2([A]), tell:{reply:"F1 held: Larger change needed"},
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* go(w,wf,1);
+    push();
+    for (let i=0; i<6 && !questions().length; i++) {
+      yield* tick2(w,wf);
+      yield* until(() => questions().length > 0 || over());
+    }
+    const before = questions();
+    const changed = yield* loads(wf, () => update(wf.dir, SAYS_NEW));
+    yield* go(w,wf,3);
+    const target = notices(w);
+    return [...eq("wait",before.map(q=>q.name),["scope"]), ...eq("upgrade",changed,true),
+      ...has("durable",privateCopies(),"Older report"), ...eq("one handoff",target.map(t=>t.thread),["T-author"]),
+      ...has("restored",target[0]?.prompt ?? "","Older report"),
+      ...eq("no extra work",[questions(),said(w).length,!!stored("t3rabbit/pr/")[0]?.hold,read().issues],[[],1,true,undefined])];
+  })), () => bothFiles().replace("function* ({ pending, batch, why }, run) {",
+    'function* ({ pending, batch, why }, run) { return yield* T3.ask("scope", {title:"Old hold", data:{body:"Older report: "+why}, choices:["Continue","Stop"]});')),
   installed(test("chat: upgrading retires an unanswered question without a signal or approval", {}, () => ({}), Effect.fn(function* (w:any, wf:any) {
     yield* wf.start("t3rabbit-permission", {}, {idempotencyKey:"legacy"});
     yield* until(() => questions().length === 1);
