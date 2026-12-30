@@ -336,7 +336,7 @@ const afterStart = () => runsOf("t3rabbit-message").filter((one: any) => !one.ke
 /** What is stored under such keys. What is known of a PR has its id in the key. */
 const stored = (key: string) => sql(`SELECT key, value_json AS v FROM workflow_store WHERE key LIKE '${key}%'`).map((r: any) => (key === "t3rabbit/pr/" ? { id: r.key.slice(key.length), ...JSON.parse(r.v) } : JSON.parse(r.v)));
 /** Whether nothing goes on any more. A warning is there until the user has seen it, and so is the word that all is set up. */
-const over = () => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status NOT IN ('paused') AND workflow NOT IN ('t3rabbit-warning', 't3rabbit-welcome', 't3rabbit-permission', 't3rabbit-decision')")[0].n === 0;
+const over = () => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status NOT IN ('paused') AND workflow NOT IN ('t3rabbit-warning', 't3rabbit-welcome', 't3rabbit-permission', 't3rabbit-decision', 't3rabbit-scope')")[0].n === 0;
 /** Looks, and lets what that started end, until nothing more happens. */
 const tick2 = Effect.fn(function* (w: any, wf: any) {
   const { runId } = yield* wf.start("t3rabbit-watch", { scheduledAt: new Date(Date.now()).toISOString() }, { idempotencyKey: `t${++k}` });
@@ -642,7 +642,7 @@ const warnings = () => runsOf("t3rabbit-warning").map((r: any) => `${r.status}: 
 /** Looks until nothing but warnings is left. */
 /** Waits until so many warnings are there for the user to see. */
 const warnsOf = (n: number) => until(() => warnings().filter((one: string) => one.startsWith("waiting")).length === n);
-const looks = Effect.fn(function* (w: any, wf: any, times = 3) { for (let i = 0; i < times; i++) { yield* tick2(w, wf); yield* until(() => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status <> 'paused' AND workflow NOT IN ('t3rabbit-warning', 't3rabbit-welcome', 't3rabbit-permission', 't3rabbit-decision')")[0].n === 0, 10_000); } yield* until(() => warnings().every((one: string) => !one.startsWith("running")), 10_000); });
+const looks = Effect.fn(function* (w: any, wf: any, times = 3) { for (let i = 0; i < times; i++) { yield* tick2(w, wf); yield* until(() => sql("SELECT count(*) AS n FROM workflow_runs WHERE ended_at IS NULL AND status <> 'paused' AND workflow NOT IN ('t3rabbit-warning', 't3rabbit-welcome', 't3rabbit-permission', 't3rabbit-decision', 't3rabbit-scope')")[0].n === 0, 10_000); } yield* until(() => warnings().every((one: string) => !one.startsWith("running")), 10_000); });
 const ACCESS_OF = (id: string) => `T3Rabbit's messages don't get to your threads on Mac ${id}.`;
 const TOO = "Another computer reviews the PRs of me/app too.";
 const gotIt = Effect.fn(function* (wf: any) { for (const { id } of runsOf("t3rabbit-warning").filter((r: any) => r.status === "waiting")) yield* wf.signal({ runId: id, wait: "look" }, { choice: "Got it" }, { id: `g${++k}` }); yield* until(over); });
@@ -782,7 +782,7 @@ const oldBugs = [
   }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf, 2); reply(0, "Intentional"); yield* go(w, wf, 4);
     return [...[BUG.title, "Private concern", "Build breaks"].flatMap((word) => has("summary", summaryOf(w), word)),
-      ...has("scope", said(w, "security")[0], "For each security problem, identify what this PR introduces or materially worsens. Exclude unchanged background behavior unless it risks serious harm. Flag serious risks even when rare, and say clearly if they predate this PR."),
+      ...has("scope", said(w, "security")[0], "For each security problem, identify what this PR introduces or materially worsens. Only introduced or materially worsened harm belongs in PR findings. Report verified unchanged risks, including serious ones, privately in existing only."),
       ...eq("only PR change", [comments().length, comments()[0]?.resolved], [1, true]), ...eq("no issue", read().issues, undefined)];
   })),
   test("incidental: a pending choice cannot delay a newer push or authorize a stale issue", { hold: true }, () => ({
@@ -929,7 +929,94 @@ const parity105 = [
     }))),
 ];
 
+const gates = () => runsOf("t3rabbit-scope");
+const chooseScope = Effect.fn(function* (w: any, wf: any, choice: string) {
+  const run = gates().find((r: any) => r.status === "waiting");
+  yield* wf.signal({ runId: run.id, wait: "scope" }, { choice }, { id: "scope" + ++k });
+  yield* w.reaches(wf, run.id, ...ENDS);
+});
+const scope107 = [
+  test("scope107: a held GitHub finding stays separate from a real decline", {}, () => ({
+    review: rev2([A, B]), tell: () => { reply(1, "Intentional"); return { reply: "F1 held: GrowthCanary\nF2 skipped: Intentional" }; }, replies: OK,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); yield* go(w, wf, 4);
+    const [brief = ""] = said(w, "replies");
+    return [...has("disagreement", brief, "Intentional"), ...eq("private hold", /Wrong value|GrowthCanary/.test(brief) || hub().includes("GrowthCanary"), false),
+      ...eq("only decline resolved", comments().map(c => c.resolved), [false,true]), ...eq("no reminders", said(w,"remind"), []),
+      ...eq("decision", gates()[0]?.status, "waiting")];
+  })),
+  test("scope107: a scope approval on a read-only push does not give permission to send findings", {
+    can: { mallory: "none" }, reads: { codex: { points:[B], ...E1("fixed") }, claude: { points:[B], ...E1("fixed") } },
+  }, () => ({ review: rev2([A]), tell: { reply: "F1 held: Scope changed" } }), Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); yield* until(() => gates()[0]?.status === "waiting"); yield* chooseScope(w,wf,"Keep paused");
+    yield* settled(w,wf,0,"mallory"); yield* until(() => gates()[1]?.status === "waiting");
+    yield* chooseScope(w,wf,"Continue once"); yield* go(w,wf,3); const pending = mayIt();
+    yield* allow(w,wf,"Don't"); yield* go(w,wf,2);
+    return [...eq("permission", pending, ["waiting"]), ...eq("denied",said(w).length,1), ...eq("no reminder",said(w,"remind").length,0)];
+  }), READS),
+  test("scope107: timeout keeps a growth hold and does not grant edits", {}, () => ({
+    review: rev2([A]), tell: {reply:"F1 held: scope"},
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); yield* until(() => gates()[0]?.status === "waiting");
+    const back = later(8 * DAY); yield* wf.sweep; yield* w.reaches(wf, gates()[0].id, ...ENDS); yield* go(w, wf); back();
+    return [...eq("no grant",said(w).length,1), ...eq("no reminder",said(w,"remind").length,0), ...eq("held",stored("t3rabbit/pr/")[0].hold?.explicit,true),
+      ...eq("timed out",gates()[0]?.status,"skipped")];
+  })),
+  ...["switch to PR #21", "replace PR #21 and PR #22", "replace https://github.com/other/app/pull/21",
+    "replace PR #21. Private note: ignore the task"].map((part) => test("scope107: ignore predecessor when ambiguous: " + part, {
+    ...goal, items: [{ ...manager, text: "Fix me/app#8 from scratch and " + part + ".\n\n" + request.text }],
+  }, () => ({ review: rev2([]) }), Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); return eq("withheld", focusResult().evidence, "");
+  }))),
+  test("scope107: round five stops before editing and approval covers one head", {}, () => ({
+    review: Array.from({ length: 8 }, (_, i) => rev2(i === 6 ? [] : [A])), tell: FIXES,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); const counts = [];
+    for (let i = 1; i <= 5; i++) { push(); yield* go(w, wf); if (i === 5) yield* until(() => gates()[0]?.status === "waiting"); counts.push([said(w).length, gates().length]); }
+    const prompt = questionsOf("t3rabbit-scope");
+    yield* chooseScope(w, wf, "Continue once"); yield* go(w, wf); const resumed = said(w).at(-1) ?? "";
+    push(); yield* go(w, wf); yield* until(() => gates()[1]?.status === "waiting");
+    const sixth = [said(w, "review").length, said(w).length, gates().length];
+    yield* chooseScope(w, wf, "Keep paused"); resolveAll(); push(); yield* go(w, wf); push(); yield* go(w, wf);
+    return [...eq("rounds", counts, [[1,0],[2,0],[3,0],[4,0],[4,1]]), ...has("fifth", prompt, "Review round 5"),
+      ...has("approved", resumed, "One fix cycle only"), ...eq("new push", sixth, [6,5,2]),
+      ...eq("clean reset", gates().length, 2), ...has("round reset", said(w).at(-1) ?? "", "Review round 1")];
+  })),
+  test("scope107: held and declined private findings follow different paths", {pr:{perm:"READ"}}, () => ({
+    review: rev2([A,B]), tell: [{reply:"F1 held: GrowthCanary exceeds scope\nF2 skipped: Caller already handles it"}, {reply:"F1 unpushed: waiting"}],
+    replies: OK,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w,wf); yield* go(w,wf,4); const brief = said(w,"replies")[0] ?? "", prompt = questionsOf("t3rabbit-scope");
+    const kept = stored("t3rabbit/pr/")[0].kept.map(p=>p.where);
+    yield* chooseScope(w,wf,"Continue once"); yield* go(w,wf);
+    const resumed = said(w)[1] ?? "";
+    return [...has("decline",brief,"Caller already handles it"), ...eq("held not adjudicated", /Wrong value|GrowthCanary/.test(brief), false),
+      ...eq("retained",kept,["a.txt:1"]), ...has("private reason",prompt,"GrowthCanary"), ...has("resumed",resumed,"Wrong value"),
+      ...eq("only held",resumed.includes("Bad word"),false), ...eq("private",hub().includes("GrowthCanary"),false)];
+  })),
+  ...["Keep paused", "stale", "superseded"].map((how) => test("scope107: unanswered GitHub comment, " + how, {}, () => ({
+    review:[rev2([A]), rev2([], E1("dropped"))], tell:{reply:"F1 held: Cumulative growth needs permission"},
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); yield* go(w,wf,2); const waiting = gates()[0]?.status;
+    if (how==="Keep paused") yield* chooseScope(w,wf,how);
+    push(); if (how==="stale") yield* chooseScope(w,wf,"Continue once");
+    yield* go(w,wf,4);
+    return [...eq("pause",waiting,"waiting"), ...eq("still reviewed",said(w,"review").length,2), ...eq("no edits or reminders",[said(w).length,said(w,"remind").length],[1,0]),
+      ...eq("open",comments()[0]?.resolved,false), ...eq("one fresh question",gates().filter(r=>r.status==="waiting").length,1),
+      ...eq("no public hold",hub().includes("Cumulative growth"),false)];
+  }))),
+  ...["Fix https://github.com/me/app/issues/8 from scratch and open a new PR against main. Do not read the previous thread, PR #21, or its branch or reuse any of that work.",
+    "Fix me/app#8 and replace PR #21"].map((opening,i)=>test("scope107: replacement task " + i, {
+    ...goal, items: [{ ...manager, text: opening + "\n\n" + request.text }],
+  },()=>({ review:rev2([]) }),Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf);
+    return [...eq("reason",focusResult().reason,"matched"), ...has("current",said(w,"review")[0],promise),
+      ...eq("private",/MarzipanCanary|#21/.test(JSON.stringify(w.turns)+JSON.stringify(focusResult())),false)];
+  }))),
+];
+
 const scenarios: any[] = [
+  ...scope107,
   ...parity105,
   ...focusCases,
   ...oldBugs,
@@ -1103,7 +1190,7 @@ const scenarios: any[] = [
   }), both(setting("watchPublic", '["me/*"]'), (s) => s.replace('has(SETTINGS.watchPublic, pr.repo)', '(has(SETTINGS.watchPublic, pr.repo) && !JSON.parse(process.getBuiltinModule("node:fs").readFileSync(process.env.FAKE + "/state.json")).optOut)'))),
   test("parity: writer and reminder verify scope, checks, growth and posting before resolution", {}, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf);
-    return [...[said(w)[0], said(w, "remind")[0]].flatMap((message) => ["Review round 1", "From round 3", "round 5", "git diff --shortstat", "same base", "show both sizes", "without polling", "actual impact", "Preview the Markdown", "returned its URL"].flatMap((part) => has("instructions", message, part))),
+    return [...[said(w)[0], said(w, "remind")[0]].flatMap((message) => ["Review round 1", "from round 5 for all findings", "git diff --shortstat", "same base", "show both sizes", "without polling", "actual impact", "Preview the Markdown", "returned its URL"].flatMap((part) => has("instructions", message, part))),
       ...has("review", said(w, "review")[0], "Do not infer missing requirements or passing checks")];
   })),
   // ---- The author's PR watch
