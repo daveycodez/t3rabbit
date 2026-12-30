@@ -7,6 +7,8 @@ import { t3rabbit } from "./t3rabbit/main.ts";
 export default t3rabbit({
   // Which PRs get reviewed. "!" leaves a repo out.
   // review: ["*", "!owner/repo"],
+  // Optional private local thread for setup and notices without an author.
+  // inboxThread: "your-private-thread-id",
   // alsoReview: { "my-company/*": { full: ["team"], readOnly: ["dependabot[bot]"] } },
   // reviewOnComment: ["owner/*"],
   // reviewOnRequest: ["owner/repo"],

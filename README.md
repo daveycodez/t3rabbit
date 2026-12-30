@@ -27,13 +27,11 @@ The agent checks severity and impact against your request and the current code. 
 
 Before fixing, the agent records `git diff --shortstat` against the PR's merge base. It compares against the same base after each batch and before pushing. It separates review fixes from work you requested. Meaningful growth from fixes, a scope expansion or a choice only you can make puts the affected edits on hold. T3Rabbit shows you the evidence and the smallest safe alternative.
 
-**From round 5 onward, T3Rabbit asks you before sending findings to the author for any work, including verification.** It also asks first if a hold exists or the review history is unavailable. Rounds 1 through 4 otherwise stay automatic. The private decision shows the commit, findings, severity, failed or blocked checks, size comparison and available author evidence. It labels earlier replies and claims the author has yet to check.
+**Rounds 1 through 4 normally run automatically. From round 5, T3Rabbit reports the open findings privately and stops requesting fixes or verification.** It also pauses earlier if the author reports a growth or scope hold, or review history is unavailable. The report includes the commit, severity, size comparison, available author evidence and private check results. New pushes still get reviewed.
 
-- **Keep paused** and timeouts authorize no work. New pushes still get reviewed.
-- **Continue once** lets the author verify only the displayed batch on that commit. The author must confirm both local and remote heads, preserve unrelated changes and pause for overlap. It can dispute unsupported claims and fix confirmed problems within your limits. The author retains its usual permissions. Approval never authorizes a merge.
-- Separate batches require separate decisions. A replacement review or push invalidates the old grant. If only some findings remain open, those need a fresh decision. Read-only reviews still need your permission to send findings to an agent.
+You can reply in ordinary chat whenever you want. T3Rabbit does not ask for a button press or wait for an acknowledgment. Neither silence nor a reply to a notice authorizes edits, retries, publishing or merging. Give any further instructions directly to your agent.
 
-Each distinct reviewed commit counts once. Retries and replies add no rounds. Settling the last finding resets the count, the size comparison and the automatic round limit, including when a reply settles it. Unapproved scope holds remain. After **Continue once**, the next clean review clears that hold. Rounds, sizes and reported outcomes appear in private run details and decision prompts. A missing size never changes the round count.
+Each distinct reviewed commit counts once. Retries and replies add no rounds. A clean review resets the round count and size comparison. An explicit growth or scope hold stays in effect.
 
 What it posts on GitHub starts with a line like this:
 
@@ -41,15 +39,15 @@ What it posts on GitHub starts with a line like this:
 
 T3Rabbit confirms a posted reply URL before resolving a fixed finding. A retry can reuse the confirmed reply. Answers to replies say "AI reply by" there. Where no model is named, it says "Automated comment".
 
-- **One comment shows how the PR stands:** It says what is still open, what needs your decision and how much is fixed. T3Rabbit posts it with the first review, also when nothing is found, and edits it from then on. The "T3Rabbit" check gives the same public counts.
-- **Replies.** The reviewer answers questions and weighs new evidence against the current code. A question or acknowledgment alone doesn't count as a refusal. If a real problem remains after a disagreement, the reviewer can insist once with evidence. A second disagreement goes to you under **Needs you** in T3 Code with both sides summarized. If a reply appears to make a decision on a shared account, T3Rabbit asks you to confirm it there. You can choose separately for each finding, including private ones. Disputes stay pending until you decide, a verified fix lands or the PR closes. Other findings and new pushes keep moving.
+- **One comment shows how the PR stands:** It says what is still open, what is disputed and how much is fixed. T3Rabbit posts it with the first review, also when nothing is found, and edits it from then on. The "T3Rabbit" check gives the same public counts.
+- **Replies.** The reviewer answers questions and weighs new evidence. It can insist once with evidence. On a second disagreement or an apparent decision from a shared account, T3Rabbit reports both sides privately and leaves the finding open. A push can still establish a fix. Earlier confirmed decisions remain specific to each finding.
 - **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
 - **Your agent hears when an automatic review starts** on your PR, once per commit for both full and read-only reviews. The notice links to the PR and commit, without the title, comments or reviewer text. It also covers the security review. The waiting thread gets a short verdict when the review is clean or the last dispute settles, even without a push. The start notice asks the agent to wait for the review result before declaring the PR ready or stopping the watch. Read-only findings still need your permission before T3Rabbit sends them to an agent.
 - **Keeping your thread in Working.** During automatic full and read-only reviews of your own PRs, T3Rabbit tries to watch the directly linked local author thread until merge. Private repos are included. Public repos are off by default. To opt in, add `watchPublic: ["owner/repo"],` to your settings. The usual repo patterns apply. If visibility or settings change, T3Rabbit checks eligibility again.
 - **After a fix or reply**, the agent should leave the PR pending and end its turn without polling until the new push is reviewed or a declined finding is settled. It should preview Markdown, push verified fixes and confirm GitHub returned the reply URL before resolving a fixed thread. Disputed threads stay open.
 - **Watching can wake your agent.** Once work ends, fails or is cancelled, T3Rabbit switches only its own temporary watch to checks. It respects explicit merge watches, Unwatch, Stop and unlink. Even if there was no watch before, the checks watch stays on. Native T3 Code notifications can wake the agent with other people's comments outside T3Rabbit's approval gate, including after the switch to checks.
 - **Several threads:** The thread that opened the PR gets the review, even if another thread watched it more recently. If no eligible creator is linked, the most recently active thread with a direct link takes its place.
-- **No thread:** If no thread has the PR, a new one gets the result, also when nothing was found.
+- **No thread.** A new thread can receive an ordinary automatic review. T3Rabbit never opens a writable thread just to send held or untrusted findings.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
 - **Any other PR:** It gets one review each time you [ask for it](#asking-for-a-review).
 - **Other people's repos:** It doesn't comment there by default. The findings go to your thread instead.
@@ -61,11 +59,11 @@ T3Rabbit confirms a posted reply URL before resolving a fixed finding. A retry c
 
 If a reviewer spots an actionable bug while reviewing a change or a reply, it can report that the bug already exists on the base and the PR doesn’t make it worse. This includes build failures and incorrect documentation. There’s no extra search for bugs. These reports stay out of PR comments, checks, fix requests and disputes.
 
-After the review, a separate workflow asks the author’s agent to verify each eligible bug and choose whether to file it. A decline with a short reason ends the discussion. Only an explicit decision to file verified, non-sensitive text allows publication. T3Rabbit rechecks the account, repository, visibility, permissions and open and closed issues before writing. It skips filing if the list is incomplete or has over 1,000 issues. Automatic filing also requires an unchanged head, base and issue list. It also skips possible duplicates and unconfirmed earlier submissions.
+The author’s agent can check eligible bugs after review. T3Rabbit checks open and closed issues, skips possible duplicates and requires a trusted automatic review of your own same-repository PR, posting enabled and verified GitHub admin access. It rechecks the account, repository, visibility, head, base and issue list before writing.
 
-- Issue filing is enabled by default for your own trusted automatic reviews of same-repository PRs, with posting enabled and verified GitHub admin access. This includes organization repos you administer. Write and maintain access don’t qualify. For public repos, T3 shows the exact drafts together for your approval after reporting other items privately. Approval covers those drafts even if the PR advances or merges while you decide. Private repos can file automatically after the author agent approves.
-- Set `fileIssues: []` to turn filing off, or use a list such as `fileIssues: ["owner/repo"]`. Review settings and GitHub permissions still apply.
-- The closing summary in T3 includes evidence, issue links or the reason each bug stayed unfiled. Security and potentially sensitive reports stay private. Read-only summaries require your permission to reach an agent. If the author can’t be reached, look under **Needs you** in Workflows. The PR never waits on issue decisions.
+- On a **public repository**, T3Rabbit only prepares a private draft. Even a recommendation to file cannot publish it. You can separately instruct your agent to publish a specific draft.
+- On a **private repository**, automatic filing of verified, non-sensitive bugs remains enabled by default. Use `fileIssues: []` to disable it or list the repositories you want.
+- The private summary includes evidence and links or reasons for skipping each report. Read-only reports stay local. No issue decision holds up the PR.
 
 ## What it needs
 
@@ -88,7 +86,13 @@ T3 Code turns it on as soon as both are there. PRs that are already open get no 
 
 If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3`. Copy both into `workflows` in that folder, and T3Rabbit finds the rest by itself. If you set `T3CODE_WORKFLOWS` to a folder, copy them into that one instead. If you set it to a file, T3 Code only loads that file, so set it to a folder that has your file and T3Rabbit in it.
 
-Within two minutes, T3 Code asks you for whatever is missing and says what to do, under **Needs you** in Workflows. Each of these questions goes away by itself once that is fixed. When all is there, it says once that T3Rabbit is on, and how many open PRs it leaves alone. If GitHub is just down, you only hear of it after 30 minutes.
+Within two minutes T3Rabbit reports missing setup and how to fix it. When the required tools are available it reports how many open PRs it leaves alone until the next push. Optional warnings require no acknowledgment.
+
+### Private notices
+
+Reports go to the current PR author or the thread that requested a review. For setup, warnings and reports without an author, you can set `inboxThread` to the ID of an existing private thread on this computer. T3Rabbit never selects an unrelated thread by its name or activity.
+
+If there is no trusted destination, delivery fails or the text is unsafe for an agent, T3Rabbit saves the report in a private text file under `~/.t3rabbit/notices/`. These files can contain sensitive findings. Keep them private and delete them when you no longer need them.
 
 Reviewers run in T3 Code's "No project". If you never used that, T3Rabbit has T3 Code make it. T3 Code can't if its folder is inside a Git repo, and then you are told what to do.
 
@@ -96,17 +100,11 @@ Reviewers run in T3 Code's "No project". If you never used that, T3Rabbit has T3
 
 Replace the `t3rabbit` folder, and leave `t3rabbit.ts` as it is. Your settings stay, and T3 Code loads the new code without a restart. A new setting has its default until you set it.
 
-T3 Code may go on with the old code until every review that it started is over. That can take 7 days if one waits for a model that doesn't work, or longer if it waits for usage. Until then it doesn't take a changed setting either, and says something like this:
-
-> t3rabbit@10 is no longer defined, and 1 of its runs has not ended. …
-
-To end the wait, cancel those reviews under Workflows in T3 Code. Their PRs get a review on the next push.
-
-If the old code still runs and T3 Code says nothing, it read the folder while that was being replaced, or a busy Mac never told it of the change. Open `t3rabbit.ts` in T3 Code, on the Workflows page under **Definitions**, change anything, such as adding an empty line, and save it there. A save in another editor can go unnoticed too.
+The watcher retires unanswered T3Rabbit questions from the previous version without choosing an answer. Previously recorded decisions are preserved. T3 Code can postpone an update if an older review or message is still running on a workflow version the update does not contain. A busy computer can miss file changes. Saving the settings file again in your editor triggers another reload.
 
 ### Remove
 
-Delete `t3rabbit.ts`, and then the `t3rabbit` folder. The folder `~/.t3rabbit` only has the count of what went [to GitHub](#githubs-limits), and can go too.
+Delete `t3rabbit.ts` and the `t3rabbit` folder. The folder `~/.t3rabbit` also holds private notices and GitHub request counts. Keep any reports you need before removing it.
 
 ## Usage limits
 
@@ -145,20 +143,11 @@ T3Rabbit can't see what you and your agents send. Many agents that post a lot ca
 
 ## Your own unfinished review
 
-GitHub allows only one unfinished review per person on a PR, and T3Rabbit posts from your account. So if you have started a review there and haven't submitted it, T3Rabbit can't post its own. It leaves yours alone and waits:
-
-> Waits for you to submit or discard your own unfinished review on this PR. GitHub allows only one at a time.
-
-- T3 Code says this. On your own PR in a private repo, the check and the PR's comment say it too, and the check stays pending.
-- GitHub shows your unfinished review to nobody else. So on a public repo, or on someone else's PR, nothing on GitHub says that you have one. The check stays at "Reviewing", and after 30 minutes it says that the review can't run just now, as for any other trouble.
-- T3Rabbit posts its review within about 5 minutes after you submit or discard yours. The models don't review again for that.
-- Its answers to replies wait in the same way.
-- If you push meanwhile, that commit gets its review after this one.
-- After 7 days it gives up. T3 Code says why, and the check only that the review failed. The next push gets a review again.
+If your account already has an unfinished GitHub review, T3Rabbit leaves it untouched. It reports the conflict privately, ends the blocked review without clearance and reviews the next push. It never waits for you to submit or discard your draft. GitHub gets no explanation about the draft.
 
 ## Settings
 
-They are in `t3rabbit.ts`. You can change it in T3 Code, on the Workflows page under **Definitions**, or in any editor. It counts as soon as you save it, without a restart. On a busy Mac, T3 Code can miss a save in another editor, and goes on with the old settings without saying so. To be sure, save it in T3 Code. For example:
+Edit `t3rabbit.ts` in your editor. Save it to apply the changes without restarting T3 Code.
 
 ```ts
 export default t3rabbit({
@@ -174,11 +163,12 @@ If a name is misspelled or a value is wrong, T3 Code says which one it is and wh
 | Setting | What it does | Default |
 |---|---|---|
 | `review` | Repos whose PRs get reviewed | All |
+| `inboxThread` | Existing private local thread ID for notices without an author | None |
 | `alsoReview` | [Whose PRs](#other-peoples-prs) get reviewed besides your own | Nobody |
 | `reviewOnComment` | Repos where the comment `t3rabbit review` [asks for a review](#asking-for-a-review) | All |
 | `reviewOnRequest` | Repos where a PR gets a review when someone [asks you on GitHub](#asking-for-a-review) to review it | None |
 | `watchPublic` | Public repos where T3Rabbit may watch your own PRs. Anyone’s comments can wake the agent even after opting out. Use Unwatch to stop notifications | None |
-| `fileIssues` | Repos where an author may approve issues for verified pre-existing bugs. Requires admin access and posting enabled | All |
+| `fileIssues` | Repos eligible for private issue filing or public drafts. Requires admin access and posting enabled | All |
 | `readOnlyADay` | How many reviews and answers one PR gets in 24 hours from the [`readOnly` reviewer](#the-reviewer-that-can-only-read) | 10 |
 | `postOnMyRepos` | Comment on repos you're an admin of | All |
 | `postOnTeamRepos` | Comment on repos you can push to | None |
@@ -210,7 +200,7 @@ Only fill in the owner, the repo and the number, and never paste the link itself
 
 - **One review:** Someone else's PR gets one for each time you ask, and none for later pushes. Your own PR gets reviews of its later pushes too, also in a repo that `review` leaves out. If that repo gets another name, ask again.
 - **Who can ask:** You can on any PR. People in `full` for a repo in [`alsoReview`](#other-peoples-prs) can with a comment, on any PR in that repo, unless `review` leaves the repo out. The same comment from anyone else does nothing.
-- **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `readOnlyADay` says. T3 Code still asks you before an agent gets what it found. It names the thread, and asks for each one by itself.
+- **Which reviewer:** That depends on who opened the PR and who pushed to it, not on who asks. Only your own PRs and those of people in `full` get the one that can run commands. All others get the [`readOnly` reviewer](#the-reviewer-that-can-only-read), also if you ask. It starts right away then, whatever `readOnlyADay` says. Read-only findings stay local. Requesting threads receive a generic notice.
 - **What goes on GitHub:** The `postOn…` settings decide that, as for any other PR. Where nothing may be posted, what was found goes to each thread that asked and to the thread that has the PR, or to a new one if there is none.
 - **Asking twice:** If you ask again while a review of the same commit is going on, there is no second one. Everyone who asked gets the result. If you ask again later, the whole PR is reviewed again.
 - **No review:** If the PR is closed, or your account can't see it, the answer says so.
@@ -248,7 +238,7 @@ alsoReview: {
 
 As comments are all that people get, their PRs are only reviewed in repos where T3Rabbit may comment. If you can push to a repo but aren't its admin, add it to `postOnTeamRepos` too. T3 Code shows a warning if one is missing.
 
-**Bots** don't fix anything, so their PRs go to a thread, like your own PRs without one. For a bot in `readOnly`, T3 Code [asks you first](#the-reviewer-that-can-only-read) if something was found.
+**Bots** cannot fix findings. Full reviews of bot PRs can go to an agent. For `readOnly`, only a generic notice goes to the thread.
 
 PRs that were open before you added someone get no review until their next push. New repos are noticed within 10 minutes. With `reviewsAtOnce`, your own PRs go first. Only one person per repo should run T3Rabbit, or each PR gets several reviews.
 
@@ -277,10 +267,9 @@ The order in `reviewers` stays, and those that can't be used are left out. If no
 **How it differs.**
 
 - It waits until nobody has pushed for 5 minutes. One PR gets at most `readOnlyADay` reviews and answers in 24 hours, and then waits.
-- It has no thread in T3 Code. You see it under Workflows, and what it found where you always do.
+- The reviewer runs outside the author thread.
 - Nothing is remembered or forgotten from these PRs, as those rules count for all later reviews of the repo.
-- No agent gets the findings until you say so, as an agent can run commands and push, and only the reviewer is limited. T3 Code asks you, and shows all that the agent would get. If you say yes, it goes to the thread that the question names, or to a new one. That agent is told not to run what is in the PR, but nothing else stops it. If you say no, or don't answer for 7 days, that message isn't sent. If other threads [asked for the review](#asking-for-a-review) too, each has a question of its own, so a no to one leaves the others open. A newer push takes the question back, unless the message only reports what was found and asks for no changes. You are asked again if it would go to another thread than you said yes to.
-- If nothing was found, and nothing is left for you to decide, the message goes to the thread without a question, or to a new one. It has only T3Rabbit's own words in it, and nothing from the PR, such as its title.
+- No untrusted finding text goes to a writable agent automatically. T3Rabbit sends a generic notice and saves details privately. A clean result contains only T3Rabbit's own words. No button or reply is needed.
 
 > [!IMPORTANT]
 > A review is never an approval, and the check only says that a review is done. Don't let anything merge PRs just because the check is green. A PR can talk a reviewer into finding nothing.
@@ -328,7 +317,7 @@ Each security attempt has 20 minutes in total, including any wait for permission
 
 If T3 confirms it stopped a timed-out security turn, T3Rabbit checks that the same review still owns the open PR at that commit. It allows one fresh attempt across the security reviewers, using the same model and permissions. The recovery instructions allow only reading existing files and the diff, prohibit commands, tests, probes and permission requests, and require reporting verification gaps. A manual or uncertain stop ends the attempt. Read-only reviews stay on their isolated tools and get no recovery turn.
 
-If recovery fails or only some security reviewers finish, T3Rabbit saves completed findings and check notes in a private T3 warning. It gives no clearance or fix request from the incomplete batch. The next push still needs security review from the last successful coverage point.
+If recovery fails or only some security reviewers finish, T3Rabbit saves completed findings and check notes in a private report. It gives no clearance or fix request from the incomplete batch. The next push still needs security review from the last successful coverage point.
 
 With `always: true`, every push gets one, and nobody is asked:
 
@@ -352,7 +341,7 @@ These lists also decide who gets to see your code:
 - T3Rabbit goes by the projects on its own computer, and finds a project's repo by its git remotes. If you rename a repo on GitHub, change the remote too. What is turned off on a linked computer doesn't count.
 - This is about who reviews. A thread that has the PR still gets its messages, whichever provider it runs on, as its agent has the code already.
 
-A reviewer reads code that others may have written, so it shouldn't run just anything. Most providers check that themselves. For those that don't, such as ones from the ACP Registry, T3 Code asks you first, and the review waits for your answer.
+T3Rabbit never approves tool use. T3 Code and providers can still require their own tool permissions. A reviewer should report blocked checks and stay within the access it already has.
 
 ## More than one computer
 
