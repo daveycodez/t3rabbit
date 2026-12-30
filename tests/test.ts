@@ -1499,7 +1499,7 @@ const scenarios: any[] = [
   test("PR watch: checks have passed, and a newer push waits for the first review", { hold: true }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
     yield* watching("checks"); const before = currentWatch(); yield* on(w, wf); const first = push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1 && w.starts.length === 1);
     const second = push(); yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
-    const notice = (sha: string) => `> **T3Rabbit** has started reviewing [PR #7](${url}) at [${sha.slice(0, 7)}](${url}/commits/${sha}). Wait for the review result before declaring it ready or stopping the watch, even if CI passes. End silently without polling.`;
+    const notice = (sha: string) => `> **T3Rabbit** has started reviewing [PR #7](${url}) at [${sha.slice(0, 7)}](${url}/commits/${sha}). Wait for the review result before declaring it ready or stopping the watch.`;
     return [...eq("one notice per commit", w.starts.map((t: any) => t.prompt), [notice(first), notice(second)]),
       ...eq("watches", watches(), ["merged", "checks"]), ...eq("reviewed", said(w, "review").length, 2), ...eq("delivered", said(w).length, 1), ...eq("kept", [currentWatch().startedAt, currentWatch().passedChecks], [before.startedAt, ["CI"]])];
   })),
