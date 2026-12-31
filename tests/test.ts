@@ -8,11 +8,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire, stripTypeScriptTypes, syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
+import { compileFunction } from "node:vm";
 import * as http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 const { WebSocketServer } = createRequire(import.meta.url)(fs.globSync(path.join(import.meta.dirname, ".t3code/node_modules/.pnpm/ws@*/node_modules/ws/index.js"))[0]!);
@@ -63,7 +65,12 @@ const USUAL_FOLDER = path.join(process.env.HOME!, ".t3"); let t3Folder = USUAL_F
 // ---- a real repo, and the state GitHub and T3 would report
 const S = path.join(F, "state.json");
 const read = () => JSON.parse(fs.readFileSync(S, "utf8"));
-const edit = (f: (s: any) => void) => { const s = read(); f(s); fs.writeFileSync(`${S}.new`, JSON.stringify(s)); fs.renameSync(`${S}.new`, S); };
+const lock = createRequire(import.meta.url)("./lock.cjs");
+const edit = (f: (s: any) => void) => {
+  const free = lock(`${S}.lock`);
+  try { const s = read(); f(s); fs.writeFileSync(`${S}.new`, JSON.stringify(s)); fs.renameSync(`${S}.new`, S); }
+  finally { free(); }
+};
 const O = path.join(F, "origin");
 const g = (...a: string[]) => execFileSync("git", ["-C", O, ...a], { encoding: "utf8" }).trim();
 let n = 0;
@@ -1416,6 +1423,40 @@ const scenarios: any[] = [
   })),
 
   // ---- crashes and failures
+  test("fake GitHub: a late answer about review threads leaves newer resolutions alone", {}, () => ({}), Effect.fn(function* () {
+    const file = path.join(D, "bin/gh"), run = compileFunction(fs.readFileSync(file, "utf8").replace(/^#!/, "//"), ["process", "console", "require"], { filename: file });
+    const require = createRequire(file), wrong: string[] = [];
+    const args = ["api", "graphql", "-f", "id=PR_0", "-f", "query=query($id: ID!) { node(id: $id) { ... on PullRequest { reviewThreads(first: 100) { nodes { isResolved } } } } }"];
+    const on = "reviewThreads(", unrelated = { on: "addPullRequestReview(", left: 1 };
+    for (const { failOn, left, fails, changes } of [
+      { failOn: [], left: [] },
+      { failOn: [unrelated], left: [unrelated] },
+      { failOn: [{ on, left: 1 }], left: [{ on, left: 0 }] },
+      { failOn: [{ on, left: 0 }, unrelated], left: [unrelated], fails: "before" },
+      { failOn: [{ on, left: 0, after: true }], left: [], fails: "after" },
+      { failOn: [{ on, left: 0, sets: { page: 80 }, pr: { private: false } }], left: [], changes: true },
+    ]) {
+      edit((s) => { s.failOn = failOn; s.page = 100; s.prs[0].threads = Array.from({ length: 50 }, (_, i) => ({ id: `T${i}`, resolved: false, comments: [] })); });
+      // Resolve the threads once, right after gh takes its snapshot, before it can save anything.
+      let first = true;
+      const delayed = { ...fs, readFileSync: (file: string, encoding: BufferEncoding) => {
+        const was = fs.readFileSync(file, encoding);
+        if (file === S && first) { first = false; resolveAll(); }
+        return was;
+      } };
+      const exit = new Error("exit"), proc = Object.assign(new EventEmitter(), { argv: [process.execPath, file, ...args], env: process.env, exit: () => { throw exit; } });
+      let answer: any, error = "";
+      try { run(proc, { log: (text: string) => { answer = JSON.parse(text); }, error: (text: string) => { error = text; } }, (name: string) => name === "fs" ? delayed : require(name)); }
+      catch (e) { if (e !== exit) throw e; }
+      finally { proc.emit("exit"); }
+      const which = JSON.stringify(failOn);
+      wrong.push(...eq(`error with ${which}`, error, fails ? "HTTP 502" : ""),
+        ...eq(`open in the answer with ${which}`, answer?.data.node.reviewThreads.nodes.filter((t: any) => t.isResolved === false).length, fails === "before" ? undefined : 50),
+        ...eq(`resolved with ${which}`, pr().threads.filter((t: any) => t.resolved).length, 50), ...eq(`failures left with ${which}`, read().failOn, left));
+      if (changes) wrong.push(...eq("scheduled changes", [read().page, pr().private], [80, false]));
+    }
+    return wrong;
+  })),
   ...["addPullRequestReview(", "file comment"].flatMap((on1) => [false, true].flatMap((after) => [false, true].map((noLines) => test(`GitHub fails ${after ? "just after" : "at"} ${on1.replace("(", "")}${noLines ? ", and takes no comments on lines" : ""}: posted once all the same`, {}, () => ({ review: rev2([A, B, C]), tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     // With no comments on lines, the second file comment is for one of those.
     yield* on(w, wf); push(); edit((s) => { s.noLines = noLines; s.failOn = [{ on: on1, left: noLines ? 1 : 0, after }]; }); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "paused"); yield* wf.resume(runsOf()[0].id); yield* until(over); yield* go(w, wf);
@@ -3857,9 +3898,10 @@ scenarios.push(
   clocked({ ...many(40), page: 2 }, () => ({}), "limits: a look that asks a lot comes less often, and the looks are spread over the hour", [
     Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(30), () => false, 40 * 60_000); }),
   ], () => { const all = got(), longest = Math.max(...all.slice(1).map((one, i) => one.at - all[i]!.at)); return [...(longest < 5 * 60_000 ? [] : [`nothing was asked for ${longest} ms`]), ...(all.length > 120 ? [] : [`only asked ${all.length} times`]), ...(all.reduce((sum, one) => sum + one.cost, 0) < 500 ? [] : [`took ${all.reduce((sum, one) => sum + one.cost, 0)} points`]), ...within()]; }),
+  // The last post can start with time left and take up to 899 ms in fake gh.
   ...["lines", "lines or files"].map((what) => clocked({ ...many(1), noLines: true, ...(what === "lines" ? {} : { noFiles: ["src/long.ts", "a.txt", "src/new.ts"] }) }, () => ({ review: rev2(points(19)), tell: { reply: "" }, remind: { reply: "" } }), `limits: GitHub takes no comments on ${what} from a review that needs a whole minute's posts: that is tried once, and all is posted`, [
     Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(60), isQuietNow); pushesAll(); yield* goesOn(wf, looksEach(60), () => over() && areShown(), 5 * HOUR); }),
-  ], () => [...eq("batches with findings", got().filter((one) => one.posts > 1).length, 1), ...eq("PR", standing().map((one: any) => one.slice(0, 4)), [what === "lines" ? [19, 19, 1, "success"] : [0, 0, 1, "success"]]), ...eq("in the review", new Set(posted()[0]?.match(/Finding \d+/g)).size, what === "lines" ? 0 : 19), ...within()])),
+  ], () => [...eq("batches with findings", got().filter((one) => one.posts > 1).length, 1), ...eq("PR", standing().map((one: any) => one.slice(0, 4)), [what === "lines" ? [19, 19, 1, "success"] : [0, 0, 1, "success"]]), ...eq("in the review", new Set(posted()[0]?.match(/Finding \d+/g)).size, what === "lines" ? 0 : 19), ...within(900)])),
   clocked({ ...many(1), fills: true }, () => ({ review: rev2(points(3)), replies: { output: { rulings: { E1: { is: "dropped", reason: "Fair" } } } }, tell: { reply: "" }, remind: { reply: "" } }), "limits: again and again there is no room between what is asked and what is posted: it is asked again before anything goes out", [
     Effect.fn(function* (_w: any, wf: any) { yield* goesOn(wf, looksEach(60), isQuietNow); pushesAll(); yield* goesOn(wf, looksEach(60), () => over() && areShown(), 5 * HOUR); reply(0, "No need"); yield* goesOn(wf, looksEach(60), () => comments()[0]?.replies.length === 2 && over() && areShown(), 5 * HOUR); }),
   ], () => [...eq("PR", standing().map((one: any) => one.slice(0, 4)), [[3, 3, 1, "success"]]), ...eq("answered", [comments()[0]?.replies.length, comments()[0]?.resolved], [2, true]), ...eq("filled", read().asked > 9, true), ...eq("asked long before", read().ages.filter((ms: number) => ms > 31_000), []), ...within()]),
@@ -3910,6 +3952,7 @@ scenarios.push(
   ], (w) => {
     const [message = ""] = said(w), items = message.match(/Finding \d+/g) ?? [];
     return [...eq("errors left", read().failOn, []), ...eq("parts tried", asked("addPullRequestReview"), 3), ...eq("PR", standing(), [[50, 50, 3, "success", 1, true]]), ...eq("run", runsOf().map((r: any) => r.status), ["completed"]), ...eq("turns", turns(w), ["review", "tell@T1"]),
+      ...eq("resolved", comments().filter((c: any) => c.resolved).length, 50),
       ...eq("findings", items.sort(), points(50).map((p) => p.title).sort()), ...has("link", message, pr().reviews?.at(-1)?.url ?? "missing review"), ...within()];
   }),
   test("limits: GitHub says the query was too much without taking the second part: the first part doesn't count for it", { failOn: [{ on: "addPullRequestReview(", left: 1, resource: true }] }, () => ({ review: rev2(points(50)) }), Effect.fn(function* (w: any, wf: any) {
