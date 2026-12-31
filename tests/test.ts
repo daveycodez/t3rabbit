@@ -1330,7 +1330,7 @@ const recoveries = [
 
 const pauseCases = [
   ...["both", "uncertain", "late"].map(mode => test("pause: resume requires every dispute notice, " + mode, {threads:[creator]}, () => ({
-    review: [rev2([A, B]), rev2([], { earlier: { E1: { is:"still needed",reason:"A" }, E2: { is:"still needed",reason:"B" } } })],
+    review: [rev2([A, B]), ...Array(2).fill(rev2([], { earlier: { E1: { is:"still needed",reason:"A" }, E2: { is:"still needed",reason:"B" } } }))],
     replies: { output: { rulings: { E1: { is:"decision", reason:"First" }, E2: { is:"decision", reason:"Second" } } } },
   }), Effect.fn(function* (w:any,wf:any) {
     yield* pushes(w,wf); reply(0,"The user declined"); reply(1,"The user declined"); yield* go(w,wf);
@@ -1341,10 +1341,20 @@ const pauseCases = [
       s.items.push({...request,text:"resume automatic fixes",position:mode==="late"?1:3});});
     const count=fixers(w).length;
     push(); yield* go(w,wf);
-    return [...eq("two notices",receipts.length,2),...eq("resumed",fixers(w).length-count,mode==="both"?1:0)];
+    const checks=[...eq("two notices",receipts.length,2),...eq("resumed",fixers(w).length-count,mode==="both"?1:0)];
+    const sent=stored("t3rabbit/notice/").filter(r=>r.route?.dispute);
+    checks.push(...eq("retry only missing",sent.length,mode==="uncertain"?3:2));
+    if(mode==="uncertain") {
+      const retry=sent.find(r=>r.run!==first.run && r.run!==other.run);
+      edit(s=>s.items.push({type:"user_message",runId:retry?.turn,position:4,createdBy:"system",creationSource:"server"},
+        {...request,text:"resume automatic fixes",position:5}));
+      push(); yield* go(w,wf);
+      checks.push(...eq("resumed after redelivery",fixers(w).length-count,1));
+    }
+    return checks;
   }))),
-  ...["moved", "unchanged", "public"].map(mode => test("continuity: carried rule example, " + mode, {}, () => ({
-    review:[rev2([{...A,rule:"Tab order",example:"Keep pinned tabs visible",publicSafe:true,change:"new",impact:"limited"}]),rev2([],E1("still needed"))],
+  ...["moved", "unchanged", "public", "a.txt:1-9", "a.txt:900", "a.txt:1, a.txt:5"].map(mode => test("continuity: carried rule example, " + mode, {}, () => ({
+    review:[rev2([{...A,where:mode.includes(":")?mode:A.where,rule:"Tab order",example:"Keep pinned tabs visible",publicSafe:true,change:"new",impact:"limited"}]),rev2([],E1("still needed"))],
     tell:{reply:"F1 unpushed: Checking"},
   }),Effect.fn(function* (w:any,wf:any) {
     yield* pushes(w,wf);
@@ -1498,11 +1508,17 @@ const pauseCases = [
     yield* watching(mode==="checks"?"checks":"merged");
     yield* pushes(w,wf); yield* go(w,wf);
     const first=notices(w)[0], before=watches(), state=stored("t3rabbit/pr/")[0];
+    if(mode==="merged") sql("UPDATE workflow_store SET value_json=json_remove(value_json,'$.hold.sources') WHERE key LIKE 't3rabbit/pr/%'");
     const report={type:"user_message",runId:first?.key,position:2,createdBy:"system",creationSource:"server"};
     if (mode==="manual stop") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].endedWatch.stoppedAt','2026-01-01T00:00:00Z')");
     edit(s=>{s.items=[report,{...request,position:3,text:"resume automatic fixes", ...(mode==="multi"?{}:{createdBy:"agent",creationSource:"mcp"})}];});
     push(); yield* go(w,wf);
     const carried=[said(w).length,w.starts.length,notices(w).length,stored("t3rabbit/pr/")[0].history.answered.length];
+    if(mode==="merged") {
+      const retry=stored("t3rabbit/notice/").find(r=>r.route?.batch && !r.route.news && r.turn!==first.key);
+      if(!retry) return ["Missing replacement notice for a legacy hold"];
+      report.runId=retry.turn;
+    }
     edit(s=>{s.items=[report,{...request,position:4,text:mode==="multi"?"resume automatic fixes for me/app#7":"unpause it and fix all the findings"}];});
     push(); yield* go(w,wf);
     const after=watches();
