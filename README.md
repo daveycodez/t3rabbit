@@ -44,10 +44,10 @@ T3Rabbit confirms a posted reply URL before resolving a fixed finding. A retry c
 - **One comment shows how the PR stands:** It says what is still open, what is disputed and how much is fixed. T3Rabbit posts it with the first review, also when nothing is found, and edits it from then on. The "T3Rabbit" check gives the same public counts.
 - **Replies.** The reviewer answers questions and weighs new evidence. It can insist once with evidence. On a second disagreement or an apparent decision from a shared account, T3Rabbit reports both sides privately and leaves the finding open. A push can still establish a fix. Earlier confirmed decisions remain specific to each finding.
 - **Memory:** Reply "remember …" and it keeps to that in later PRs of the repo. "Forget that" takes it back.
-- **Your agent hears when an automatic review starts** on your PR, once per commit for both full and read-only reviews. The notice links to the PR and commit, without the title, comments or reviewer text. It also covers the security review. The waiting thread gets a short verdict when the review is clean or the last dispute settles, even without a push. The start notice asks the agent to wait for the review result before declaring the PR ready or stopping the watch. Read-only findings still need your permission before T3Rabbit sends them to an agent.
+- **Your agent hears when an automatic review starts** on your PR, once per commit for both full and read-only reviews. The notice links to the PR and commit, without the title, comments or reviewer text. It also covers the security review. The waiting thread gets a short verdict when the review is clean or the last dispute settles, even without a push. The start notice asks the agent to wait for the review result before declaring the PR ready or stopping the watch. Read-only findings stay on disk. Agents get a generic notice without a file path.
 - **Keeping your thread in Working.** During automatic full and read-only reviews of your own PRs, T3Rabbit tries to watch the directly linked local author thread until merge. Private repos are included. Public repos are off by default. To opt in, add `watchPublic: ["owner/repo"],` to your settings. The usual repo patterns apply. If visibility or settings change, T3Rabbit checks eligibility again.
 - **After a fix or reply**, the agent should leave the PR pending and end its turn without polling until the new push is reviewed or a declined finding is settled. It should preview Markdown, push verified fixes and confirm GitHub returned the reply URL before resolving a fixed thread. Disputed threads stay open.
-- **Watching can wake your agent.** Once work ends, fails or is cancelled, T3Rabbit switches only its own temporary watch to checks. It respects explicit merge watches, Unwatch, Stop and unlink. Even if there was no watch before, the checks watch stays on. Native T3 Code notifications can wake the agent with other people's comments outside T3Rabbit's approval gate, including after the switch to checks.
+- **Watching can wake your agent.** Once work ends, fails or is cancelled, T3Rabbit switches only its own temporary watch to checks. It respects explicit merge watches, Unwatch, Stop and unlink. Even if there was no watch before, the checks watch stays on. Native T3 Code notifications can wake the agent with other people's comments, including after the switch to checks.
 - **Several threads:** The thread that opened the PR gets the review, even if another thread watched it more recently. If no eligible creator is linked, the most recently active thread with a direct link takes its place.
 - **No thread.** A new thread can receive an ordinary automatic review. T3Rabbit never opens a writable thread just to send held or untrusted findings.
 - **Other people's PRs:** They get reviews too if you [say whose](#other-peoples-prs).
@@ -84,6 +84,8 @@ Copy the `t3rabbit` folder and `t3rabbit.ts` into `~/.t3/workflows/`:
 | `t3rabbit.ts` | Your [settings](#settings) | You |
 | `t3rabbit/` | All the code | Updates |
 
+To get setup reports in chat, set `inboxThread` in `t3rabbit.ts` to the ID of a private local thread before installing. Without it, missing setup is reported only in the `t3rabbit-warning` run and in `~/.t3rabbit/notices/`. Check that folder if reviews don't start.
+
 T3 Code turns it on as soon as both are there. PRs that are already open get no review until their next push.
 
 If you start T3 Code with `T3CODE_HOME` or `--base-dir`, its folder isn't `~/.t3`. Copy both into `workflows` in that folder, and T3Rabbit finds the rest by itself. If you set `T3CODE_WORKFLOWS` to a folder, copy them into that one instead. If you set it to a file, T3 Code only loads that file, so set it to a folder that has your file and T3Rabbit in it.
@@ -92,9 +94,9 @@ Within two minutes T3Rabbit reports missing setup and how to fix it. When the re
 
 ### Private notices
 
-T3Rabbit saves private reports in `~/.t3rabbit/notices/` before sending them to the verified PR author or requester. If it can't verify a recipient, it keeps the report there. Read-only findings stay on disk and the requester gets a short notice. The optional `inboxThread` is for setup and service warnings. It never receives PR findings just because a PR lacks an author.
+T3Rabbit saves private reports in `~/.t3rabbit/notices/` before sending them to the verified PR author or requester. If it can't verify a recipient, it keeps the report there. Read-only findings stay on disk and the requester gets a short notice. The optional `inboxThread` is for setup and service warnings. It never receives PR findings just because a PR lacks an author. Detailed warnings about stuck reviews and overdue security checks stay local.
 
-A busy thread can take more than five minutes to open a report. T3Rabbit lets the message wait and tries to withdraw it if the PR closes, the commit changes or the recipient loses access. It retries a confirmed failure to start once after checking the destination again. An uncertain delivery stays private without an automatic resend. The workflow run shows storage failures and the location of reports kept locally. Keep those files private and delete them when you no longer need them.
+A busy thread can take more than five minutes to open a report. T3Rabbit lets the message wait and tries to withdraw it if the PR closes, the commit changes or the recipient loses access. Reports about bugs on the base can still reach the same verified author after a push or merge. It retries a confirmed failure to start once after checking the destination again. An uncertain delivery stays private without an automatic resend. The workflow run shows storage failures. Keep those files private and delete them when you no longer need them.
 
 Reviewers run in T3 Code's "No project". If you never used that, T3Rabbit has T3 Code make it. T3 Code can't if its folder is inside a Git repo, and then you are told what to do.
 
@@ -102,7 +104,7 @@ Reviewers run in T3 Code's "No project". If you never used that, T3Rabbit has T3
 
 Replace the `t3rabbit` folder, and leave `t3rabbit.ts` as it is. Your settings stay, and T3 Code loads the new code without a restart. A new setting has its default until you set it.
 
-Before retiring an unanswered question, the watcher saves its contents in the private notices folder. It can return a current unresolved dispute or held batch to a verified owner. Old permission requests and issue drafts stay private. The upgrade preserves recorded decisions and stays paused on held work. It grants no permissions and publishes nothing. T3 Code can postpone an update if an older review or message is still running on a workflow version the update does not contain. A busy computer can miss file changes. Saving the settings file again in your editor triggers another reload.
+Before retiring an unanswered question, the watcher saves its contents in the private notices folder. It can return a current held batch to a verified owner. Old disputes, permission requests and issue drafts stay on disk. The upgrade preserves recorded decisions and stays paused on held work. It grants no permissions and publishes nothing. T3 Code can postpone an update if an older review or message is still running on a workflow version the update does not contain. A busy computer can miss file changes. Saving the settings file again in your editor triggers another reload.
 
 ### Remove
 

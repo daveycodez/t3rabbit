@@ -186,7 +186,7 @@ if (a.join(" ") === "api user") {
   const t = id("T"); (p.threads ??= []).push({ id: t, path: v.path, ...(isFile ? {} : { line: v.line, startLine: v.start_line }), resolved: false, comments: [{ body: v.body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); if (s.whilePosting) { Object.assign(p, s.whilePosting); delete s.whilePosting; save(); } if (after) die("HTTP 502"); answer(JSON.stringify({ node_id: `C ${t} 0` }));
 } else if (a[0] === "api" && a[1].includes("/check-runs?")) {
   answer(JSON.stringify({check_runs:s.checkRuns ? [
-    { head_sha:s.prs[0].sha, name:"Current job", conclusion:"success" },
+    { head_sha:s.prs[0].sha, name:"Curr\u202eent job", conclusion:"success" },
     { head_sha:"stale", name:"Other commit", conclusion:"failure" },
   ] : []}));
 } else if (a[0] === "api") {
