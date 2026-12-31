@@ -97,7 +97,7 @@ Within two minutes T3Rabbit reports missing setup and how to fix it. When the re
 
 ### Private notices
 
-T3Rabbit saves private reports in `~/.t3rabbit/notices/` before sending them to the verified PR author or requester. If it can't verify a recipient, it keeps the report there. Read-only findings stay on disk and the requester gets a short notice. The optional `inboxThread` is for setup and service warnings. It never receives PR findings just because a PR lacks an author. Detailed warnings about stuck reviews and overdue security checks stay local.
+T3Rabbit saves private reports in `~/.t3rabbit/notices/` before sending them to the verified PR author or requester. If it can't verify a recipient, it keeps the report there. Read-only findings stay on disk. The notice identifies the PR and gives a report code. Match that code to the T3 run title to find the local file. The optional `inboxThread` is for setup and service warnings. It never receives PR findings just because a PR lacks an author. Detailed warnings about stuck reviews and overdue security checks stay local.
 
 A busy thread can take more than five minutes to open a report. T3Rabbit lets the message wait and tries to withdraw it if the PR closes, the commit changes or the recipient loses access. Reports about bugs on the base can still reach the same verified author after a push or merge. It retries a confirmed failure to start once after checking the destination again. An uncertain delivery stays private without an automatic resend. The workflow run shows storage failures. Keep those files private and delete them when you no longer need them.
 

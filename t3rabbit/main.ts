@@ -5305,7 +5305,14 @@ const privateReport = Effect.fn(function* (run: string, body: string, route?: Ro
       ? yield* step(attempt + ": watch outcome", { returns: Schema.String },
           Effect.orElseSucceed(Effect.timeout(alone(route.id, stopForPause(run, route, to)), "15 seconds"), () => uncertainWatch))
       : "";
-    const text = route?.careful ? "Read-only review. Details withheld from agents. No clearance or changes authorized."
+    // Show the human where to look without giving a writable thread the file path or any PR text.
+    let identity = "";
+    if (route?.careful) {
+      const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(route.url);
+      identity = (match ? match[1] + "#" + match[2] + ". " : "") + "Report " + keyOf("report", run).slice(0, 10);
+      yield* title(identity + " · " + path);
+    }
+    const text = route?.careful ? "Read-only review. " + identity + ". The matching T3 run title lists the local file for the user. Details withheld from agents. No clearance or changes authorized."
       : (pause ? pause + " State the decision, tradeoff and smallest safe alternative. Leave the findings open. " +
           "To restart the budget on the next push, the user can say “resume automatic fixes for " +
           repoOf(route!.url) + "#" + route!.url.split("/").at(-1) + "” here. No merge authorized.\n\n" : "") + cutTo(body, 12000);
@@ -5322,7 +5329,7 @@ const privateReport = Effect.fn(function* (run: string, body: string, route?: Ro
     yield* record(attempt + ": receipt", attempt, status, to, pause === busyWatch || pause === uncertainWatch);
     if (delivered) return;
     if (!missed || attempt !== name) {
-      yield* title("Private delivery " + status + " · " + path);
+      yield* title("Private delivery " + status + " · " + (identity ? identity + " · " : "") + path);
       return;
     }
     yield* sleep("retry private delivery", "10 seconds");
@@ -5615,7 +5622,7 @@ const scopeGate = workflow(SCOPE_GATE, {
 const openScope = (pending: Untold, why: string): ReturnType<typeof start> =>
   start(scopeGate, { pending, batch: pending.about, why }, { key: `${pending.id}@${pending.sha}/${pending.about}`, subject: pending.url });
 
-const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: boolean, whole = false) {
+const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: boolean, whole = false, defer = false) {
   const { id, sha, about } = pending;
   const keys = actionItems(pending).map(actionKey);
   if (!keys.length) return;
@@ -5630,7 +5637,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
     return { ...s, hold: { sha: s.reviewed.sha, batch: about, explicit: explicit || !!s.hold?.explicit,
       whole: whole || !!s.hold?.whole, keys: [...new Set([...(s.hold?.keys ?? []), ...surviving])], batches } };
   }));
-  if (!state?.hold || state.hold.sha !== sha || state.reviewed?.sha !== sha) return;
+  if (defer || !state?.hold || state.hold.sha !== sha || state.reviewed?.sha !== sha) return;
   yield* openScope(pending, why);
 });
 
@@ -7108,7 +7115,7 @@ const tellThread = workflow(
      * Whether the PR is still at the commit that the message is about, and at the address that its links go to, which another
      * PR can have by now. If not, it gets a new review, and a message by that.
      */
-    const isStill = (name: string, sending = false, reminding = false) =>
+    const isStill = (name: string, sending = false, checking?: Untold) =>
       step(name, { returns: Schema.Boolean }, Effect.gen(function* () {
         // Don't pause and retry a start notice long after the review if GitHub can't confirm the commit.
         const now = yield* told.isStart ? Effect.orElseSucceed(prNow(id), () => null) : prNow(id);
@@ -7116,7 +7123,7 @@ const tellThread = workflow(
           if (sending && !told.isNews) yield* missedResult(run.id, told, !!now?.open && now.sha !== told.sha);
           return false;
         }
-        if ((sending || reminding) && blockedByScope(told, Option.getOrUndefined(yield* stateOf(id).get))) return false;
+        if ((sending || checking) && blockedByScope(checking ?? told, Option.getOrUndefined(yield* stateOf(id).get))) return false;
         if (sending && told.verdict && Option.getOrUndefined(yield* stateOf(id).get)?.verdict === told.sha) return false;
         if (!told.isStart) return true;
         const [latest] = yield* runs({ workflow: "t3rabbit", keyPrefix: `${id}@`, limit: 1 });
@@ -7251,52 +7258,36 @@ const tellThread = workflow(
     const missing = items.filter(one => !one.id &&
       (!answers || ["unpushed", "done"].includes(answers[one.label!]!.status)));
     const incomplete = !answers || missing.length > 0;
-    if (missing.length && (yield* untilDone()) && (yield* isStill("clarify this head?", false, true))) {
-      const labels = missing.map(one => one.label).join(", ");
-      const clarified = yield* agent.try("clarify", { thread: to,
-        brief: `Status only for ${linkTo(told)} at ${told.sha}. No edits, pushes, posts, merge or watch changes. No additional permission. Reply here with one line per ID (${labels}), like F1 skipped: evidence. Use held, skipped, answered, no commit needed or unpushed. The reviewed head has not advanced.` });
-      if (clarified?.outcome === "done" && (yield* isStill("status still current?"))) {
-        const updated = recovered(clarified.value, missing);
-        if (updated) answers = { ...answers, ...updated };
-      }
-      const unresolved = missing.filter(item => !answers || ["unpushed", "done"].includes(answers[item.label!]!.status));
-      if (unresolved.length && (yield* isStill("still blocked?"))) {
-        yield* step("private blocker", { returns: Schema.Void }, Effect.asVoid(start(warning, {
-          problem: `${told.repo}#${told.number} at ${told.sha.slice(0, 8)} still needs author evidence. No changes authorized.`,
-          route: routeFor(told, author, told.careful),
-          details: unresolved.map(item => cutTo(defused(tidy(item.name + " " + (answers?.[item.label!]?.reason ?? "No complete answer.")), ""), 500)), once: true,
-        }, { key: `blocked/${id}@${told.sha}/${keyOf(...unresolved.map(actionKey))}`, subject: told.url })));
-      }
-    }
-    if (!answers) return yield* skip("Incomplete author answers. Findings remain open.");
-    const answeredItems = items.filter(item => answers![item.label!]);
+    const ready = answers && missing.length ? items.filter(item => !missing.includes(item)) : [];
     const record = Effect.fn(function* (name: string, answers: Answers, items: Telling[]) {
       const replies = items.map(item => ({ item, ...answers[item.label!]! }));
       const batch = replies.some(r => r.status === "held batch");
       const held = batch ? replies : replies.filter(r => r.status === "held");
       const paused = held.map(r => r.item);
       const fixed = replies.filter(r => r.status === "done");
-      const disputed = replies.filter(r => !r.item.id && ["skipped", "answered", "no commit needed"].includes(r.status));
+      const fresh = name === "author summary" && ready.length ? replies.filter(r => missing.includes(r.item)) : replies;
+      const disputed = fresh.filter(r => !r.item.id && ["skipped", "answered", "no commit needed"].includes(r.status));
       const summary = yield* step(name, { returns: Schema.String }, Effect.gen(function* () {
         const pushed = fixed.length > 0 && (yield* Effect.orElseSucceed(Effect.map(prNow(id), now => now.id === id && now.sha !== told.sha && now.url === told.url), () => false));
         const state = yield* note(id, s => {
           const history = s.history;
-          if (name === "author summary" && history?.heads.includes(told.sha) && told.progress)
+          if ((name === "author summary" || name === "before clarification") && history?.heads.includes(told.sha) && told.progress)
             s = { ...s, history: { ...history, answered: [...new Set([...(history.answered ?? []), told.sha])] } };
           const reported = { ...s.reported };
           const authorEvidence = { ...s.authorEvidence };
-          for (const { item, status, reason } of replies) {
+          for (const { item, status, reason } of fresh) {
             authorEvidence[actionKey(item)] = { sha: told.sha, reason: cutTo(defused(tidy(reason, s.paths), ""), 800) };
             if (status === "skipped" || (status === "done" && pushed)) reported[keyOf(told.sha, actionKey(item))] = status;
           }
-          const assess = replies.filter(r => r.item.id && r.status === "no commit needed");
+          const assess = fresh.filter(r => r.item.id && r.status === "no commit needed");
           if (!assess.length || s.reviewed?.sha !== told.sha) return { ...s, reported, authorEvidence };
           const assessment = Object.fromEntries(assess.map(r => [actionKey(r.item), {
             label: r.item.label, reason: cutTo(tidy("Author reports no commit needed. " + r.reason, s.paths), 1500), confirmed: false,
           }]));
           return { ...s, reported, authorEvidence, assessment: { ...s.assessment, ...assessment }, unread: run.id };
         });
-        if (held.length) yield* pauseFixes(scopeMessage(told, paused, run.id, author), batch ? "Review fixes would expand the whole batch." : "Author needs a decision on scope or growth.", true, batch);
+        if (held.length) yield* pauseFixes(scopeMessage(told, paused, run.id, author),
+          batch ? "Review fixes would expand the whole batch." : "Author needs a decision on scope or growth.", true, batch, name === "before clarification");
         const left = items.filter(one => !pushed || !fixed.some(r => r.item === one));
         const unpushed = replies.filter(r => r.status === "unpushed").length + (pushed ? 0 : fixed.length);
         return Option.isNone(state) ? "" : scopeSummary(state.value, told.progress ?? "", left.length,
@@ -7304,8 +7295,7 @@ const tellThread = workflow(
       }));
       return { text: disputed.map(r => `${r.item.name}: ${r.reason}`).join("\n"), keys: disputed.map(r => actionKey(r.item)), summary };
     });
-    const response = yield* record("author summary", answers, answeredItems);
-    const answer = (name: string, says: string, keys = response.keys) =>
+    const answer = (name: string, says: string, keys: string[]) =>
       step(
         name,
         { returns: Schema.Boolean },
@@ -7324,7 +7314,36 @@ const tellThread = workflow(
           });
         }),
       );
-    const isUnread = (yield* answer("remember its answer", response.text)) && !told.isOnce;
+    // A push can start the next review during the wait. Save the settled IDs now,
+    // but defer the combined pause notice and the reply review until the author finishes.
+    let saved = false;
+    if (answers && ready.length) {
+      const early = yield* record("before clarification", answers, ready);
+      saved = yield* answer("remember before clarification", early.text, early.keys);
+    }
+    if (missing.length && (yield* untilDone()) && (yield* isStill("clarify this head?", false, scopeMessage(told, missing, run.id, author)))) {
+      const labels = missing.map(one => one.label).join(", ");
+      const clarified = yield* agent.try("clarify", { thread: to,
+        brief: `Status only for ${linkTo(told)} at ${told.sha}. No edits, pushes, posts, merge or watch changes. No additional permission. Reply here with one line per ID (${labels}), like F1 skipped: evidence. Use held, skipped, answered, no commit needed or unpushed. The reviewed head has not advanced.` });
+      if (clarified?.outcome === "done" && (yield* isStill("status still current?"))) {
+        const updated = recovered(clarified.value, missing);
+        if (updated) answers = { ...answers, ...updated };
+      }
+      const unresolved = missing.filter(item => !answers || ["unpushed", "done"].includes(answers[item.label!]!.status));
+      if (unresolved.length && (yield* isStill("still blocked?"))) {
+        yield* step("private blocker", { returns: Schema.Void }, Effect.asVoid(start(warning, {
+          problem: `${told.repo}#${told.number} at ${told.sha.slice(0, 8)} still needs author evidence. No changes authorized.`,
+          route: routeFor(told, author, told.careful),
+          details: unresolved.map(item => cutTo(defused(tidy(item.name + " " + (answers?.[item.label!]?.reason ?? "No complete answer.")), ""), 500)), once: true,
+        }, { key: `blocked/${id}@${told.sha}/${keyOf(...unresolved.map(actionKey))}`, subject: told.url })));
+      }
+    }
+    if (!answers) return yield* skip("Incomplete author answers. Findings remain open.");
+    if (ready.length && !(yield* isStill("still current after clarification?"))) return yield* skip("The PR has moved on.");
+    const answeredItems = items.filter(item => answers![item.label!]);
+    const response = yield* record("author summary", answers, answeredItems);
+    const remembered = yield* answer("remember its answer", response.text, response.keys);
+    const isUnread = (saved || remembered) && !told.isOnce;
     if (!told.asks && !isUnread) return yield* skip(response.summary || "Told.");
 
     // The next push makes the rest needless.
@@ -7352,7 +7371,7 @@ const tellThread = workflow(
       Effect.map(commentsOn(told), (comments) => comments.filter((comment) => needsAgent(comment) && names.has(comment.id))),
     );
     if (missed.length === 0) return yield* skip(response.summary || "Told.");
-    if (!(yield* isStill("still so before the reminder?", false, true))) return yield* skip("Told, and the PR has moved on.");
+    if (!(yield* isStill("still so before the reminder?", false, told))) return yield* skip("Told, and the PR has moved on.");
     // The same thread got the message, by this run or before it, and what that leaves out before that. Any other one is told
     // first, and has it all from that.
     const remaining = items.filter(item => missed.some(c => c.id === item.id));
