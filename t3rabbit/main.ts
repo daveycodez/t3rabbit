@@ -3288,12 +3288,12 @@ const queueOf = async (call: Tools, on: object, threadId: string) => {
 };
 
 /** Whether a thread got a message, which was written at `since`. No other message has the same first line. Fails if the thread can't be asked. */
-const hasMessage = ({ threadId, environment }: Thread, message: string, since: number) =>
+const hasMessage = ({ threadId, environment }: Thread, message: string, since: number, includeQueue = true) =>
   withTools(async (call) => {
     const on = environment == null ? {} : { environmentId: environment };
     const first = (text: string) => text.split("\n", 1)[0];
     const isIt = ({ text }: any) => typeof text === "string" && first(text) === first(message);
-    if ((await queueOf(call, on, threadId)).some(isIt)) return true;
+    if (includeQueue && (await queueOf(call, on, threadId)).some(isIt)) return true;
     const { items } = await call("t3_thread_read", { ...on, threadId, view: "messages", limit: 100, maxCharsPerItem: 1000 });
     // The minute is for a device whose clock is behind.
     return items.some((item: any) => item.type === "user_message" && isIt(item) && Date.parse(item.updatedAt) >= since - MINUTE) as boolean;
@@ -5466,7 +5466,8 @@ const Progress = Schema.Struct({ round: Schema.Number, text: Schema.String });
 const roundFor = (history: State["history"], sha: string) =>
   history?.first ? new Set([...(history.answered ?? []), sha]).size : 0;
 const reviewProgress = Effect.fn(function* (pr: Pr, base: string, history: NonNullable<State["history"]>) {
-  const round = roundFor(history, pr.sha);
+  const live = Option.getOrUndefined(yield* stateOf(pr.id).get)?.history;
+  const round = roundFor(live?.first === history.first ? live : history, pr.sha);
   const first = { sha: history.first, base: history.base };
   const folder = repoFolder(pr.repo);
   const size = (sha: string) => Effect.map(git(folder, [...DIFF, "--shortstat", base, sha, "--"]), (s) => s.trim() || "empty");
@@ -5499,10 +5500,19 @@ const blockedKey = (s: State | undefined, key: string) => {
 };
 const terminalPause = (s: State) => parked(s) && !s.owed && s.unsecured === undefined &&
   !!s.openKeys?.length && s.openKeys.every(key => blockedKey(s, key));
+// A fix turn can push long before it returns. Count the same head only once across retries and replies.
+const deliveredFix = (state: State, message: Untold) => {
+  const history = state.history;
+  if (!message.progress || message.isReport || !history?.heads.includes(message.sha) ||
+      history.answered?.includes(message.sha) || !actionItems(message).some(item => item.label && message.message.includes(inFull(item)))) return state;
+  return { ...state, history: { ...history, answered: [...(history.answered ?? []), message.sha] } };
+};
+const atCheckpoint = (message: Untold, state?: State) => !!message.progress &&
+  (!message.round || message.round >= 5 || roundFor(state?.history, message.sha) >= 5);
 const blockedByScope = (message: Untold, state?: State) => {
   if (message.isReport || (!message.progress && !message.finds)) return false;
   return !!message.verify || !!state?.hold && state.hold.whole !== false ||
-    (!!message.progress && (!message.round || message.round >= 5)) ||
+    atCheckpoint(message, state) ||
     actionItems(message).some(item => blockedKey(state, actionKey(item)));
 };
 const scopeSummary = (state: State, progress: string, open: number, risk: string) => {
@@ -6355,9 +6365,10 @@ const review = workflow(
           const state = Option.getOrUndefined(yield* stateOf(pr.id).get);
           if (pending.verdict && state?.verdict === pr.sha) return;
           if (!pending.isReport && pending.progress && blockedByScope(pending, state)) {
-            const whole = !!state?.hold?.whole || !pending.round || pending.round >= 5;
+            const checkpoint = atCheckpoint(pending, state);
+            const whole = !!state?.hold?.whole || checkpoint;
             const held = actionItems(pending).filter(one => whole || blockedKey(state, actionKey(one)));
-            const why = !pending.round ? "Review history unavailable." : pending.round >= 5 ?
+            const why = !pending.round ? "Review history unavailable." : checkpoint ?
               "Round 5 checkpoint after four automatic fix cycles." : whole ? "Review fixes would expand the whole batch." : "Author needs a decision on scope or growth.";
             const owner = pending.owner ?? pr.author ?? undefined;
             yield* pauseFixes(scopeMessage(pending, held, run.id, owner), why, false, whole);
@@ -6829,9 +6840,8 @@ const review = workflow(
             [ASK_EARLIER, ...about, listed, ...(pr.posts ? [] : answered)].join("\n\n"),
             Schema.Struct({ ...Earlier(together), ...incidental }),
           );
-    const foundNow = all.filter(({ isSecurity }) => isSecurity);
-    let candidates = foundNow;
-    const askKept = (found: typeof foundNow) => ({
+    let candidates = all;
+    const askKept = (found: typeof all) => ({
       brief: [
         ASK_KEPT,
         ...about,
@@ -6844,9 +6854,9 @@ const review = workflow(
     });
     let keptNow: Did | undefined;
     if (!isLate && apart.length > 0) {
-      if (foundNow.some(({ fromSecurity }) => fromSecurity)) {
+      if (all.some(({ fromSecurity }) => fromSecurity)) {
         // As with the step above, what a security review found only goes to models that may do one.
-        const job: Job = { name: "kept, with those of security", list: security.from, use: 1, last: writers, isBeside: true, ask: () => askKept(foundNow) };
+        const job: Job = { name: "kept, with those of security", list: security.from, use: 1, last: writers, isBeside: true, ask: () => askKept(all) };
         const went = yield* goRound(job, yield* readyFor(job));
         if (went.gone !== "") return yield* skip(went.gone);
         if (went.isStopped) return yield* stop(STOPPED);
@@ -6854,7 +6864,7 @@ const review = workflow(
       }
       if (keptNow === undefined) {
         // If none of them can just now, the rest doesn't wait for that. The others do it without those.
-        candidates = foundNow.filter(({ fromSecurity }) => !fromSecurity);
+        candidates = all.filter(({ fromSecurity }) => !fromSecurity);
         const { brief, returns } = askKept(candidates);
         keptNow = yield* askOne("kept", brief, returns);
       }
@@ -6878,7 +6888,7 @@ const review = workflow(
 
     /** What goes on GitHub, and what only its thread is told. */
     const isPosted = ({ isSecurity }: Found) => pr.posts && (pr.isPrivate || !isSecurity);
-    const posted = all.filter(isPosted).map((one) => ({ ...pointOf(one), severity: one.severity, by: one.by }));
+    const posted = all.filter(one => isPosted(one) && !copies.has(one)).map((one) => ({ ...pointOf(one), severity: one.severity, by: one.by }));
     const kept = all.filter((one) => !isPosted(one) && !copies.has(one)).map(pointOf);
     const by = listOf([...reviews, ...secured].map((one) => nameOf(one.by)));
 
@@ -7194,12 +7204,6 @@ const tellThread = workflow(
     const sentTo = (arrived: boolean) => ({ ...to, arrived });
     /** Notes what the thread has in full once it has this, and returns the message without what it had before. */
     const items = told.isReport ? [] : actionItems(told).filter(one => one.label && message.includes(inFull(one)));
-    // A delivered fix turn can change the branch even when its structured answer is missing.
-    const delivered = (state: State, isThere: boolean) => {
-      const history = state.history;
-      return isThere && items.length && told.progress && history?.heads.includes(told.sha)
-        ? { ...state, history: { ...history, answered: [...new Set([...(history.answered ?? []), told.sha])] } } : state;
-    };
     const noteGot = (name: string, isThere: boolean) =>
       step(
         name,
@@ -7216,7 +7220,7 @@ const tellThread = workflow(
             const context = ownerContext(told, to);
             if (context) says = says.replace("\n\n", () => "\n\n" + context + "\n\n");
             const keys = [...new Set(keysIn(told))].filter((key) => !had.has(key));
-            return { ...delivered(state, isThere), got: keys.length === 0 ? others : [...others, { run: run.id, ...to, keys, isThere }] };
+            return { ...(isThere ? deliveredFix(state, told) : state), got: keys.length === 0 ? others : [...others, { run: run.id, ...to, keys, isThere }] };
           });
           return says;
         }),
@@ -7226,7 +7230,7 @@ const tellThread = workflow(
       step(
         isThere ? "it is there" : "it isn't there",
         { returns: Schema.Void },
-        Effect.asVoid(note(id, (state) => ({ ...delivered(state, isThere), got: state.got?.flatMap((one) => (one.run !== run.id ? [one] : isThere ? [{ ...one, isThere }] : [])) }))),
+        Effect.asVoid(note(id, (state) => ({ ...(isThere ? deliveredFix(state, told) : state), got: state.got?.flatMap((one) => (one.run !== run.id ? [one] : isThere ? [{ ...one, isThere }] : [])) }))),
       );
     let arrived = false;
     if (before !== undefined) {
@@ -7268,7 +7272,8 @@ const tellThread = workflow(
         }
         // T3 Code says the first of a turn it lost sight of, up to 0.1.18 only that the device didn't answer.
         const isLost = /may still be running|turn was cut short: Environment \S+ refused t3_/.test(sent.reason);
-        if (!isLost) yield* settleGot(false);
+        if (isLost) yield* step("count lost turn", { returns: Schema.Void }, Effect.asVoid(note(id, state => deliveredFix(state, told))));
+        else yield* settleGot(false);
         // It didn't get there. The watcher tells the user, and has it sent again once the link has more access.
         if (author.environment !== undefined && LACKS_ACCESS.test(sent.reason)) {
           return yield* later(sent.reason, undefined, { threadId: author.threadId, environment: author.environment, access: told.access ?? "" });
@@ -8020,8 +8025,9 @@ const withdrawMessage = Effect.fn(function* (runId: string, run: Listed, held: N
   const { told, step, threadId, environment, turnId } = held;
   const on = environment === undefined ? {} : { environmentId: environment };
   const origin = yield* surelyOwnOrigin(runId, "t3rabbit-watch");
-  const queued = yield* withTools(async (call) => (await queueOf(call, on, threadId)).some((one) => one.queuedRunId === turnId), origin);
-  if (!queued) return;
+  const queued = withTools(async (call) => (await queueOf(call, on, threadId)).some((one) => one.queuedRunId === turnId), origin);
+  // The old turn may be the one that just pushed. Record it before starting the next review.
+  if (!(yield* queued)) return yield* Effect.asVoid(note(told.id, state => deliveredFix(state, told)));
   yield* Effect.acquireUseRelease(
     signIn("1m", [...(environment === undefined ? [] : ["--subject", "mcp-client"]), "--scope", "orchestration:operate", "--label", "t3rabbit queue"]),
     Effect.fn(function* ({ token }) {
@@ -8032,6 +8038,8 @@ const withdrawMessage = Effect.fn(function* (runId: string, run: Listed, held: N
       const current = yield* messageOf(run);
       if (!current || current.turnId !== turnId || current.step !== step || current.threadId !== threadId || current.environment !== environment) return;
       const accepted = yield* cancelQueued(origin, token, run.id, held);
+      if (!accepted && !(yield* queued))
+        yield* note(told.id, state => deliveredFix(state, told));
       if (!accepted || step !== "tell" || told.isNews) return;
       yield* missedResult(run.id, told, !closed && now.sha !== told.sha);
       if (closed) yield* reportClosed(told);
@@ -8865,7 +8873,14 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
   for (const { key, value } of yield* store.entries(UNTOLD, Untold)) {
     // Older builds queued one-cycle edit requests under a separate key. Never dispatch them on upgrade.
     if (key.startsWith(UNTOLD + value.id + "/")) yield* store.entry(key, Untold).delete;
-    else untold.push(value);
+    else {
+      // A linked device can lose the launch reply. Check the original thread before
+      // a push discards its pending retry. A queued copy alone proves nothing.
+      if (value.progress && value.sent && !value.sent.arrived && open.get(value.id)?.sha !== value.sha &&
+          (yield* Effect.orElseSucceed(Effect.timeout(hasMessage(value.sent, value.message, value.since, false), "5 seconds"), () => false)))
+        yield* note(value.id, state => deliveredFix(state, value));
+      untold.push(value);
+    }
   }
   const lastAsked = Option.match(yield* linkedEntry.get, { onNone: () => 0, onSome: ({ at }) => at });
   if (pushed.length === 0 && untold.every(({ notBefore, refused, asked }) => !asked && (notBefore > now || refused !== undefined)) && now - lastAsked < (untold.some(({ refused }) => refused !== undefined) ? ASK_LINKS_EVERY : ASK_DEVICES_EVERY)) return started;
@@ -8905,10 +8920,11 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
       yield* forget;
       continue;
     }
-    if (!message.sent?.arrived && blockedByScope(message, Option.getOrUndefined(yield* stateOf(id).get))) {
+    const current = Option.getOrUndefined(yield* stateOf(id).get);
+    if (!message.sent?.arrived && blockedByScope(message, current)) {
       if (message.progress) {
         const pending = message.verify ? scopeMessage(message, actionItems(message), message.about, message.owner) : message;
-        yield* pauseFixes(pending, "Automatic fixes paused.", false);
+        yield* pauseFixes(pending, "Automatic fixes paused.", false, atCheckpoint(pending, current));
       }
       yield* forget;
       continue;
@@ -8966,7 +8982,7 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
                 Effect.void
               : // Its model is read from the thread itself.
                 Effect.andThen(
-                  note(id, (last) => ({ ...last, author: { threadId, model: "" }, got: [...(last.got ?? []), { run: runId, threadId, keys: keysIn(message), isThere: true }] })),
+                  note(id, (last) => ({ ...deliveredFix(last, message), author: { threadId, model: "" }, got: [...(last.got ?? []), { run: runId, threadId, keys: keysIn(message), isThere: true }] })),
                   change({ sent: { threadId, arrived: true }, ...(message.allowed === undefined ? {} : { allowed: { to: threadId } }) }),
                 ),
           onFailure: (error) => {

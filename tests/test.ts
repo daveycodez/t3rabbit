@@ -1326,6 +1326,25 @@ const recoveries = [
 ];
 
 const pauseCases = [
+  test("pause: the fourth fix pushes while its turn is still running", {busy:false}, () => ({
+    review: rev2([A]), tell: () => { resolveAll(); return {reply:"F1 done: pushed",held:()=>read().busy}; },
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* on(w,wf);
+    for (let i=0;i<3;i++) { push(); yield* go(w,wf); }
+    edit(s=>{s.busy=true;}); push(); yield* tick2(w,wf); yield* until(over); yield* tick2(w,wf); yield* until(()=>said(w).length===4);
+    push(); yield* tick2(w,wf); yield* until(()=>runsOf()[4]?.status==="completed");
+    edit(s=>{s.busy=false;}); yield* go(w,wf);
+    return [...eq("no fifth turn",[said(w).length,gates().length],[4,1]),...has("checkpoint",progressNotes()[4]??"","Review round 5")];
+  })),
+  ...[false,true].map(isSecurity=>test("pause: a held review-body duplicate stays off the new review, security="+isSecurity,{},()=>({
+    review:[rev2([{...A,where:"src/gone.ts:4",isSecurity}]),rev2([{...B,isSecurity}])],
+    tell:{reply:"F1 held: Decision needed"},kept:{output:{earlier:{E1:{is:"duplicate N1",reason:"Same cause"}}}},
+  }),Effect.fn(function* (w:any,wf:any){
+    yield* pushes(w,wf); push(); yield* go(w,wf);
+    return [...has("candidate",said(w,"kept")[0]??"","Bad word"),
+      ...eq("no repost or work",[posted().length,comments().length,said(w).length,said(w,"remind").length],[1,0,1,0])];
+  }))),
+
   test("pause: a renamed private duplicate keeps its hold while an independent finding proceeds", {pr:{private:false}}, () => ({
     review:[rev2([{...A,isSecurity:true}]),rev2([{...B,isSecurity:true},{...A,isSecurity:true,where:"a.txt:3",problem:"Moved cause"}])],
     tell:[{reply:"F1 held: Scope decision"},{reply:"F1 unpushed: Checking"}],
@@ -2122,7 +2141,7 @@ const scenarios: any[] = [
   })),
   test("only once in full: a new thread pushes before T3Rabbit has looked whether it is done: the next message only names what it has", { threads: [] }, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); let back = later(61_000); yield* go(w, wf, 2); back(); back = later(12 * 60_000); yield* go(w, wf, 1); back(); const back2 = later(13 * 60_000), early = said(w).length; push(); yield* go(w, wf, 3); back2();
-    return [...eq("opened", opened().length, 1), ...has("first", opened()[0]?.text ?? "", told(0, "F1. " + TOLD_A)), ...eq("early", early, 0), ...eq("messages", said(w).length, 1), ...has("second", said(w)[0] ?? "", `${NEW}${told(1, TOLD_B)}\n\n${KNOWN}${named("Wrong value", "a.txt:1")}`)];
+    return [...has("round",progressNotes()[1] ?? "","Review round 2"), ...eq("opened", opened().length, 1), ...has("first", opened()[0]?.text ?? "", told(0, "F1. " + TOLD_A)), ...eq("early", early, 0), ...eq("messages", said(w).length, 1), ...has("second", said(w)[0] ?? "", `${NEW}${told(1, TOLD_B)}\n\n${KNOWN}${named("Wrong value", "a.txt:1")}`)];
   })),
   test("only once in full: a message is lost sight of, and isn't there once its thread has moved: it is sent again with all of it", { ...HERE, pr: {}, devices: [device("a"), device("b")] }, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: (t: any) => t.thread === "a1" ? { ending: "failed", detail: "Lost sight of it, its turn may still be running" } : { reply: "" } }), Effect.fn(function* (w: any, wf: any) {
     const all: Record<string, any[]> = { a: [thread({ threadId: "a1" })], b: [thread({ threadId: "b1", pullRequests: [] })] }, t3 = yield* tools(all); edit((s) => { s.noAnswer = true; }); yield* pushes(w, wf); edit((s) => { delete s.noAnswer; }); push(); let back = later(2 * 60_000); yield* go(w, wf, 2); back(); const [left] = stored("t3rabbit/untold");
