@@ -107,7 +107,7 @@ Reviewers run in T3 Code's "No project". If you never used that, T3Rabbit has T3
 
 Replace the `t3rabbit` folder, and leave `t3rabbit.ts` as it is. Your settings stay, and T3 Code loads the new code without a restart. A new setting has its default until you set it.
 
-Before retiring an unanswered question, the watcher saves its contents in the private notices folder. It can return a current held batch to a verified owner. Old disputes, permission requests and issue drafts stay on disk. The upgrade preserves recorded decisions and stays paused on held work. It grants no permissions and publishes nothing. T3 Code can postpone an update if an older review or message is still running on a workflow version the update does not contain. A busy computer can miss file changes. Saving the settings file again in your editor triggers another reload.
+Before retiring an unanswered question, the watcher saves its contents in the private notices folder. It can return a current held batch to a verified owner. Old disputes, permission requests and issue drafts stay on disk. The upgrade preserves recorded decisions and stays paused on held work. On a regular scan, T3Rabbit also checks earlier handoffs without waiting for another push. It ends an older local watch only when it can verify the delivered notice, original owner, unchanged head and watch, and that no automatic work remains. It grants no permissions and publishes nothing. T3 Code can postpone an update if an older review or message is still running on a workflow version the update does not contain. A busy computer can miss file changes. Saving the settings file again in your editor triggers another reload.
 
 ### Remove
 

@@ -389,6 +389,7 @@ const WatchStamp = Schema.Struct({
 });
 type WatchStamp = typeof WatchStamp.Type;
 const State = Schema.Struct({
+  watchChecked: Schema.optional(Schema.Boolean),
   stamp: Schema.optional(WatchStamp),
   ended: Schema.optional(WatchStamp),
   reviewRun: Schema.optional(Schema.String),
@@ -8454,6 +8455,7 @@ const watchAuthor = Effect.fn(function* (runId: string, item: Watched, sha: stri
     if (state.stamp) {
       if (state.stamp.threadId !== item.threadId || !sameGeneration(link, state.stamp)) return;
     } else {
+      if (state.watchChecked) return;
       const legacy = yield* pauseReceipt(item.id, state, state.author);
       if (!legacy || !(Date.parse(link.requested) <= legacy.at) || !(Date.parse(link.linkedAt) <= legacy.at)) return;
     }
@@ -8479,34 +8481,59 @@ const watchAuthor = Effect.fn(function* (runId: string, item: Watched, sha: stri
   yield* note(item.id, s => s.url !== item.url ? s : { ...s, stamp, ended: undefined });
 });
 
+// Releases before per-finding pauses have receipts and batch IDs, but no watch stamp.
+const olderPause = (s: State, pr: Pr) => parked(s) && !s.watchChecked && !s.pause && !s.stamp &&
+  !s.reviewRun && !s.history?.answered && !s.closed && s.url === pr.url && s.sha === pr.sha &&
+  s.full === pr.sha && s.reviewed?.sha === pr.sha && s.reviewed.automatic && !s.strangers &&
+  !s.status?.onlyReads && !s.status?.isOnce && !s.owed && s.unsecured === undefined &&
+  !s.next && !s.unread && !s.asks?.length && !isPending(s, pr.sha) && !s.author?.environment;
+type OldHandoff = { pr: Pr; review: string; report: string; stamp: WatchStamp };
+
 const noWatch = "No matching watch confirmed. The PR stays linked.";
 const uncertainWatch = "Watch release unconfirmed.";
 const busyWatch = "Other review work may remain. No watch change confirmed.";
 // Only terminal handoffs may end a watch. A scope run can start before its own
 // message run finishes recording the answer. Never stop work in a different run.
-const stopForPause = Effect.fn(function* (run: string, route: Route, author: Author, receipt?: string) {
+const stopForPause = Effect.fn(function* (run: string, route: Route, author: Author, receipt?: string, old?: OldHandoff) {
   if (route.careful || route.asker || author.environment) return noWatch;
   const { id, url, sha } = route;
   const state = Option.getOrUndefined(yield* stateOf(id).get);
-  const stamp = state?.stamp;
+  const stamp = old?.stamp ?? state?.stamp;
   if (!stamp || stamp.sha !== sha || stamp.threadId !== author.threadId || stamp.url !== url) return noWatch;
   const command = pauseCommand(stamp);
   const item = { id, url, threadId: author.threadId, command };
-  const workflow = receipt ? "t3rabbit-watch" : route.batch ? SCOPE_GATE : DECISION;
-  const current = Effect.gen(function* () {
+  const workflow = receipt || old ? "t3rabbit-watch" : route.batch ? SCOPE_GATE : DECISION;
+  const current = Effect.fn(function* (dispatch = false) {
     const s = Option.getOrUndefined(yield* stateOf(id).get);
-    if (!s || s.closed || s.sha !== sha || s.url !== url || s.stamp?.command !== stamp.command || s.reviewRun !== state?.reviewRun ||
+    if (!s || s.closed || s.sha !== sha || s.url !== url ||
+        (old ? !olderPause(s, old.pr) : s.stamp?.command !== stamp.command || s.reviewRun !== state?.reviewRun || !terminalPause(s)) ||
         (receipt && s.pause?.receipt !== receipt) ||
-        !sameOwner(author, s.author) || !terminalPause(s) || s.unread || s.next || s.strangers ||
+        !sameOwner(author, s.author) || s.unread || s.next || s.strangers ||
         (route.batch && !s.hold?.batches?.[route.batch]) ||
         (route.dispute && s.decisions?.[route.dispute.key]?.review !== route.dispute.review)) return false;
     const [latest] = yield* runs({ workflow: "t3rabbit", keyPrefix: id + "@", limit: 1 });
-    if (latest?.id !== s.reviewRun || latest?.key.includes(ASKED)) return false;
+    if (!latest || latest.id !== (old?.review ?? s.reviewRun) || latest.key.includes(ASKED)) return false;
     if (Option.isSome(yield* untoldOf(id).get)) return false;
     const active = yield* runs({ workflow: MESSAGE, keyPrefix: id + "@" });
-    return !active.some(r => r.endedAt === null && r.id !== route.batch && !NEWS.test(r.key) && !threadIn(r.key));
+    if (active.some(r => r.endedAt === null && (old || r.id !== route.batch) && !NEWS.test(r.key) && !threadIn(r.key))) return false;
+    if (old && dispatch) {
+      if (latest.status !== "completed" || (yield* pauseReceipt(id, s, author))?.run !== old.report) return false;
+      const comments = old.pr.posts ? yield* commentsOn(old.pr) : [];
+      if (comments.some(hasReply)) return false;
+      const keys = [...comments.filter(c => !c.resolved).map(c => c.id), ...(s.kept ?? []).map(keyFor)];
+      const held = s.hold?.sha === sha ? Object.values(s.hold.batches ?? {}).flat() : [];
+      // A resolved or partial batch is not a terminal handoff. Don't rescan its comments on every tick.
+      if (!keys.length || !keys.every(k => held.includes(k) || blockedKey(s, k))) return null;
+      if (route.dispute ? !keys.includes(route.dispute.key) : !s.hold?.batches?.[route.batch!]?.some(k => keys.includes(k))) return null;
+      return yield* withTools(async call => {
+        const { thread } = await call("t3_thread_read", { threadId: author.threadId, limit: 1, runLimit: 1 });
+        return thread?.threadId === author.threadId && !thread.readOnly && !thread.archived && !thread.movedTo &&
+          !thread.delegatedFrom && ["idle", "completed"].includes(thread.status) && !isWaiting(thread);
+      });
+    }
+    return true;
   });
-  if (!(yield* current)) return busyWatch;
+  if (!(yield* current())) return busyWatch;
   const confirmed = Effect.gen(function* () {
     const after = yield* watchLink(item, true);
     return !!after?.accepted && !!after.ended && sameGeneration(after, stamp);
@@ -8517,7 +8544,9 @@ const stopForPause = Effect.fn(function* (run: string, route: Route, author: Aut
   return yield* Effect.acquireUseRelease(
     signIn("1m", ["--scope", "orchestration:operate", "--label", "t3rabbit pause"]),
     Effect.fn(function* ({ token }) {
-      if (!sameOwner(author, yield* privateDestination(route, true)) || !(yield* current) ||
+      const ready = yield* current(true);
+      if (!ready) return ready === null ? noWatch : busyWatch;
+      if (!sameOwner(author, yield* privateDestination(route, true)) ||
           (yield* surelyOwnOrigin(run, workflow)) !== origin) return noWatch;
       const link = yield* watchLink(item);
       if (!link || !sameGeneration(link, stamp)) return noWatch;
@@ -8532,6 +8561,48 @@ const stopForPause = Effect.fn(function* (run: string, route: Route, author: Aut
     }),
     ({ sessionId }) => signOut(sessionId),
   );
+});
+
+// A previous build may finish a review after reload. Wait for the original
+// handoff to finish, even if the first scan found nothing to recover.
+const recoverPausedWatch = Effect.fn(function* (run: string, pr: Pr) {
+  const { id, url, sha } = pr;
+  const s = Option.getOrUndefined(yield* stateOf(id).get);
+  if (!s?.author || !olderPause(s, pr)) return;
+  const author = s.author;
+  const saved = yield* pauseReceipt(id, s, author);
+  if (!saved?.route || saved.route.sha !== sha) return;
+  const { batch, dispute } = saved.route;
+  const prefix = id + "@";
+  const [latest] = yield* runs({ workflow: review, keyPrefix: prefix, limit: 1 });
+  if (latest?.status !== "completed" || !latest.key.startsWith(prefix + sha + "#") || latest.key.includes(ASKED)) return;
+  if (dispute && dispute.review !== latest.id) return;
+  if (batch && batch !== latest.id && !(yield* runs({ workflow: MESSAGE, keyPrefix: prefix + latest.id + "/" }))
+    .some(r => r.id === batch && (r.status === "skipped" || r.status === "completed") && !threadIn(r.key))) return;
+  const key = prefix + (dispute ? dispute.review + "/" + dispute.key : sha + "/" + batch);
+  const [report] = yield* runs({ workflow: dispute ? DECISION : SCOPE_GATE, keyPrefix: key, limit: 1 });
+  if (report?.key !== key || report.id !== saved.run || report.status !== "completed") return;
+  const [push] = yield* rowsOf(
+    "SELECT run_id, started_at, status, json_extract(input_json,'$.author.threadId') AS owner, " +
+    "json_extract(input_json,'$.author.environment') AS device, json_extract(input_json,'$.reviewer') AS reviewer " +
+    "FROM workflow_runs WHERE workflow='t3rabbit' AND idempotency_key GLOB $head AND json_extract(input_json,'$.of')='push' " +
+    "AND json_extract(input_json,'$.url')=$url ORDER BY started_at DESC,rowid DESC LIMIT 1",
+    { head: prefix + sha + "#*", url });
+  if (push?.status !== "completed" || push.owner !== author.threadId || push.device != null || push.reviewer !== "full") return;
+  const cutoff = Math.min(Date.parse(push.started_at), saved.at);
+  const item = { id, url, threadId: author.threadId, command: "t3rabbit:watch:" + push.run_id };
+  const link = yield* watchLink(item);
+  // An explicit watch must predate the review. A later change must belong to this
+  // exact review, including its automatic transition back to checks.
+  const older = link && Date.parse(link.started) <= cutoff;
+  const restored = link?.started && !link.merged && (older || link.started === link.accepted) &&
+    link.requested === (yield* watchLink({ ...item, command: item.command + ":checks" }))?.accepted;
+  if (link?.started && Date.parse(link.linkedAt) <= cutoff && (link.ours || restored || (older && Date.parse(link.requested) <= cutoff))) {
+    const stamp = { threadId: author.threadId, url, command: item.command, sha, linkedAt: link.linkedAt, started: link.started, requested: link.requested };
+    const result = yield* stopForPause(run, saved.route, author, undefined, { pr, review: latest.id, report: saved.run, stamp });
+    if (result === busyWatch || result === uncertainWatch) return;
+  }
+  yield* note(id, last => olderPause(last, pr) ? { ...last, watchChecked: true } : last);
 });
 
 const canWatch = (pr: Pr) => pr.isPrivate || has(SETTINGS.watchPublic, pr.repo);
@@ -8783,7 +8854,11 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
       }
     }
     const isNew = isNewer || state.unread !== undefined || state.latest !== latest || owed !== undefined || isAsked;
-    if (!isNew && !run) continue;
+    if (!isNew && !run) {
+      if (isOn && opener.isUser && olderPause(state, pr) && (yield* bySettings).gets === "full")
+        yield* Effect.ignoreCause(Effect.timeout(alone(pr.id, recoverPausedWatch(runId, pr)), "15 seconds"));
+      continue;
+    }
     // Also while its review goes on, which can take days if a reviewer keeps failing.
     const set = isOn ? yield* bySettings : undefined;
     /** Whether it only gets a review as someone asked, and not by the settings. */

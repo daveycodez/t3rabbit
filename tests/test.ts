@@ -1385,6 +1385,33 @@ const pauseCases = [
       ...eq("only rearm our own",after,mode==="renewed"||mode==="manual stop"?initial:[...initial,"merged","checks"]),
       ...eq("clean",[clean.hold,clean.pause,clean.history.heads,clean.history.answered],[undefined,undefined,[],[]])];
   }))),
+  ...["merge","checks","renewed","late","dispute"].map(mode => test("pause: recover an older handoff without a push, " + mode,
+    { threads:[creator], dropReply:mode==="checks" }, () => ({
+      review: [rev2([A]),rev2([],E1("fixed"))],
+      tell: mode==="dispute" ? () => { reply(0,"The user declined"); return {reply:"F1 skipped: user decision"}; } : {reply:"F1 held: Scope decision"},
+      replies: {output:{rulings:{E1:{is:"decision",reason:"Owner decides"}}}},
+    }), Effect.fn(function* (w:any,wf:any) {
+      yield* pushes(w,wf); yield* go(w,wf);
+      // The earlier build saved the delivery receipt, without a watch stamp or a pause record.
+      sql("UPDATE workflow_store SET value_json=json_remove(value_json,'$.reviewRun','$.openKeys','$.pause','$.history.answered','$.hold.whole','$.hold.keys') WHERE key LIKE 't3rabbit/pr/%'");
+      yield* watching(mode==="checks" ? "checks" : "merged");
+      if (mode==="renewed") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].watch.requestedAt','2099-01-01T00:00:00Z')");
+      const delivery=(status:string)=>sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.status','"+status+"') WHERE key LIKE 't3rabbit/notice/%' AND json_extract(value_json,'$.route.id') IS NOT NULL");
+      const before=stored("t3rabbit/pr/")[0], reviews=runsOf().length;
+      if (mode==="late") { delivery("queued"); yield* tick2(w,wf); if (watches().length) return ["Stopped before delivery"]; delivery("delivered"); }
+      yield* go(w,wf,3);
+      const after=stored("t3rabbit/pr/")[0];
+      const result=[...eq("once",watches(),mode==="renewed"?[]:["off"]),
+        ...eq("no new work",[notices(w).length,runsOf().length],[1,reviews]),
+        ...eq("preserved",[after.history,after.hold,after.decisions,after.kept],[before.history,before.hold,before.decisions,before.kept])];
+      if (mode==="merge") {
+        edit(s=>{s.items=[{type:"user_message",runId:notices(w)[0].key,position:1,createdBy:"system",creationSource:"server"},
+          {...request,position:2,text:"resume automatic fixes"}];});
+        push(); yield* go(w,wf);
+        result.push(...eq("resume",watches(),["off","merged","checks"]));
+      }
+      return result;
+    }))),
   test("pause: legacy held causes keep an older watch through independent work, then release it", {threads:[creator]}, () => ({
     review:[rev2([A]),rev2([B],E1("still needed")),rev2([], {earlier:{E1:{is:"still needed",reason:"A"},E2:{is:"fixed",reason:"B"}}}), rev2([],E1("fixed"))],
     tell:[{reply:"F1 held: Scope decision"},{reply:"F1 unpushed: Checking"}],
