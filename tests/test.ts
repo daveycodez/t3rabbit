@@ -1329,6 +1329,39 @@ const recoveries = [
 ];
 
 const pauseCases = [
+  ...["both", "uncertain", "late"].map(mode => test("pause: resume requires every dispute notice, " + mode, {threads:[creator]}, () => ({
+    review: [rev2([A, B]), rev2([], { earlier: { E1: { is:"still needed",reason:"A" }, E2: { is:"still needed",reason:"B" } } })],
+    replies: { output: { rulings: { E1: { is:"decision", reason:"First" }, E2: { is:"decision", reason:"Second" } } } },
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); reply(0,"The user declined"); reply(1,"The user declined"); yield* go(w,wf);
+    const {pause}=stored("t3rabbit/pr/")[0], receipts=stored("t3rabbit/notice/").filter(r=>r.route?.dispute);
+    const first=receipts.find(r=>pause.receipt.startsWith(r.run)), other=receipts.find(r=>r!==first);
+    if (mode==="uncertain") sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.status','uncertain') WHERE key LIKE 't3rabbit/notice/"+other.run+"/%'");
+    edit(s=>{s.items=[first,other].map((r,i)=>({type:"user_message",runId:r.turn,position:i*2,createdBy:"system",creationSource:"server"}));
+      s.items.push({...request,text:"resume automatic fixes",position:mode==="late"?1:3});});
+    const count=fixers(w).length;
+    push(); yield* go(w,wf);
+    return [...eq("two notices",receipts.length,2),...eq("resumed",fixers(w).length-count,mode==="both"?1:0)];
+  }))),
+  ...["moved", "unchanged", "public"].map(mode => test("continuity: carried rule example, " + mode, {}, () => ({
+    review:[rev2([{...A,rule:"Tab order",example:"Keep pinned tabs visible",publicSafe:true,change:"new",impact:"limited"}]),rev2([],E1("still needed"))],
+    tell:{reply:"F1 unpushed: Checking"},
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf);
+    if(mode==="public") edit(s=>{s.prs[0].private=false;});
+    if(mode==="moved") edit(s=>{s.prs[0].threads[0].line=2;});
+    push(); yield* go(w,wf);
+    return [...eq("reviewer",said(w,"review")[1]?.includes("Keep pinned tabs visible"),mode!=="public"),
+      ...eq("author",said(w)[1]?.includes("Keep pinned tabs visible"),mode!=="public")];
+  }))),
+  test("pause: untrusted push keeps the read-only warning", {can:{mallory:"none"},reads:FOUND_A},()=>({
+    review:rev2([A]),tell:{reply:"F1 held: Scope"},
+  }),Effect.fn(function* (w:any,wf:any) {
+    const sha=yield* pushes(w,wf); yield* settled(w,wf,0,"mallory");
+    const notice=w.starts[1]?.prompt??"", manual=notices(w)[0]?.prompt??"";
+    return [...has("paused",notice,"Automatic fixes remain paused"),...has("warning",notice,"Do not run PR code"),
+      ...has("target",manual,"me/app#7 at "+sha),...has("authority",manual,"watch notifications")];
+  }),READS),
   test("continuity: carried private dispute pairs with news", {pr:{perm:"READ"},threads:[creator]},()=>({
     review:[rev2([A]),rev2([],E1("still needed")),rev2([],E1("fixed"))],
     tell:{reply:"F1 skipped: user said to stop"},replies:{output:{rulings:{E1:{is:"decision",reason:"Confirm scope"}}}},
@@ -1775,8 +1808,8 @@ const scenarios: any[] = [
       ...has("review", said(w, "review")[0], "Do not infer missing requirements or passing checks")];
   })),
   // ---- The author's PR watch
-  ...["clean", "missed push", "other PR", "no change", "stop", "relinked", "other turn", "same head", "renewed", "manual during sign-in"].map(mode =>
-    test("PR watch: restart after cleanup, " + mode, {}, () => ({ review: () => rev2([]) }), Effect.fn(function* (w:any,wf:any) {
+  ...["clean", "missed push", "untrusted", "other PR", "no change", "stop", "relinked", "other turn", "same head", "renewed", "manual during sign-in"].map(mode =>
+    test("PR watch: restart after cleanup, " + mode, {can:{mallory:"none"},reads:FOUND_A}, () => ({ review: () => rev2([]) }), Effect.fn(function* (w:any,wf:any) {
       yield* watching("merged");
       const sha = yield* pushes(w,wf);
       const [turn] = sql("SELECT * FROM workflow_steps WHERE name='tell' AND run_id IN (SELECT run_id FROM workflow_steps WHERE name='verdict delivered')");
@@ -1801,6 +1834,7 @@ const scenarios: any[] = [
         sql("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
       }
       if (mode === "same head") sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.sha','') WHERE key LIKE 't3rabbit/pr/%'");
+      else if (mode === "untrusted") yield* settled(w,wf,0,"mallory");
       else push();
       if (mode === "manual during sign-in") {
         const hold = path.join(F,"hold-sign-in"); fs.writeFileSync(hold,"");
@@ -1815,8 +1849,9 @@ const scenarios: any[] = [
       }
       yield* go(w,wf);
       return [...eq("watch",watches(), mode === "clean" || wrapped ? ["merged","checks"] : []),
-        ...eq("reviews",said(w,"review").length,wrapped ? 3 : 2)];
-    }))),
+        ...eq("reviews",said(w,"review").length, mode === "untrusted" ? 1 : wrapped ? 3 : 2),
+        ...eq("read-only",tools2().length > 0,mode === "untrusted")];
+    }),READS)),
   test("PR watch: no GitHub checks, a security review, a finding and an accepted reply", { pr: { perm: "READ" }, hold: true }, () => ({
     review: rev2([], { needsSecurityReview: true }), security: { output: { points: [B] }, held: () => read().hold }, tell: { reply: "Not needed", held: () => read().fixing }, replies: OK,
   }), Effect.fn(function* (w: any, wf: any) {
