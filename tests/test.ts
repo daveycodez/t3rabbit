@@ -1329,11 +1329,17 @@ const recoveries = [
 ];
 
 const pauseCases = [
-  ...["both", "uncertain", "late"].map(mode => test("pause: resume requires every dispute notice, " + mode, {threads:[creator]}, () => ({
+  ...["both", "uncertain", "late", "superseded hold"].map(mode => test("pause: resume requires every dispute notice, " + mode, {threads:[creator]}, () => ({
+    ...(mode==="superseded hold" ? {tell:[{reply:"F1 held: Scope\nF2 unpushed: Checking"},FIXES]} : {}),
     review: [rev2([A, B]), ...Array(2).fill(rev2([], { earlier: { E1: { is:"still needed",reason:"A" }, E2: { is:"still needed",reason:"B" } } }))],
     replies: { output: { rulings: { E1: { is:"decision", reason:"First" }, E2: { is:"decision", reason:"Second" } } } },
   }), Effect.fn(function* (w:any,wf:any) {
-    yield* pushes(w,wf); reply(0,"The user declined"); reply(1,"The user declined"); yield* go(w,wf);
+    yield* pushes(w,wf);
+    if(mode==="superseded hold") {
+      if(!stored("t3rabbit/pr/")[0].hold) return ["Missing hold before dispute"];
+      sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.status','superseded') WHERE key LIKE 't3rabbit/notice/%' AND json_extract(value_json,'$.route.batch') IS NOT NULL");
+    }
+    reply(0,"The user declined"); reply(1,"The user declined"); yield* go(w,wf);
     const {pause}=stored("t3rabbit/pr/")[0], receipts=stored("t3rabbit/notice/").filter(r=>r.route?.dispute);
     const first=receipts.find(r=>pause.receipt.startsWith(r.run)), other=receipts.find(r=>r!==first);
     if (mode==="uncertain") sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.status','uncertain') WHERE key LIKE 't3rabbit/notice/"+other.run+"/%'");
@@ -1341,7 +1347,7 @@ const pauseCases = [
       s.items.push({...request,text:"resume automatic fixes",position:mode==="late"?1:3});});
     const count=fixers(w).length;
     push(); yield* go(w,wf);
-    const checks=[...eq("two notices",receipts.length,2),...eq("resumed",fixers(w).length-count,mode==="both"?1:0)];
+    const checks=[...eq("two notices",receipts.length,2),...eq("resumed",fixers(w).length-count,mode==="both"||mode==="superseded hold"?1:0)];
     const sent=stored("t3rabbit/notice/").filter(r=>r.route?.dispute);
     checks.push(...eq("retry only missing",sent.length,mode==="uncertain"?3:2));
     if(mode==="uncertain") {

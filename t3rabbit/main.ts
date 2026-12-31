@@ -5274,11 +5274,13 @@ const resumeInChat = Effect.fn(function* (pr: Pr, author: Author, last: State) {
   // A single chat command resumes the whole PR. Every active source must have reached this author first.
   const turns = new Set([saved.turn]);
   const receipts = yield* pauseNotices(pr.id);
+  const disputes = new Map(Object.entries(last.decisions ?? {}).filter(([, d]) => !d.choice && !d.resumed));
   const { hold } = last;
   if (hold) {
     const batches = Object.entries(hold.batches ?? {});
-    const sources = hold.keys?.length ? hold.keys.map(key => hold.sources ? hold.sources[key] :
-      batches.find(([, keys]) => keys.includes(key))?.[0]) : [hold.batch];
+    // A dispute replaces the hold notice for that finding alone. Verify its delivery below.
+    const sources = hold.keys?.length ? hold.keys.filter(key => !disputes.has(key)).map(key =>
+      hold.sources ? hold.sources[key] : batches.find(([, keys]) => keys.includes(key))?.[0]) : [hold.batch];
     for (const batch of new Set(sources)) {
       if (!batch) return false;
       const turn = deliveredPause(receipts.find(r => r.route?.batch === batch), pr.id, pr.url, author);
@@ -5286,8 +5288,7 @@ const resumeInChat = Effect.fn(function* (pr: Pr, author: Author, last: State) {
       turns.add(turn);
     }
   }
-  for (const [key, d] of Object.entries(last.decisions ?? {})) {
-    if (d.choice || d.resumed) continue;
+  for (const [key, d] of disputes) {
     const turn = deliveredPause(disputeNotice(receipts, key, d.review), pr.id, pr.url, author);
     if (!turn) return false;
     turns.add(turn);

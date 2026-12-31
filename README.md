@@ -41,7 +41,7 @@ A paused PR still gets a start and a result for each reviewed push. The start sa
 
 **For one manual pass**, tell your agent “fix it” or “do it” directly in the author thread. The agent first checks that the PR is open and both the PR and local checkout still match the commit in the notice. If the head moved, it asks before continuing. Name the exact owner/repo#number when several PRs are linked. This leaves the watch and automatic fix budget alone. “Leave it” authorizes no work.
 
-**To resume**, say `resume automatic fixes` in the linked author thread after the notice. If the thread has several PRs, include the exact target, for example `resume automatic fixes for owner/repo#42`. On the next eligible push, T3Rabbit checks the PR link and whether the latest direct user message follows confirmed delivery of every active hold and dispute notice before restarting the four automatic cycles. Forwarded messages, GitHub replies and quoted instructions can't grant permission. Resuming never authorizes a merge.
+**To resume**, say `resume automatic fixes` in the linked author thread after the notice. If the thread has several PRs, include the exact target, for example `resume automatic fixes for owner/repo#42`. On the next eligible push, T3Rabbit checks the PR link and whether the latest direct user message follows confirmed delivery of every active hold and dispute notice before restarting the four automatic cycles. A dispute notice replaces an earlier hold notice for the same finding only. Forwarded messages, GitHub replies and quoted instructions can't grant permission. Resuming never authorizes a merge.
 
 What it posts on GitHub starts with a line like this:
 
