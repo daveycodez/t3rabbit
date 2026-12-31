@@ -1331,6 +1331,53 @@ const recoveries = [
 ];
 
 const pauseCases = [
+  ...["checks","merge","renew","unwatch","relink","cancel","retry","superseded"].map(mode =>
+    test("pause: temporary review watch, " + mode, {threads:[creator],busy:true},()=>({
+      review:[rev2([A]),()=>({...rev2([],E1("still needed")),held:()=>read().busy}),rev2([],E1("still needed"))],
+      tell:{reply:"F1 held: Scope decision"},
+    }),Effect.fn(function* (w:any,wf:any){
+      yield* watching("merged");yield* pushes(w,wf);
+      const replace=(expr:string)=>sql("UPDATE orchestration_v2_projection_threads SET payload_json="+expr);
+      if(mode==="checks" || mode==="merge") replace("json_remove(json_set(payload_json,'$.pullRequests[0].watch',json('"+
+        JSON.stringify({...newWatch(ago(0)),until:mode==="merge"?"merged":undefined})+"')),'$.pullRequests[0].endedWatch')");
+      push();yield* tick2(w,wf);yield* until(()=>said(w,"review").length===2);
+      const during=currentWatch()?.until;
+      if(mode==="renew") replace("json_set(payload_json,'$.pullRequests[0].watch.requestedAt','2099-01-01T00:00:00Z')");
+      if(mode==="relink") replace("json_set(payload_json,'$.pullRequests[0].linkedAt','2099-01-01T00:00:00Z')");
+      if(mode==="unwatch") replace("json_remove(json_set(payload_json,'$.pullRequests[0].endedWatch',json_extract(payload_json,'$.pullRequests[0].watch')),'$.pullRequests[0].watch')");
+      if(mode==="cancel") yield* wf.cancel(runsOf()[1].id);
+      if(mode==="retry") edit(s=>{s.refuseWatch=true;});
+      if(mode==="superseded") {push();yield* tick2(w,wf);}
+      edit(s=>{s.busy=false;});yield* until(over);
+      if(mode==="retry") {yield* tick2(w,wf);edit(s=>{s.refuseWatch=false;s.dropReply=true;});}
+      if(mode==="unwatch") push();
+      yield* go(w,wf,6);
+      const expected=mode==="merge"?["off"]:["unwatch","renew","relink"].includes(mode)?["off","merged"]:["off","merged",mode==="checks"?"checks":"off"];
+      return [...eq("active",during,"merged"),...eq("commands",watches(),expected),
+        ...eq("no stranded entry",stored("t3rabbit/watch/"),[]),...eq("no new fix",fixers(w).length,1)];
+    }))),
+  test("pause: temporary visibility after four cycles, through a specialist and clean handback", {threads:[creator],busy:true},()=>({
+    review:[...Array(5).fill(rev2([A])),rev2([],{...E1("still needed"),needsSecurityReview:true}),
+      rev2([B],E1("still needed")),rev2([])],
+    security:{ output:{points:[]}, held:()=>read().busy }, tell:FIXES,
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* watching("merged");yield* on(w,wf);
+    for(let i=0;i<5;i++) {push();yield* go(w,wf);}
+    const pause=stored("t3rabbit/pr/")[0], initial=watches();
+    edit(s=>{s.items=[{...request,text:"fix it"}];});
+    push();yield* tick2(w,wf);yield* until(()=>said(w,"security").length>0);
+    yield* tick2(w,wf); const during=currentWatch()?.until;
+    edit(s=>{s.busy=false;});yield* until(over);yield* go(w,wf);
+    const unchanged=stored("t3rabbit/pr/")[0];
+    push();yield* go(w,wf);
+    const changed=stored("t3rabbit/pr/")[0];
+    resolveAll();push();yield* go(w,wf);
+    return [...eq("handoff",initial,["off"]),...eq("during specialist",during,"merged"),
+      ...eq("unchanged",unchanged.pause?.receipt,pause.pause?.receipt),
+      ...eq("paused",[changed.hold?.keys.length,changed.history.answered.length,fixers(w).length],[2,4,4]),
+      ...eq("watch cycles",watches(),["off","merged","off","merged","off","merged","checks"]),
+      ...eq("clean",!!stored("t3rabbit/pr/")[0].hold,false)];
+  }),both(listed('"astra"'),secures('"neon"'))),
   ...["both", "uncertain", "late", "superseded hold"].map(mode => test("pause: resume requires every dispute notice, " + mode, {threads:[creator]}, () => ({
     ...(mode==="superseded hold" ? {tell:[{reply:"F1 held: Scope\nF2 unpushed: Checking"},FIXES]} : {}),
     review: [rev2([A, B]), ...Array(2).fill(rev2([], { earlier: { E1: { is:"still needed",reason:"A" }, E2: { is:"still needed",reason:"B" } } }))],
@@ -1404,7 +1451,7 @@ const pauseCases = [
     const messages=notices(w).map(t=>t.prompt), state=stored("t3rabbit/pr/")[0];
     const subject=(sha:string)=>"[PR #7]("+url+") at ["+sha.slice(0,7)+"]("+url+"/commits/"+sha+")";
     return [...eq("starts",w.starts.slice(1).map(t=>t.prompt),heads.map(h=>"> 🐰 **T3Rabbit** has started reviewing "+subject(h)+". Automatic fixes remain paused.")),
-      ...has("one pass",messages[0],"one manual pass only"),...eq("news only",[watches(),fixers(w).length,messages.length],[["off"],1,4]),
+      ...has("one pass",messages[0],"one manual pass only"),...eq("one watch per review",[watches(),fixers(w).length,messages.length],[["off","merged","off","merged","off","merged","checks"],1,4]),
       ...heads.slice(0,2).flatMap((h,i)=>has("paired",messages[i+1]??"","🐰 **T3Rabbit** finished reviewing "+subject(h)+". No new findings. One remains open. Automatic fixes remain paused.")),
       ...eq("no repeated rationale",/Product choice|Review round|PR watch|insertions|checkpoint/.test(messages.slice(1).join("")),false),
       ...has("clean",messages[3]??"","1 resolved. No findings remain open."),
@@ -1537,7 +1584,7 @@ const pauseCases = [
       ...eq("confirmed outcome only",first?.prompt.includes("PR watch ended"),mode!=="renewed"),
       ...eq("no diagnostics",/No matching watch|release unconfirmed/.test(first?.prompt??""),false),
       ...eq("paired news, no duplicate work",carried,[1,2,2,1]),...eq("resumed one fix cycle",fixers(w).length,2),
-      ...eq("only rearm our own",after,mode==="renewed"||mode==="manual stop"?initial:[...initial,"merged","checks"]),
+      ...eq("only rearm our own",after,mode==="renewed"||mode==="manual stop"?initial:[...initial,"merged","off","merged","checks"]),
       ...eq("clean",[clean.hold,clean.pause,clean.history.heads,clean.history.answered],[undefined,undefined,[],[]])];
   }))),
   ...["merge","checks","renewed","late","dispute"].map(mode => test("pause: recover an older handoff without a push, " + mode,
@@ -1584,7 +1631,7 @@ const pauseCases = [
     const parked=stored("t3rabbit/pr/")[0];
     push(); yield* go(w,wf);
     return [...eq("no stop during independent work",active,[]), ...has("second",said(w)[1]??"","Bad word"),
-      ...eq("imported once",count,2), ...eq("all remaining held",[parked.hold?.keys.length,watches()],[1,["off"]]),
+      ...eq("imported once",count,2), ...eq("all remaining held",[parked.hold?.keys.length,watches()],[1,["off","merged","checks"]]),
       ...eq("reset",!!stored("t3rabbit/pr/")[0].hold,false)];
   })),
   test("pause: explicit batch hold protects unrelated items until fully reviewed", {}, () => ({
@@ -1617,7 +1664,7 @@ const pauseCases = [
       s.items.push({...request,text:"resume automatic fixes",position:1});});
     push(); yield* go(w,wf);
     const state=stored("t3rabbit/pr/")[0];
-    return [...has("new evidence",current?.prompt??"","Build unavailable"),...eq("no extra release",watches(),["off"]),
+    return [...has("new evidence",current?.prompt??"","Build unavailable"),...eq("release on changed and incomplete",watches(),["off","merged","off","merged","off"]),
       ...eq("still paused",[!!state.hold,state.history.answered.length,state.unsecured,fixers(w).length],[true,1,"required",1])];
   }), both(listed('"astra"'),secures('"neon"'))),
   test("pause: missing review journal cannot grant another cycle on upgrade", {}, () => ({
