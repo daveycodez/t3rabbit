@@ -699,7 +699,7 @@ const FOREIGN = { ...THEIRS, pr: { by: "octocat", perm: "READ", private: false }
 /** Give the test engine the tables the app uses for a PR watch, as T3 Code makes them. */
 const watching = Effect.fn(function* (mode?: "checks" | "merged", creators?: any[]) {
   const empty = new DatabaseSync(yield* Effect.promise(emptyDatabase), { readOnly: true }), db = new DatabaseSync(process.env.STEPS_DB!);
-  for (const { sql } of empty.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_threads','orchestration_command_receipts','orchestration_v2_projection_turn_items')").all()) db.exec(String(sql));
+  for (const { sql } of empty.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_threads','orchestration_command_receipts','orchestration_v2_projection_turn_items','orchestration_v2_projection_messages')").all()) db.exec(String(sql));
   const link = { host: "github.com", repository: "me/app", number: 7, url, linkedAt: ago(2), source: "created", snapshot: null, stack: null };
   if (creators) creators.forEach((t, i) => putThread(db, t.threadId, i, { pullRequests: t.pullRequests.map((pr:any) => ({ ...link, ...pr })) }));
   else putThread(db, "T-author", 1, { pullRequests: [{ ...link, ...(mode && { watch: { ...newWatch(ago(1)), ...(mode === "merged" && { until: mode }) } }) }] });
@@ -1330,7 +1330,152 @@ const recoveries = [
     }),both(READS,quickSecurity,listed('"opus"'),secures('"opus"'))),
 ];
 
+// Populate the local projection independently of what the thread tools report.
+const conversation = (items: any[], intent = "resume", evidence = ["H1"], targets = ["P1"]) => {
+  const db = new DatabaseSync(process.env.STEPS_DB!);
+  db.exec("DELETE FROM orchestration_v2_projection_messages");
+  for (const [i, item] of items.entries()) {
+    const date = new Date(Date.now() - 1000 + (item.position ?? i)).toISOString(), id = "msg" + i;
+    const role = item.role ?? "user", turn = item.runId ?? "run" + i;
+    put(db, "orchestration_v2_projection_messages", { thread_id: "T-author", message_id: id, run_id: turn,
+      role, streaming: 0, created_at: date, updated_at: date, payload_json: JSON.stringify({
+        id, threadId: "T-author", runId: turn, role, createdBy: "user", creationSource: "web", text: "", attachments: [],
+        ...item, ...(item.runId ? { createdBy: "system", creationSource: "server" } : {}) }) });
+  }
+  db.close();
+  edit(s => { s.interpretation = { intent, targets, evidence }; });
+};
+const interpreted = () => fs.existsSync(path.join(F, "intent.log")) ?
+  fs.readFileSync(path.join(F, "intent.log"), "utf8").trim().split("\n").map(s => JSON.parse(s)) : [];
+
 const pauseCases = [
+
+
+  (() => { let agent: any; return { name: "resume intent: restart after classification consumes permission once",
+      agent: (t: any) => (agent ??= by({ review: rev2([A]), tell: [{ reply: "F1 held: Scope" }, FIXES] }))(t),
+      check: (w: any) => Effect.gen(function* () {
+        agent = undefined; reset({ threads: [creator] });
+        yield* w.server(Effect.fn(function* (wf: any) {
+          yield* watching("merged"); yield* pushes(w, wf);
+          conversation([{ runId: notices(w)[0].key }, { text: "Keep the automatic corrections coming" }]);
+          yield* tick2(w, wf); yield* until(over);
+          return [];
+        }));
+        return yield* w.server(Effect.fn(function* (wf: any) {
+          yield* go(w, wf, 6);
+          return [...eq("one decision", interpreted().length, 1), ...eq("one fix after pause", fixers(w).length, 2),
+          ...eq("one review", runsOf().length, 1), ...eq("handback", watches(), ["off", "merged", "checks"])];
+        }));
+      }) }; })(),
+  test("resume intent: preserve the first budget notice across changed results", { threads: [creator] }, () => ({
+    review: [...Array(5).fill(rev2([A])), rev2([B], E1("still needed"))], tell: FIXES,
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching("merged"); yield* on(w, wf);
+    for (let i = 0; i < 5; i++) { push(); yield* go(w, wf); }
+    const first = notices(w)[0].key, sha = push(); yield* go(w, wf);
+    conversation([{ runId: first }, { text: "Please turn automatic fixing back on" }, { runId: notices(w)[1].key }, { text: "What is the release date?" }]);
+    yield* go(w, wf, 6);
+    const s = stored("t3rabbit/pr/")[0];
+    return [...eq("exactly one pass", [fixers(w).length, runsOf().length], [5, 6]),
+    ...eq("budget", [s.history.answered, s.history.heads, s.hold], [[sha], [sha], undefined]),
+    ...eq("watch", watches(), ["off", "merged", "off", "merged", "checks"])];
+  })),
+  test("resume intent: an older grant cannot release a new dispute", { threads: [creator] }, () => ({
+    review: rev2([A]), tell: [{ reply: "F1 held: Scope" }, FIXES], replies: { output: { rulings: { E1: { is: "decision", reason: "Please decide" } } } },
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching("merged"); yield* pushes(w, wf); reply(0, "User disagreed"); yield* go(w, wf);
+    const messages = [{ runId: notices(w)[0].key }, { text: "Resume ongoing work" }, { runId: notices(w)[1].key }];
+    conversation(messages); yield* go(w, wf);
+    const before = fixers(w).length;
+    conversation([...messages, { text: "Now resume for this dispute too" }], "resume", ["H2"]); yield* go(w, wf);
+    return eq("fresh evidence", [before, fixers(w).length], [1, 2]);
+  })),
+  test("resume intent: retract queued work before delivery", { threads: [creator], busy: true }, () => ({
+    review: rev2([A]), tell: [{ reply: "F1 held: Scope" }, { reply: "F1 done: delivered", held: () => read().busy }],
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* watching("merged"); yield* pushes(w, wf);
+    const initial = [{ runId: notices(w)[0].key }, { text: "Restart automatic fixes" }];
+    conversation(initial); yield* tick2(w, wf); yield* until(over); yield* tick2(w, wf);
+    yield* until(() => fixers(w).length === 2);
+    const key = said2(w, "tell").at(-1).key;
+    edit(s => { s.queue = { "T-author": [[key, "queued"]] }; });
+    conversation([...initial, { text: "Actually stop." }], "stay_paused", ["H2"]);
+    yield* tick2(w, wf); edit(s => { s.busy = false; }); yield* go(w, wf);
+    return [...eq("cancelled", read().withdrawn, [key]), ...eq("still paused", !!stored("t3rabbit/pr/")[0].hold, true)];
+  })),
+
+  ...["multiline", "one pass", "retract", "quoted", "ambiguous", "wrong PR", "unknown target", "bad evidence", "no evidence", "scheduled", "scheduled context", "forwarded", "inherited", "truncated", "relinked", "different account", "unsafe", "disabled", "disabled before dispatch", "other provider", "outage", "fallback", "revoked", "launch"].map(mode =>
+    test("resume intent: " + mode, { threads: [creator] }, () => ({
+      review: rev2([A]), tell: [{ reply: "F1 held: Check scope" }, FIXES],
+    }), Effect.fn(function* (w: any, wf: any) {
+      yield* watching("merged"); const sha = yield* pushes(w, wf);
+      const turn = notices(w)[0].key;
+      const human: any = { text: "Go ahead\nand continue fixing automatically. SyntheticCanary" };
+      if (mode === "scheduled") human.scheduledTaskId = "task";
+      if (mode === "forwarded") human.senderThreadId = "sender";
+      if (mode === "inherited") human.inherited = true;
+      if (mode === "truncated") human.textTruncated = true;
+      const items: any[] = [{ runId: turn }, { role: "assistant", text: "Resume automatic fixes?", createdBy: "agent", creationSource: "server" }, human];
+      if (mode === "scheduled context") {
+        items[1].text = "Scheduled context must stay out";
+        items.splice(1, 0, { text: "Scheduled task", scheduledTaskId: "task" });
+        items[2].runId = "run1";
+        human.text = "Yes";
+      }
+      if (mode === "one pass") { items[1].text = "Fix the counter?"; human.text = "Yes, please."; }
+      if (mode === "retract") items.push({ text: "Actually, hold off." });
+      if (mode === "quoted") human.text = 'The help says "start automatic fixes". What does that mean?';
+      if (mode === "multiline") items.push({ text: "Where is the menu?" });
+      if (["ambiguous", "wrong PR"].includes(mode)) sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_insert(payload_json,'$.pullRequests[#]',json_set(json_extract(payload_json,'$.pullRequests[0]'),'$.number',8,'$.url','" + url8 + "'))");
+      if (mode === "other provider") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.providerInstanceId','claudeAgent')");
+      if (mode === "relinked") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].linkedAt','2099-01-01T00:00:00Z')");
+      edit(s => {
+        if (mode === "different account") s.account = "other";
+        if (mode === "disabled") s.offIn = { p1: ["codex"] };
+        if (mode === "outage") s.intentDown = true;
+        if (mode === "unsafe") s.unsafe = true;
+        if (mode === "fallback") s.unavailable = "gpt-6.3-astra";
+        if (mode === "revoked") s.delayIntent = true;
+      });
+      conversation(items, mode === "one pass" ? "one_pass" : mode === "retract" ? "stay_paused" : mode === "quoted" ? "unrelated" : mode === "ambiguous" || mode === "scheduled context" ? "unclear" : "resume",
+        mode === "bad evidence" ? ["H9"] : mode === "no evidence" ? [] : ["H1"], mode === "wrong PR" ? ["P2"] : mode === "unknown target" ? ["P3"] : ["P1"]);
+      if (mode === "disabled before dispatch") {
+        yield* tick2(w, wf); yield* until(over);
+        edit(s => { s.offIn = { p1: ["codex"] }; });
+      }
+      if (mode === "revoked") {
+        yield* tick2(w, wf); yield* until(() => interpreted().length === 1);
+        conversation([...items, { text: "Cancel that request." }], "stay_paused", ["H2"]);
+        edit(s => { s.delayIntent = false; }); yield* until(over);
+      }
+      if (mode === "launch") {
+        yield* tick2(w, wf); yield* until(over); edit(s => { s.noAnswer = true; });
+        yield* tick2(w, wf); yield* until(over); edit(s => { s.noAnswer = false; });
+        const retry = later(6 * 60_000); yield* go(w, wf); retry();
+      }
+      yield* go(w, wf);
+      const checks: string[] = [];
+      if (mode === "outage") {
+        checks.push(...eq("failed closed", fixers(w).length, 1), ...eq("offline", interpreted().length, 0));
+        edit(s => { s.intentDown = false; }); const retry = later(3 * 60_000); yield* go(w, wf); retry();
+      }
+      const resumed = ["multiline", "outage", "fallback", "launch"].includes(mode);
+      const state = stored("t3rabbit/pr/")[0];
+      const seen = interpreted();
+      if (["scheduled", "forwarded", "inherited", "truncated", "relinked", "different account", "unsafe", "disabled", "other provider"].includes(mode))
+        checks.push(...eq("never sent", seen, []));
+      if (mode === "scheduled context") checks.push(...eq("direct only", seen[0]?.messages, [{ id: "H1", human: "Yes" }]));
+      if (mode === "multiline") checks.push(...eq("exchange", seen[0]?.messages, [{ id: "H1", human: human.text, context: items[1].text }, { id: "H2", human: items[3].text }]),
+        ...eq("one inference", seen.length, 1));
+      if (mode === "ambiguous" || mode === "outage") checks.push(...has("feedback", notices(w)[1]?.prompt ?? "", "remain paused"));
+      if (mode === "disabled before dispatch") checks.push(...eq("already interpreted", seen.length, 1));
+      if (mode === "revoked") checks.push(...eq("reread", seen.length, 2));
+      const persisted = JSON.stringify(["workflow_runs", "workflow_steps", "workflow_store"].map(table => sql("SELECT * FROM " + table)));
+      return [...checks, ...eq("no transcript", /SyntheticCanary/.test(persisted + hub() + JSON.stringify(w.turns)), false),
+      ...eq("no duplicate", [said(w, "review").length, fixers(w).length, !!state.hold], [1, resumed ? 2 : 1, !resumed]),
+      ...eq("same head", state.sha, sha), ...eq("no prompt", questions(), [])];
+    }), listed('"astra","sol"'))),
+
   ...["checks","renewed"].map(mode=>test("pause: final handoff after checks promotion, "+mode, {threads:[creator]},()=>({
     review:[rev2([A,B]),rev2([],{earlier:{E1:{is:"still needed",reason:"A"},E2:{is:"fixed",reason:"B"}}})],
     tell:{reply:"F1 held: Scope decision\nF2 unpushed: Checking"},
@@ -1398,7 +1543,7 @@ const pauseCases = [
     review: [rev2([A, B]), ...Array(2).fill(rev2([], { earlier: { E1: { is:"still needed",reason:"A" }, E2: { is:"still needed",reason:"B" } } }))],
     replies: { output: { rulings: { E1: { is:"decision", reason:"First" }, E2: { is:"decision", reason:"Second" } } } },
   }), Effect.fn(function* (w:any,wf:any) {
-    yield* pushes(w,wf);
+    yield* watching("merged"); yield* pushes(w,wf);
     if(mode==="superseded hold") {
       if(!stored("t3rabbit/pr/")[0].hold) return ["Missing hold before dispute"];
       sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.status','superseded') WHERE key LIKE 't3rabbit/notice/%' AND json_extract(value_json,'$.route.batch') IS NOT NULL");
@@ -1407,8 +1552,9 @@ const pauseCases = [
     const {pause}=stored("t3rabbit/pr/")[0], receipts=stored("t3rabbit/notice/").filter(r=>r.route?.dispute);
     const first=receipts.find(r=>pause.receipt.startsWith(r.run)), other=receipts.find(r=>r!==first);
     if (mode==="uncertain") sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.status','uncertain') WHERE key LIKE 't3rabbit/notice/"+other.run+"/%'");
-    edit(s=>{s.items=[first,other].map((r,i)=>({type:"user_message",runId:r.turn,position:i*2,createdBy:"system",creationSource:"server"}));
-      s.items.push({...request,text:"resume automatic fixes",position:mode==="late"?1:3});});
+    const messages=[{runId:first.turn,position:0},{runId:other.turn,position:2},
+      {text:"Please keep going automatically",position:mode==="late"?1:3}];
+    conversation(messages);
     const count=fixers(w).length;
     push(); yield* go(w,wf);
     const checks=[...eq("two notices",receipts.length,2),...eq("resumed",fixers(w).length-count,mode==="both"||mode==="superseded hold"?1:0)];
@@ -1416,8 +1562,7 @@ const pauseCases = [
     checks.push(...eq("retry only missing",sent.length,mode==="uncertain"?3:2));
     if(mode==="uncertain") {
       const retry=sent.find(r=>r.run!==first.run && r.run!==other.run);
-      edit(s=>s.items.push({type:"user_message",runId:retry?.turn,position:4,createdBy:"system",creationSource:"server"},
-        {...request,text:"resume automatic fixes",position:5}));
+      conversation([...messages,{runId:retry?.turn,position:4},{text:"Continue fixing automatically.",position:5}],"resume",["H2"]);
       push(); yield* go(w,wf);
       checks.push(...eq("resumed after redelivery",fixers(w).length-count,1));
     }
@@ -1460,13 +1605,13 @@ const pauseCases = [
     yield* watching("merged"); yield* pushes(w,wf);
     const original=stored("t3rabbit/pr/")[0].pause.receipt, prompts=notices(w), heads:string[]=[], receipts:string[]=[];
     for(const text of ["fix it","do it","leave it"]) {
-      edit(s=>{s.items=[{type:"user_message",runId:prompts[0].key,position:1,createdBy:"system",creationSource:"server"},{...request,position:2,text}];});
+      conversation([{runId:prompts[0].key},{text}], "one_pass",["H1"]);
       heads.push(push()); yield* go(w,wf); receipts.push(stored("t3rabbit/pr/")[0].pause?.receipt);
     }
     const messages=notices(w).map(t=>t.prompt), state=stored("t3rabbit/pr/")[0];
     const subject=(sha:string)=>"[PR #7]("+url+") at ["+sha.slice(0,7)+"]("+url+"/commits/"+sha+")";
     return [...eq("starts",w.starts.slice(1).map(t=>t.prompt),heads.map(h=>"> 🐰 **T3Rabbit** has started reviewing "+subject(h)+". Automatic fixes remain paused.")),
-      ...has("one pass",messages[0],"one manual pass only"),...eq("one watch per review",[watches(),fixers(w).length,messages.length],[["off","merged","off","merged","off","merged","checks"],1,4]),
+      ...has("one pass",messages[0],"one manual pass"),...eq("one watch per review",[watches(),fixers(w).length,messages.length],[["off","merged","off","merged","off","merged","checks"],1,4]),
       ...heads.slice(0,2).flatMap((h,i)=>has("paired",messages[i+1]??"","🐰 **T3Rabbit** finished reviewing "+subject(h)+". No new findings. One remains open. Automatic fixes remain paused.")),
       ...eq("no repeated rationale",/Product choice|Review round|PR watch|insertions|checkpoint/.test(messages.slice(1).join("")),false),
       ...has("clean",messages[3]??"","1 resolved. No findings remain open."),
@@ -1569,7 +1714,7 @@ const pauseCases = [
     threads:[mode === "multi" ? {...creator, pullRequests:[...creator.pullRequests,{url:url8,source:"manual",state:"open"}]} : creator],
     dropReply: mode === "lost",
   }, () => ({
-    review:[rev2([A]),rev2([],E1("still needed")),rev2([],E1("still needed")),rev2([],E1("fixed"))],
+    review:[rev2([A]),rev2([],E1("still needed")),rev2([],E1("fixed"))],
     tell:[() => {
       if (mode==="renewed") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].watch.requestedAt','2099-01-01T00:00:00Z')");
       return {reply:"F1 held: Decide whether to extend the interface"};
@@ -1589,7 +1734,8 @@ const pauseCases = [
     sibling("other");
     const report={type:"user_message",runId:first?.key,position:2,createdBy:"system",creationSource:"server"};
     if (mode==="manual stop") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].endedWatch.stoppedAt','2026-01-01T00:00:00Z')");
-    edit(s=>{s.items=[report,{...request,position:3,text:"resume automatic fixes", ...(mode==="multi"?{}:{createdBy:"agent",creationSource:"mcp"})}];});
+    if(mode==="multi") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_insert(payload_json,'$.pullRequests[#]',json_set(json_extract(payload_json,'$.pullRequests[0]'),'$.number',8,'$.url','"+url8+"'))");
+    conversation([report,{text:"Continue",position:3,...(mode==="multi"?{}:{createdBy:"agent",creationSource:"mcp"})}],"unrelated",[],[]);
     push(); yield* go(w,wf);
     const carried=[said(w).length,w.starts.length,notices(w).length,stored("t3rabbit/pr/")[0].history.answered.length];
     if(mode==="merged") {
@@ -1598,8 +1744,8 @@ const pauseCases = [
       report.runId=retry.turn;
     }
     sibling("another");
-    edit(s=>{s.items=[report,{...request,position:4,text:mode==="multi"?"resume automatic fixes for me/app#7":"unpause it and fix all the findings"}];});
-    push(); yield* go(w,wf);
+    conversation([...(mode==="merged"?[{runId:first.key,position:1}]:[]),report,{position:4,text:mode==="multi"?"Keep automatic fixes going for me/app#7":"please lift this pause",creationSource:"mobile"}]);
+    yield* go(w,wf);
     const after=watches();
     push(); yield* go(w,wf);
     const clean=stored("t3rabbit/pr/")[0];
@@ -1614,7 +1760,7 @@ const pauseCases = [
   ...["merge","checks","renewed","late","dispute"].map(mode => test("pause: recover an older handoff without a push, " + mode,
     { threads:[creator], dropReply:mode==="checks" }, () => ({
       review: [rev2([A]),rev2([],E1("fixed"))],
-      tell: mode==="dispute" ? () => { reply(0,"The user declined"); return {reply:"F1 skipped: user decision"}; } : {reply:"F1 held: Scope decision"},
+      tell: mode==="dispute" ? () => { reply(0,"The user declined"); return {reply:"F1 skipped: user decision"}; } : [{reply:"F1 held: Scope decision"},FIXES],
       replies: {output:{rulings:{E1:{is:"decision",reason:"Owner decides"}}}},
     }), Effect.fn(function* (w:any,wf:any) {
       yield* pushes(w,wf); yield* go(w,wf);
@@ -1631,9 +1777,8 @@ const pauseCases = [
         ...eq("no new work",[notices(w).length,runsOf().length],[1,reviews]),
         ...eq("preserved",[after.history,after.hold,after.decisions,after.kept],[before.history,before.hold,before.decisions,before.kept])];
       if (mode==="merge") {
-        edit(s=>{s.items=[{type:"user_message",runId:notices(w)[0].key,position:1,createdBy:"system",creationSource:"server"},
-          {...request,position:2,text:"resume automatic fixes"}];});
-        push(); yield* go(w,wf);
+        conversation([{runId:notices(w)[0].key},{text:"carry on automatically"}]);
+        yield* go(w,wf);
         result.push(...eq("resume",watches(),["off","merged","checks"]));
       }
       return result;
@@ -1684,8 +1829,7 @@ const pauseCases = [
     yield* watching("merged"); yield* pushes(w,wf);
     push(); yield* go(w,wf);
     const earlier=notices(w)[0],current=notices(w)[1];
-    edit(s=>{s.items=[earlier,current].map((r,i)=>({type:"user_message",runId:r?.key,position:i*2,createdBy:"system",creationSource:"server"}));
-      s.items.push({...request,text:"resume automatic fixes",position:1});});
+    conversation([{runId:earlier.key,position:0},{runId:current.key,position:2},{text:"Go on automatically",position:1}]);
     push(); yield* go(w,wf);
     const state=stored("t3rabbit/pr/")[0];
     return [...has("new evidence",current?.prompt??"","Build unavailable"),...eq("release on changed and incomplete",watches(),["off","merged","off","merged","off"]),
@@ -1698,20 +1842,6 @@ const pauseCases = [
     sql("UPDATE workflow_store SET value_json=json_remove(json_insert(value_json,'$.history.heads[#]', 'missing'), '$.history.answered') WHERE key LIKE 't3rabbit/pr/%'");
     push(); yield* go(w,wf);
     return [...eq("no second fix",fixers(w).length,1),...has("unknown history",notices(w)[0]?.prompt ?? "","Review history unavailable")];
-  })),
-  test("pause: reject ambiguous and indirect commands", {}, () => ({}),Effect.fn(function* () {
-    const src=fs.readFileSync(CODE,"utf8");
-    const part=(from:string,to:string)=>src.slice(src.indexOf("const "+from+" ="),src.indexOf("const "+to+" ="));
-    const accepts=new Function(stripTypeScriptTypes(part("localRequest","mentionsRepo")+part("canResume","resumeInChat"))+"; return canResume;")();
-    const pause={type:"user_message",runId:"receipt",position:2,createdBy:"system",creationSource:"server"};
-    const cmd={...request,text:"resume automatic fixes",position:3};
-    const accepted=(extra:any,single=true)=>accepts([pause,{...cmd,...extra}],"receipt","T-author","me/app",7,single);
-    return [...eq("allowed",[accepted({}),accepted({creationSource:"mobile",text:"t3rabbit resume for me/app#7"},false)], [true,true]),
-      ...eq("ambiguous",accepted({},false),false),
-      ...eq("superseded",accepts([cmd,pause,{...cmd,position:4,text:"hold off"}],"receipt","T-author","me/app",7,true),false),
-      ...[{scheduled:true},{inherited:true},{senderThreadId:"other"},{sourceThreadId:"other"},{visibility:"inherited"},
-        {text:"fix it"},{text:"do it"},{text:"leave it"},{textTruncated:true},{position:1},{createdBy:"agent"},{creationSource:"mcp"},{creationSource:"server"},{text:"> resume automatic fixes"},
-        {text:"don't unpause"},{text:"resume automatic fixes for me/app#8"}].flatMap(extra=>eq(JSON.stringify(extra),accepted(extra),false))];
   })),
 ];
 

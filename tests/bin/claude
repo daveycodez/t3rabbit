@@ -7,6 +7,29 @@ const s = JSON.parse(fs.readFileSync(S, "utf8"));
 // As the sandbox of Codex would, unless the test has one that lets all through.
 if (a[0] === "sandbox") process.exit(s.leaks ? require("child_process").spawnSync(a[a.indexOf("--") + 1], a.slice(a.indexOf("--") + 2), { stdio: "inherit" }).status : 0);
 // What it says about its settings, which `codexHas` can change. It ends once nobody asks any more.
+if (a[0] === "app-server" && a.includes("mcp_servers={}")) {
+  const send = item => console.log(JSON.stringify(item));
+  require("readline").createInterface({input:process.stdin}).on("line", line=>{
+    const {id, method, params} = JSON.parse(line);
+    if (method==="initialize") send({id,result:{}});
+    if (method==="thread/start") {
+      if (!params.ephemeral || !params.isolatedDynamicTools || !params.baseInstructions || !params.developerInstructions ||
+          params.dynamicTools.length || params.environments.length || params.selectedCapabilityRoots.length || params.allowProviderModelFallback!==false) process.exit(1);
+      if(s.intentDown || params.model===s.unavailable) process.exit(2);
+      send({id,result:{model:params.model,modelProvider:"openai",isolatedDynamicTools:!s.unsafe,thread:{id:"isolated",ephemeral:true},
+        approvalPolicy:"never",instructionSources:[],sandbox:{type:"readOnly",networkAccess:false}}});
+    }
+    if (method==="turn/start") {
+      if(params.effort!=="low" || params.environments.length || params.outputSchema.additionalProperties!==false) process.exit(1);
+      fs.appendFileSync(path.join(F,"intent.log"),params.input[0].text+"\n");
+      while(JSON.parse(fs.readFileSync(S,"utf8")).delayIntent) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
+      send({id,result:{turn:{id:"turn"}}});
+      send({method:"item/completed",params:{threadId:"isolated",turnId:"turn",item:{type:"agentMessage",text:JSON.stringify(s.interpretation)}}});
+      send({method:"turn/completed",params:{threadId:"isolated",turn:{id:"turn",status:"completed"}}});
+    }
+  });
+  return;
+}
 if (a[0] === "app-server") {
   const has = { layers: [], requirements: null, profile: "t3rabbit", ...s.codexHas }, results = [{}, { layers: [{ name: { type: "sessionFlags" }, config: { a: 1 } }, { name: { type: "system" }, config: {} }, ...has.layers] }, { requirements: has.requirements }, { approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false }, activePermissionProfile: { id: has.profile, extends: null }, instructionSources: [] }];
   require("readline").createInterface({ input: process.stdin }).on("line", (l) => { const { id, method } = JSON.parse(l); fs.appendFileSync(path.join(F, "app-server.log"), `${method}\n`); if (id !== undefined) console.log(JSON.stringify({ id, result: results[id] })); });
