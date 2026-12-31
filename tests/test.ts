@@ -1331,8 +1331,18 @@ const recoveries = [
 ];
 
 const pauseCases = [
-  ...["checks","merge","renew","unwatch","relink","cancel","retry","superseded"].map(mode =>
-    test("pause: temporary review watch, " + mode, {threads:[creator],busy:true},()=>({
+  ...["checks","renewed"].map(mode=>test("pause: final handoff after checks promotion, "+mode, {threads:[creator]},()=>({
+    review:[rev2([A,B]),rev2([],{earlier:{E1:{is:"still needed",reason:"A"},E2:{is:"fixed",reason:"B"}}})],
+    tell:{reply:"F1 held: Scope decision\nF2 unpushed: Checking"},
+  }),Effect.fn(function* (w:any,wf:any){
+    yield* watching("checks"); yield* pushes(w,wf);yield* go(w,wf);
+    const before=watches();
+    if(mode==="renewed")sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].watch.requestedAt','2099-01-01T00:00:00Z')");
+    push(); yield* go(w,wf,6);
+    return [...eq("partial",before,["merged","checks"]),...eq("handoff",!!currentWatch(),mode==="renewed")];
+  }))),
+  ...["checks","merge","renew","unwatch","relink","cancel","retry","superseded","owner","opt-out"].map(mode =>
+    test("pause: temporary review watch, " + mode, {threads:[creator],busy:true,pr:{private:mode!=="opt-out"}},()=>({
       review:[rev2([A]),()=>({...rev2([],E1("still needed")),held:()=>read().busy}),rev2([],E1("still needed"))],
       tell:{reply:"F1 held: Scope decision"},
     }),Effect.fn(function* (w:any,wf:any){
@@ -1347,15 +1357,20 @@ const pauseCases = [
       if(mode==="unwatch") replace("json_remove(json_set(payload_json,'$.pullRequests[0].endedWatch',json_extract(payload_json,'$.pullRequests[0].watch')),'$.pullRequests[0].watch')");
       if(mode==="cancel") yield* wf.cancel(runsOf()[1].id);
       if(mode==="retry") edit(s=>{s.refuseWatch=true;});
-      if(mode==="superseded") {push();yield* tick2(w,wf);}
+      if(mode==="owner") sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.author.threadId','T-other') WHERE key LIKE 't3rabbit/pr/%'");
+      if(mode==="opt-out") edit(s=>{s.optOut=true;});
+      if(mode==="superseded" || mode==="opt-out") push();
+      yield* tick2(w,wf);
+      const early=watches();
       edit(s=>{s.busy=false;});yield* until(over);
       if(mode==="retry") {yield* tick2(w,wf);edit(s=>{s.refuseWatch=false;s.dropReply=true;});}
       if(mode==="unwatch") push();
       yield* go(w,wf,6);
       const expected=mode==="merge"?["off"]:["unwatch","renew","relink"].includes(mode)?["off","merged"]:["off","merged",mode==="checks"?"checks":"off"];
       return [...eq("active",during,"merged"),...eq("commands",watches(),expected),
+        ...(["owner","opt-out"].includes(mode)?eq("released during review",early,expected):[]),
         ...eq("no stranded entry",stored("t3rabbit/watch/"),[]),...eq("no new fix",fixers(w).length,1)];
-    }))),
+    }),mode==="opt-out"?both(setting("watchPublic", '["me/*"]'), (s) => s.replace('has(SETTINGS.watchPublic, pr.repo)', '(has(SETTINGS.watchPublic, pr.repo) && !JSON.parse(process.getBuiltinModule("node:fs").readFileSync(process.env.FAKE + "/state.json")).optOut)')):undefined)),
   test("pause: temporary visibility after four cycles, through a specialist and clean handback", {threads:[creator],busy:true},()=>({
     review:[...Array(5).fill(rev2([A])),rev2([],{...E1("still needed"),needsSecurityReview:true}),
       rev2([B],E1("still needed")),rev2([])],
@@ -1422,9 +1437,9 @@ const pauseCases = [
   test("pause: untrusted push keeps the read-only warning", {can:{mallory:"none"},reads:FOUND_A},()=>({
     review:rev2([A]),tell:{reply:"F1 held: Scope"},
   }),Effect.fn(function* (w:any,wf:any) {
-    const sha=yield* pushes(w,wf); yield* settled(w,wf,0,"mallory");
+    const sha=yield* pushes(w,wf); yield* watching(); yield* settled(w,wf,0,"mallory");
     const notice=w.starts[1]?.prompt??"", manual=notices(w)[0]?.prompt??"";
-    return [...has("paused",notice,"Automatic fixes remain paused"),...has("warning",notice,"Do not run PR code"),
+    return [...eq("no paused read-only watch",watches(),[]),...has("paused",notice,"Automatic fixes remain paused"),...has("warning",notice,"Do not run PR code"),
       ...has("target",manual,"me/app#7 at "+sha),...has("authority",manual,"watch notifications")];
   }),READS),
   test("continuity: carried private dispute pairs with news", {pr:{perm:"READ"},threads:[creator]},()=>({
@@ -1564,6 +1579,14 @@ const pauseCases = [
     yield* pushes(w,wf); yield* go(w,wf);
     const first=notices(w)[0], before=watches(), state=stored("t3rabbit/pr/")[0];
     if(mode==="merged") sql("UPDATE workflow_store SET value_json=json_remove(value_json,'$.hold.sources') WHERE key LIKE 't3rabbit/pr/%'");
+    const sibling = (id:string) => {
+      if (mode!=="multi") return;
+      const db=new DatabaseSync(process.env.STEPS_DB!);
+      put(db,"orchestration_command_receipts",{command_id:"t3rabbit:watch:"+id,aggregate_id:"T-author",aggregate_kind:"thread",
+        command_type:"thread.pull-request.watch",status:"accepted",accepted_at:new Date().toISOString()});
+      db.close();
+    };
+    sibling("other");
     const report={type:"user_message",runId:first?.key,position:2,createdBy:"system",creationSource:"server"};
     if (mode==="manual stop") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].endedWatch.stoppedAt','2026-01-01T00:00:00Z')");
     edit(s=>{s.items=[report,{...request,position:3,text:"resume automatic fixes", ...(mode==="multi"?{}:{createdBy:"agent",creationSource:"mcp"})}];});
@@ -1574,6 +1597,7 @@ const pauseCases = [
       if(!retry) return ["Missing replacement notice for a legacy hold"];
       report.runId=retry.turn;
     }
+    sibling("another");
     edit(s=>{s.items=[report,{...request,position:4,text:mode==="multi"?"resume automatic fixes for me/app#7":"unpause it and fix all the findings"}];});
     push(); yield* go(w,wf);
     const after=watches();

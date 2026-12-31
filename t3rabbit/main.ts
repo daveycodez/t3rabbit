@@ -8587,6 +8587,7 @@ const endedByReviewer = Effect.fn(function* (item: Watched, push: NewPush, linke
     `WITH last AS (
        SELECT command_id, accepted_at FROM orchestration_command_receipts
        WHERE aggregate_kind='thread' AND aggregate_id=$threadId AND command_type='thread.pull-request.watch' AND status='accepted'
+         AND command_id NOT GLOB 't3rabbit:watch:*'
        ORDER BY result_sequence DESC LIMIT 1
      ), calls AS (
        SELECT c.command_id, CASE WHEN json_valid(json_extract(i.payload_json,'$.output.content'))
@@ -8619,7 +8620,9 @@ const watchLink = Effect.fn(function* (item: Watched, inspectEnd: boolean | NewP
     `SELECT p.value AS link, c.accepted_at AS accepted,
        CASE WHEN json_type(p.value,'$.endedWatch')='object' THEN (
          SELECT command_id FROM orchestration_command_receipts WHERE aggregate_kind='thread' AND aggregate_id=$threadId
-           AND command_type='thread.pull-request.watch' AND status='accepted' ORDER BY result_sequence DESC LIMIT 1
+           AND command_type='thread.pull-request.watch' AND status='accepted'
+           AND (command_id=$command OR command_id NOT GLOB 't3rabbit:watch:*')
+         ORDER BY result_sequence DESC LIMIT 1
        ) END AS lastCommand
      FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') p
      LEFT JOIN orchestration_command_receipts c ON c.command_id = $command AND c.aggregate_id = t.thread_id
@@ -8673,16 +8676,19 @@ const setReviewWatch = Effect.fn(function* (runId: string, item: Watched, before
       if (item.paused) {
         const { id, url, threadId, command } = item;
         const state = Option.getOrUndefined(yield* stateOf(id).get);
-        if (link.linkedAt !== item.paused.linkedAt || state?.url !== url || !sameOwner(item, state.author)) return;
+        if (link.linkedAt !== item.paused.linkedAt) return;
+        const owner = state?.url === url && sameOwner(item, state.author);
         if (until === "merged") {
-          if (state.closed || !parked(state) || !state.watchAllowed || (link.ended && state.strangers)) return;
+          if (!owner || state.closed || !parked(state) || !state.watchAllowed || state.strangers) return;
         } else {
-          const [latest] = yield* runs({ workflow: "t3rabbit", keyPrefix: id + "@", limit: 1 });
-          if (state.next || (finishing ? latest?.id !== runId || state.sha !== finishing :
-              state.watchAllowed && latest && latest.endedAt === null && latest.status !== "paused")) return;
+          if (owner && !item.release) {
+            const [latest] = yield* runs({ workflow: "t3rabbit", keyPrefix: id + "@", limit: 1 });
+            if (state.next || (finishing ? latest?.id !== runId || state.sha !== finishing :
+                latest && latest.endedAt === null && latest.status !== "paused")) return;
+          }
           if (until === "off") {
-            const ended = { threadId, url, command, sha: state.sha, started: link.started, requested: link.requested, linkedAt: link.linkedAt };
-            yield* note(id, s => ({ ...s, ended }));
+            const ended = { threadId, url, command, sha: state?.sha ?? "", started: link.started, requested: link.requested, linkedAt: link.linkedAt };
+            if (owner) yield* note(id, s => s.url === url && sameOwner(item, s.author) ? { ...s, ended } : s);
             const last = yield* watchLink(item);
             if (!last?.ours || !sameGeneration(last, ended)) return;
             yield* askApp(origin, token, "orchestration.dispatchCommand", {
@@ -8710,7 +8716,7 @@ const watchEntry = ({ id, threadId }: { id: string; threadId: string }) => store
 const watchAuthor = Effect.fn(function* (runId: string, item: Watched, sha: string, promote: boolean, resume: boolean, restart?: NewPush) {
   const state = Option.getOrUndefined(yield* stateOf(item.id).get);
   const carried = parked(state);
-  if (carried && (!state || !promote || state.closed || state.url !== item.url || !sameOwner(item, state.author))) return;
+  if (carried && (!state || !promote || state.strangers || state.closed || state.url !== item.url || !sameOwner(item, state.author))) return;
   const ended = resume || (carried && restart) ? state?.ended : undefined;
   if (ended) restart = undefined; // The pause handoff has its own command receipt.
   const link = yield* watchLink(item, restart ?? !!ended);
@@ -8738,10 +8744,12 @@ const watchAuthor = Effect.fn(function* (runId: string, item: Watched, sha: stri
     const entry = watchEntry(item);
     if (!link.ended && Option.isSome(yield* entry.get)) return;
     // Persist before dispatch so a lost reply can be recovered by the watcher.
-    if (carried) item = { ...item, paused: { linkedAt: link.linkedAt, restoreChecks: !!link.started && !link.ended } };
+    // Keep tracking an unfinished handoff through its own checks promotion.
+    const handoff = carried && !link.ended && !state?.ended && state?.stamp && !terminalPause(state) && sameGeneration(link, state.stamp);
+    if (carried && !handoff) item = { ...item, paused: { linkedAt: link.linkedAt, restoreChecks: !!link.started && !link.ended } };
     yield* entry.set(item);
     yield* Effect.ignore(setReviewWatch(runId, item, link, "merged", restart));
-    if (carried) return; // This review owns no permission to end an existing watch.
+    if (item.paused) return; // A new or renewed watch is outside the earlier handoff.
     const after = yield* watchLink(item);
     if (!after?.ours || after.linkedAt !== link.linkedAt) return;
     current = after;
@@ -8903,25 +8911,24 @@ const endPausedReview = (run: string, pr: Pr, author: Author | null) =>
 /** Wait for a look that began after both the review and its fixes ended, so a push by either gets its turn first. */
 const releaseWatches = Effect.fn(function* (runId: string, since: number, plan: WatchPlan) {
   for (const { key, value } of yield* store.entries(WATCHES, Watched)) {
-    const { id, threadId, url } = value;
+    const { id, url } = value;
     const state = Option.getOrUndefined(yield* stateOf(id).get);
+    // Loss of eligibility or ownership takes precedence over queued and running reviews.
+    const owner = state?.url === url && sameOwner(value, state.author);
+    const release = value.release || plan.get(id) === "release" || state?.watchAllowed === false ||
+      (value.paused && (!owner || state.strangers || state.closed !== undefined));
+    const item = release && !value.release ? { ...value, release: true } : value;
+    if (item !== value) yield* store.entry(key, Watched).set(item);
     if (value.paused) {
-      if (!state || state.url !== url || !sameOwner(value, state.author)) {
-        yield* store.entry(key, Watched).delete;
-        continue;
-      }
       const [latest] = yield* runs({ workflow: review, keyPrefix: id + "@", limit: 1 });
-      if (state.next || (state.watchAllowed && latest && (latest.endedAt === null ? latest.status !== "paused" : Date.parse(latest.endedAt) >= since))) continue;
-      if (parked(state) || state.unsecured !== undefined || state.owed || latest?.status !== "completed") {
-        yield* Effect.ignoreCause(Effect.timeout(alone(id, releasePaused(runId, value)), "10 seconds"));
+      if (!release && (state?.next || (latest && (latest.endedAt === null ? latest.status !== "paused" : Date.parse(latest.endedAt) >= since)))) continue;
+      if (release || parked(state) || state?.unsecured !== undefined || state?.owed || latest?.status !== "completed") {
+        yield* Effect.ignoreCause(Effect.timeout(alone(id, releasePaused(runId, item)), "10 seconds"));
         continue;
       }
     }
     const left = yield* store.entries(UNTOLD + id, Untold);
-    // A failed command must be retried even if the next look no longer checks who pushed.
-    const release = plan.get(id) === "release" || state?.watchAllowed === false;
-    if (release && !value.release) yield* store.entry(key, Watched).set({ ...value, release: true });
-    if (!release && !value.release && state?.url === url && state.closed === undefined && state.author?.threadId === threadId && state.author.environment === undefined) {
+    if (!release && owner && state.closed === undefined) {
       if (plan.get(id) === "wait" || state.unread || state.next) continue;
       if (left.some(({ value: msg }) => msg.id === id && msg.finds && !msg.isReport && !msg.refused && since - msg.since < GIVE_UP)) continue;
       const keyPrefix = `${id}@`;
@@ -8983,7 +8990,7 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
       yield* note(pr.id, state => ({ ...state, watchAllowed: canWatch(pr) }));
       const restart = !resumed && canWatch(pr) && pr.reviewer === "full" &&
         last?.sha && !last.strangers && last.sha !== pr.sha ? { run: id, sha: pr.sha } : undefined;
-      yield* holdWatch(pr, author, id, resumed, restart);
+      if (!pausedStart || pr.reviewer === "full") yield* holdWatch(pr, author, id, resumed, restart);
     }
     // Invalidate old batches on a replacement run, even if it reviews the same commit.
     if (pr.of === "push" && states.get(pr.id)?.hold) {
@@ -9084,9 +9091,11 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
     }
     const run = active.get(pr.id);
     // Visibility can change while a non-posting review runs, without starting another review.
-    if (run && !run.key.includes(ASKED) && isOn && opener.isUser && state && state.watchAllowed !== canWatch(pr)) {
-      yield* change(pr.id, { watchAllowed: canWatch(pr) });
-      if (canWatch(pr) && run.status !== "paused" && state.author && state.author.environment === undefined && state.url === pr.url) {
+    const eligible = isOn && opener.isUser && canWatch(pr);
+    if (state && state.watchAllowed !== eligible) {
+      yield* change(pr.id, { watchAllowed: eligible });
+      if (eligible && run && !run.key.includes(ASKED) && !parked(state) &&
+          run.status !== "paused" && state.author && state.author.environment === undefined && state.url === pr.url) {
         yield* holdWatch(pr, state.author, run.id);
       }
     }
@@ -9197,6 +9206,7 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
       : who === "trusted" ? "full"
       : who === "unsure" && (isPushed || isAsked) && now - since < PUSHER_WAIT ? null
       : "readOnly";
+    if (isPushed && parked(state) && reviewer !== "full") plan.set(pr.id, "release");
     // The user and those they trust don't have to wait, but one ask doesn't get a stranger who goes on pushing more reviews.
     // Who had GitHub ask can be anyone.
     const isAtOnce = isAsked && asks.some((ask) => !isPatient(ask));
