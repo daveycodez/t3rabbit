@@ -709,12 +709,13 @@ const watches = () => read().watches ?? [];
 /** Changing a watch keeps its start and the news it gave already. */
 const applyWatch = (command: any) => {
   const { type, commandId, threadId, host, repository, number, until, watching, link } = command;
-  if (eq("command", [type, threadId, host, repository, number, watching, link], ["thread.pull-request.watch", "T-author", "github.com", "me/app", 7, true, undefined]).length) throw new Error(JSON.stringify(command));
+  if (eq("command", [type, threadId, host, repository, number, link], ["thread.pull-request.watch", "T-author", "github.com", "me/app", 7, undefined]).length) throw new Error(JSON.stringify(command));
   const db = new DatabaseSync(process.env.STEPS_DB!, { timeout: 3000 }), now = new Date(Date.now()).toISOString(), was = currentWatch();
   const watch = { ...(was ? { ...was, requestedAt: now } : newWatch(now)), until: until === "merged" ? until : undefined };
-  db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pullRequests[0].watch', json(?)) WHERE thread_id = 'T-author'").run(JSON.stringify(watch));
+  if (watching) db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(json_set(payload_json, '$.pullRequests[0].watch', json(?)), '$.pullRequests[0].endedWatch') WHERE thread_id = 'T-author'").run(JSON.stringify(watch));
+  else db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(json_set(payload_json, '$.pullRequests[0].endedWatch', json_extract(payload_json, '$.pullRequests[0].watch')), '$.pullRequests[0].watch') WHERE thread_id = 'T-author'").run();
   put(db, "orchestration_command_receipts", { command_id: commandId, aggregate_id: threadId, aggregate_kind: "thread", command_type: type, status: "accepted", accepted_at: now });
-  db.close(); edit((s) => (s.watches ??= []).push(until));
+  db.close(); edit((s) => (s.watches ??= []).push(watching ? until : "off"));
 };
 
 const BUG = { title: "Counter resets on refresh", where: "src/long.ts:5", evidence: "Refreshing in line 5 resets a saved counter to zero on the base.", fix: "Restore the saved value.", verified: true, publishable: true };
@@ -1139,16 +1140,17 @@ const scope107 = [
     yield* opens(w,wf); yield* go(w,wf);
     push(); yield* go(w,wf);
     return [...eq("held", stored("t3rabbit/pr/")[0].hold?.explicit, true), ...eq("reports",gates().length,2),
-      ...eq("no edits",[said(w),said(w,"remind"),questions()],[[],[],[]])];
+      ...has("independent fix", said(w)[0] ?? "", "Bad word"), ...eq("no held work", /Wrong value/.test(said(w).join("")), false)];
   })),
   ...[OK, STILL].map(ruling => test("scope107: held and declined GitHub findings, " + ruling.output.rulings.E1.is, {}, () => ({
-    review: rev2([A, B]), tell: () => { reply(1, "Intentional"); return { reply: "F1 held: GrowthCanary\nF2 skipped: Intentional" }; }, replies: ruling,
+    review: rev2([A, B]), tell: [() => { reply(1, "Intentional"); return { reply: "F1 held: GrowthCanary\nF2 skipped: Intentional" }; }, {reply:"F2 unpushed: checking"}], replies: ruling,
   }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf, 4);
     const [brief = ""] = said(w, "replies");
     return [...has("disagreement", brief, "Intentional"), ...eq("private hold", /Wrong value|GrowthCanary/.test(brief) || hub().includes("GrowthCanary"), false),
-      ...eq("resolution", comments().map(c => c.resolved), [false,ruling === OK]), ...eq("no reminders", said(w,"remind"), []),
-      ...eq("independent reports", gates().filter(g => g.status === "completed").length, ruling === OK ? 1 : 2),
+      ...eq("resolution", comments().map(c => c.resolved), [false,ruling === OK]),
+      ...eq("only independent reminders",said(w,"remind").every((m:string)=>m.includes("cT_4") && !m.includes("cT_3")),true),
+      ...eq("only the held cause", gates().filter(g => g.status === "completed").length, 1), ...eq("independent follow-up", fixers(w).length, ruling === OK ? 1 : 2),
       ...(ruling === STILL ? eq("posted", comments()[1].replies, ["Intentional", "Still needed: It is"]) : [])];
   }))),
   test("chat: a held read-only batch never sends PR text", {
@@ -1173,7 +1175,7 @@ const scope107 = [
     resolveAll(); push(); yield* go(w, wf); push(); yield* go(w, wf);
     return [...eq("rounds", counts, [[1,0],[2,0],[3,0],[4,0],[4,1],[4,2]]),
       ...has("fifth", paused[0]?.prompt ?? "", "Review round 5"), ...has("unchecked", paused[0]?.prompt ?? "", "Not yet checked by the author"),
-      ...has("sixth", paused[1]?.prompt ?? "", heads[5].slice(0,8)), ...eq("no waits",questions(),[]),
+      ...eq("no unchanged repeat",paused.length,1), ...eq("no waits",questions(),[]),
       ...eq("clean reset", gates().length, 2), ...has("round reset", progressNotes().at(-1) ?? "", "Review round 1")];
   })),
   test("scope107: held and declined private findings follow different paths", {pr:{perm:"READ"}}, () => ({
@@ -1193,8 +1195,8 @@ const scope107 = [
     yield* pushes(w,wf); yield* go(w,wf,2);
     push(); yield* go(w,wf,4);
     return [...eq("still reviewed",said(w,"review").length,2), ...eq("no edits or reminders",[said(w).length,said(w,"remind").length],[1,0]),
-      ...eq("open",comments()[0]?.resolved,false), ...eq("reports",gates().map(g=>g.status),["completed","completed"]),
-      ...has("earlier response",notices(w).at(-1)?.prompt ?? "","Earlier author response (not verified on this head)"), ...eq("no public hold",hub().includes("Cumulative growth"),false)];
+      ...eq("open",comments()[0]?.resolved,false), ...eq("reports",gates().map(g=>g.status),["completed","skipped"]),
+      ...eq("one report",notices(w).length,1), ...eq("no public hold",hub().includes("Cumulative growth"),false)];
   })),
   ...["Fix https://github.com/me/app/issues/8 from scratch and open a new PR against main. Do not read the previous thread, PR #21, or its branch or reuse any of that work.",
     "Fix me/app#8 and replace PR #21"].map((opening,i)=>test("scope107: replacement task " + i, {
@@ -1294,7 +1296,114 @@ const recoveries = [
     }),both(READS,quickSecurity,listed('"opus"'),secures('"opus"'))),
 ];
 
+const pauseCases = [
+  ...["merged","checks","renewed","lost","manual stop","multi"].map(mode => test("pause: owner watch and explicit resume " + mode, {
+    threads:[mode === "multi" ? {...creator, pullRequests:[...creator.pullRequests,{url:url8,source:"manual",state:"open"}]} : creator],
+    dropReply: mode === "lost",
+  }, () => ({
+    review:[rev2([A]),rev2([],E1("still needed")),rev2([],E1("still needed")),rev2([],E1("fixed"))],
+    tell:[() => {
+      if (mode==="renewed") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].watch.requestedAt','2099-01-01T00:00:00Z')");
+      return {reply:"F1 held: Decide whether to extend the interface"};
+    },FIXES],
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* watching(mode==="checks"?"checks":"merged");
+    yield* pushes(w,wf); yield* go(w,wf);
+    const first=notices(w)[0], before=watches(), state=stored("t3rabbit/pr/")[0];
+    const report={type:"user_message",runId:first?.key,position:2,createdBy:"system",creationSource:"server"};
+    if (mode==="manual stop") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].endedWatch.stoppedAt','2026-01-01T00:00:00Z')");
+    edit(s=>{s.items=[report,{...request,position:3,text:"resume automatic fixes", ...(mode==="multi"?{}:{createdBy:"agent",creationSource:"mcp"})}];});
+    push(); yield* go(w,wf);
+    const carried=[said(w).length,w.starts.length,notices(w).length,stored("t3rabbit/pr/")[0].history.answered.length];
+    edit(s=>{s.items=[report,{...request,position:4,text:mode==="multi"?"resume automatic fixes for me/app#7":"unpause it and fix all the findings"}];});
+    push(); yield* go(w,wf);
+    const after=watches();
+    push(); yield* go(w,wf);
+    const clean=stored("t3rabbit/pr/")[0];
+    const initial=mode==="renewed"?[]:mode==="checks"?["merged","off"]:["off"];
+    return [...eq("first pause",before,initial), ...eq("receipt",!!state.pause,true),
+      ...has("outcome",first?.prompt??"",mode==="renewed"?"No matching watch":"PR watch ended"),
+      ...eq("no duplicate work",carried,[1,1,1,1]),...eq("resumed one fix cycle",fixers(w).length,2),
+      ...eq("only rearm our own",after,mode==="renewed"||mode==="manual stop"?initial:[...initial,"merged","checks"]),
+      ...eq("clean",[clean.hold,clean.pause,clean.history.heads,clean.history.answered],[undefined,undefined,[],[]])];
+  }))),
+  test("pause: legacy held causes keep an older watch through independent work, then release it", {threads:[creator]}, () => ({
+    review:[rev2([A]),rev2([B],E1("still needed")),rev2([], {earlier:{E1:{is:"still needed",reason:"A"},E2:{is:"fixed",reason:"B"}}}), rev2([],E1("fixed"))],
+    tell:[{reply:"F1 held: Scope decision"},{reply:"F1 unpushed: Checking"}],
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf);
+    // Persist only fields the previous version wrote. The link predates its report.
+    sql("UPDATE workflow_store SET value_json=json_remove(value_json,'$.pause','$.openKeys','$.hold.keys','$.hold.whole','$.history.answered') WHERE key LIKE 't3rabbit/pr/%'");
+    yield* watching("merged");
+    sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].linkedAt','2025-01-01T00:00:00Z','$.pullRequests[0].watch.startedAt','2025-01-01T00:00:00Z')");
+    push(); yield* go(w,wf);
+    const active=watches(), count=stored("t3rabbit/pr/")[0].history.answered.length;
+    push(); yield* go(w,wf);
+    const parked=stored("t3rabbit/pr/")[0];
+    push(); yield* go(w,wf);
+    return [...eq("no stop during independent work",active,[]), ...has("second",said(w)[1]??"","Bad word"),
+      ...eq("imported once",count,2), ...eq("all remaining held",[parked.hold?.keys.length,watches()],[1,["off"]]),
+      ...eq("reset",!!stored("t3rabbit/pr/")[0].hold,false)];
+  })),
+  test("pause: explicit batch hold protects unrelated items until fully reviewed", {}, () => ({
+    review:[rev2([A]),rev2([B],E1("still needed")),rev2([])],
+    tell:{output:{answers:{F1:{status:"held batch",reason:"Changes across the whole batch"}}}},
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); push(); yield* go(w,wf);
+    const state=stored("t3rabbit/pr/")[0];
+    resolveAll(); push(); yield* go(w,wf);
+    return [...eq("held",[state.hold?.whole,state.hold?.keys.length,state.history.answered.length,fixers(w).length],[true,2,1,1]),
+      ...has("new vs carried",notices(w)[1]?.prompt ?? "","1 new, 1 carried over"), ...eq("reset",!!stored("t3rabbit/pr/")[0].hold,false)];
+  })),
+  test("pause: no local watch change for a linked device", HERE, () => ({
+    review:rev2([A]),tell:{reply:"F1 held: Owner choice"},
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* watching("merged");
+    const remote=yield* tools({a:[creator]});
+    yield* pushes(w,wf); remote.close();
+    return [...eq("untouched",watches(),[]), ...has("accurate",notices(w)[0]?.prompt ?? "","No matching watch confirmed")];
+  })),
+  test("pause: changed check evidence invalidates an earlier resume and interrupted coverage keeps the hold", {threads:[creator]}, () => ({
+    review:[rev2([A]),rev2([],{...E1("still needed"),checks:[{status:"blocked",detail:"Build unavailable"}]}),
+      rev2([],{...E1("still needed"),needsSecurityReview:true,securityReason:"required"}),rev2([],E1("fixed"))],
+    tell:{reply:"F1 held: Growth"},security:timedOut,"security evidence only":LIMIT,
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* watching("merged"); yield* pushes(w,wf);
+    push(); yield* go(w,wf);
+    const earlier=notices(w)[0],current=notices(w)[1];
+    edit(s=>{s.items=[earlier,current].map((r,i)=>({type:"user_message",runId:r?.key,position:i*2,createdBy:"system",creationSource:"server"}));
+      s.items.push({...request,text:"resume automatic fixes",position:1});});
+    push(); yield* go(w,wf);
+    const state=stored("t3rabbit/pr/")[0];
+    return [...has("new evidence",current?.prompt??"","Build unavailable"),...eq("no extra release",watches(),["off"]),
+      ...eq("still paused",[!!state.hold,state.history.answered.length,state.unsecured,fixers(w).length],[true,1,"required",1])];
+  }), both(listed('"astra"'),secures('"neon"'))),
+  test("pause: missing review journal cannot grant another cycle on upgrade", {}, () => ({
+    review:[rev2([A]),rev2([B])],tell:FIXES,
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf);
+    sql("UPDATE workflow_store SET value_json=json_remove(json_insert(value_json,'$.history.heads[#]', 'missing'), '$.history.answered') WHERE key LIKE 't3rabbit/pr/%'");
+    push(); yield* go(w,wf);
+    return [...eq("no second fix",fixers(w).length,1),...has("unknown history",notices(w)[0]?.prompt ?? "","Review history unavailable")];
+  })),
+  test("pause: reject ambiguous and indirect commands", {}, () => ({}),Effect.fn(function* () {
+    const src=fs.readFileSync(CODE,"utf8");
+    const part=(from:string,to:string)=>src.slice(src.indexOf("const "+from+" ="),src.indexOf("const "+to+" ="));
+    const accepts=new Function(stripTypeScriptTypes(part("localRequest","mentionsRepo")+part("canResume","resumeInChat"))+"; return canResume;")();
+    const pause={type:"user_message",runId:"receipt",position:2,createdBy:"system",creationSource:"server"};
+    const cmd={...request,text:"resume automatic fixes",position:3};
+    const accepted=(extra:any,single=true)=>accepts([pause,{...cmd,...extra}],"receipt","T-author","me/app",7,single);
+    return [...eq("allowed",[accepted({}),accepted({creationSource:"mobile",text:"t3rabbit resume for me/app#7"},false)], [true,true]),
+      ...eq("ambiguous",accepted({},false),false),
+      ...eq("superseded",accepts([cmd,pause,{...cmd,position:4,text:"hold off"}],"receipt","T-author","me/app",7,true),false),
+      ...[{scheduled:true},{inherited:true},{senderThreadId:"other"},{sourceThreadId:"other"},{visibility:"inherited"},
+        {textTruncated:true},{position:1},{createdBy:"agent"},{creationSource:"mcp"},{creationSource:"server"},{text:"> resume automatic fixes"},
+        {text:"don't unpause"},{text:"resume automatic fixes for me/app#8"}].flatMap(extra=>eq(JSON.stringify(extra),accepted(extra),false))];
+  })),
+];
+
 const scenarios: any[] = [
+  ...pauseCases,
   ...recoveries,
   ...scope111,
   ...scope108,
@@ -1337,13 +1446,13 @@ const scenarios: any[] = [
     review: rev2([A]), replies: ["still needed", "question", "acknowledgment", "evidence", "still needed"].map((is) =>
       ({ output: { rulings: { E1: { is, reason: is === "question" ? "Line 1." : "The caller gets zero at line 1." } } } })),
   }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf);
+    yield* watching("merged"); yield* pushes(w, wf);
     const counts = [];
     for (const body of ["No", "Which line?", "OK", "Test A passed", "I still disagree"]) {
       reply(0, body); yield* go(w, wf, 2); counts.push(runsOf("t3rabbit-decision").length);
     }
     const question = notices(w).at(-1)?.prompt ?? "", answers = comments()[0].replies;
-    return [...eq("report only", [questions(),notices(w).map(t=>t.thread)], [[],["T-author"]]), ...eq("disagreements", counts, [0, 0, 0, 0, 1]), ...eq("open", comments()[0].resolved, false),
+    return [...eq("end on second disagreement",watches(),["off"]), ...eq("report only", [questions(),notices(w).map(t=>t.thread)], [[],["T-author"]]), ...eq("disagreements", counts, [0, 0, 0, 0, 1]), ...eq("open", comments()[0].resolved, false),
       ...eq("no bookkeeping", said(w)[1].includes("Review round"), false), ...eq("one insistence", answers.filter((one: string) => one.startsWith("Still needed:")).length, 1),
       ...eq("author heard question and evidence", said(w).filter((m) => m.includes("The reviewer answered below.")).length, 2), ...eq("answered", answers.includes("Line 1."), true), ...has("writer", question, "I still disagree"), ...has("reviewer", question, "caller gets zero")];
   })),
@@ -2072,7 +2181,7 @@ const scenarios: any[] = [
   })),
   test("two replies, one dropped and one not", {}, () => ({ review: rev2([A, B]), tell: [() => { reply(0, "x"); reply(1, "y"); return { reply: "" }; }, FIXES], replies: { output: { rulings: { E1: { is: "dropped", reason: "ok" }, E2: { is: "still needed", reason: "no" } } } } }), Effect.fn(function* (w: any, wf: any) { yield* pushes(w, wf); yield* go(w, wf); return [...eq("turns", turns(w), ["review", "tell@T-author", "replies", "tell@T-author"]), ...has("message", said(w)[1]!, "Read your replies on"), ...has("message", said(w)[1]!, "[1 change]")]; })),
   test("a reply to an insisted one with a push goes to the next review, which doesn't insist again", {}, () => ({ review: [rev2([A]), rev2([], E1("still needed", "Really"))], tell: [() => { reply(0, "Nah"); return { reply: "" }; }, () => { reply(0, "Still no"); push(); return { reply: "" }; }, { reply: "" }], replies: { output: { rulings: { E1: { is: "still needed", reason: "It crashes" } } } } }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); yield* go(w, wf, 6); return [...eq("replies", comments()[0].replies, ["Nah", "Still needed: It crashes", "Still no", "Really"]), ...eq("message", said(w)[2], `${ASTRA}\n\nReviewed ${L7}: 1 finding, 1 disputed. Nothing new.\n\n${LEAVE}[T](${url}#c${pr().threads[0].id})`), ...has("brief", w.turns.filter((t: any) => stepOf(t) === "review")[1].prompt, "The reviewer replied: Still needed: It crashes\n  The agent or its user replied: Still no")];
+    yield* pushes(w, wf); yield* go(w, wf, 6); return [...eq("replies", comments()[0].replies, ["Nah", "Still needed: It crashes", "Still no", "Really"]), ...eq("no duplicate turn",said(w).length,2), ...has("dispute",notices(w)[0]?.prompt ?? "", "Still no"), ...has("brief", w.turns.filter((t: any) => stepOf(t) === "review")[1].prompt, "The reviewer replied: Still needed: It crashes\n  The agent or its user replied: Still no")];
   })),
   test("a reply is read once no other came for a minute", {}, () => ({ review: rev2([A]), replies: { output: { rulings: { E1: { is: "dropped", reason: "ok" } } } } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); reply(0, "Nah", { ago: 5_000 }); yield* go(w, wf, 2); const early = said(w, "replies").length; const back = later(70_000); yield* go(w, wf, 2); back(); return [...eq("early", early, 0), ...eq("then", said(w, "replies").length, 1)];
@@ -2428,7 +2537,7 @@ const scenarios: any[] = [
     yield* pushes(w, wf); yield* go(w, wf, 7); return [...eq("reads", said(w, "replies").length, 2), ...eq("messages", said(w).length, 2), ...has("reply", said(w)[1]!, `${ASTRA}\n\nRead your replies on ${L7}: 1 finding. This change is still needed. ${FIX_HERE}`), ...has("details", said(w)[1]!, `${MINE}\n\n${KNOWN}- a.txt:1: T\n\n  Still needed: It crashes`), ...eq("kept", stored("t3rabbit/pr/")[0].kept, [{ where: "a.txt:1", problem: "**Minor: T**\n\nWrong value", insisted: true, evidence: "It crashes" }]), ...eq("one start", w.starts.length, 1)];
   })),
   test("someone else's repo: the review after an insisted one still has it", { pr: { perm: "READ" } }, () => ({ review: [rev2([A]), rev2([], E1("still needed"))], tell: [{ reply: "No" }, () => { push(); return { reply: "Did something else" }; }, { reply: "Leave me" }], replies: { output: { rulings: { E1: { is: "still needed", reason: "It crashes" } } } } }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); yield* go(w, wf, 8); return [...eq("reviews", said(w, "review").length, 2), ...has("answer", said(w, "review")[1]!, "Did something else"), ...eq("reads", said(w, "replies").length, 1), ...eq("messages", said(w).length, 3), ...eq("last", said(w)[2], `${ASTRA}\n\nReviewed ${L7}: 1 finding, 1 disputed. Nothing new.\n\n${LEAVE}a.txt:1: T`)];
+    yield* pushes(w, wf); yield* go(w, wf, 8); return [...eq("reviews", said(w, "review").length, 2), ...has("answer", said(w, "review")[1]!, "Did something else"), ...eq("reads", said(w, "replies").length, 1), ...eq("no duplicate turn",said(w).length,2), ...has("dispute",notices(w)[0]?.prompt ?? "", "Did something else")];
   })),
   test("someone else's repo: an agent that waits for a helper is read once it is done", { pr: { perm: "READ" }, threads: [thread({ status: "running" })] }, () => ({ review: rev2([A]), tell: { reply: "A helper is on it" }, replies: { output: { rulings: { E1: { is: "dropped", reason: "Fair" } } } } }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "completed"); yield* tick2(w, wf); yield* until(() => said(w).length === 1); yield* Effect.sleep(1500); yield* tick2(w, wf); const before = said(w, "replies").length; edit((s) => { s.threads[0].status = "completed"; s.items = [{ type: "assistant_message", text: "F1 skipped: It is fine as it is" }, { type: "command_execution" }]; }); const back = later(11 * 60_000); yield* until(over, 40_000); yield* go(w, wf, 2); back(); const p = said(w, "replies")[0] ?? "";
@@ -3678,7 +3787,7 @@ const scenarios: any[] = [
   })),
   test("one comment: a security problem on a public repo is only in the message, which counts it", { pr: { private: false }, threads: [SONNET] }, () => ({ review: [rev2([A], { needsSecurityReview: true }), rev2([], E1("fixed"))], security: { output: { points: [{ ...B, title: "Leaky" }] } }, kept: keptAre("still needed", "still needed", "x"), tell: { reply: "No" } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); const one = [three(w), talk()[0]], seen = JSON.stringify([read().talked, read().statuses]); push(); yield* go(w, wf);
-    return [...eq("with another", one[0], ["1 finding", "1 finding", "2 findings"]), ...has("bar", one[1] as string, `${BY_ASTRA}\n\n`), ...eq("alone", three(w), ["no open comments", "no open comments", "1 finding, 1 disputed"]), ...eq("on GitHub", /leaky|ecurity|neon|2 finding|decision/i.test(seen + JSON.stringify([read().talked, read().statuses])), false)];
+    return [...eq("with another", one[0], ["1 finding", "1 finding", "2 findings"]), ...has("bar", one[1] as string, `${BY_ASTRA}\n\n`), ...eq("public", three(w).slice(0,2), ["no open comments", "no open comments"]), ...has("private dispute",notices(w).at(-1)?.prompt ?? "","Leaky"), ...eq("on GitHub", /leaky|ecurity|neon|2 finding|decision/i.test(seen + JSON.stringify([read().talked, read().statuses])), false)];
   }), both(listed('"astra"'), secures('"neon"'))),
   test("the first line of everything on GitHub says that it is from an AI, as the README shows", {}, () => ({ review: rev2([A]), "review 2": rev2([B]), replies: OK }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); reply(0, "No need"); yield* go(w, wf); const firsts = (bodies: string[]) => [...new Set(bodies.map((body) => body.split("\n\n")[0]))], all = `${BY_ASTRA} and Claude Opus 5.6`, under = pr().threads.map((t: any) => t.comments.map((c: any) => c.body));
