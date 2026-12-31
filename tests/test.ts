@@ -8,11 +8,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire, stripTypeScriptTypes, syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
+import { compileFunction } from "node:vm";
 import * as http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 const { WebSocketServer } = createRequire(import.meta.url)(fs.globSync(path.join(import.meta.dirname, ".t3code/node_modules/.pnpm/ws@*/node_modules/ws/index.js"))[0]!);
@@ -1416,6 +1418,29 @@ const scenarios: any[] = [
   })),
 
   // ---- crashes and failures
+  test("fake GitHub: a late answer about review threads leaves newer resolutions alone", {}, () => ({}), Effect.fn(function* () {
+    const file = path.join(D, "bin/gh"), run = compileFunction(fs.readFileSync(file, "utf8").replace(/^#!/, "//"), ["process", "console", "require"], { filename: file });
+    const require = createRequire(import.meta.url), wrong: string[] = [];
+    const args = ["api", "graphql", "-f", "id=PR_0", "-f", "query=query($id: ID!) { node(id: $id) { ... on PullRequest { reviewThreads(first: 100) { nodes { isResolved } } } } }"];
+    // Resolve the threads right after gh takes its snapshot, before it can save anything.
+    const delayed = { ...fs, readFileSync: (file: string, encoding: BufferEncoding) => {
+      const was = fs.readFileSync(file, encoding);
+      if (file === S) resolveAll();
+      return was;
+    } };
+    for (const failOn of [[], [{ on: "addPullRequestReview(", left: 1 }]]) {
+      edit((s) => { s.failOn = failOn; s.page = 100; s.prs[0].threads = Array.from({ length: 50 }, (_, i) => ({ id: `T${i}`, resolved: false, comments: [] })); });
+      const proc = Object.assign(new EventEmitter(), { argv: [process.execPath, file, ...args], env: process.env });
+      let answer: any;
+      try { run(proc, { log: (text: string) => { answer = JSON.parse(text); } }, (name: string) => name === "fs" ? delayed : require(name)); }
+      finally { proc.emit("exit"); }
+      wrong.push(...eq("open in the answer", answer.data.node.reviewThreads.nodes.filter((t: any) => t.isResolved === false).length, 50),
+        ...eq(`resolved with ${JSON.stringify(failOn)}`, pr().threads.filter((t: any) => t.resolved).length, 50), ...eq("failures left", read().failOn, failOn));
+    }
+    edit((s) => { s.failOn = [{ on: "reviewThreads(", left: 1 }]; });
+    execFileSync(file, args);
+    return [...wrong, ...eq("matching counter", read().failOn, [{ on: "reviewThreads(", left: 0 }])];
+  })),
   ...["addPullRequestReview(", "file comment"].flatMap((on1) => [false, true].flatMap((after) => [false, true].map((noLines) => test(`GitHub fails ${after ? "just after" : "at"} ${on1.replace("(", "")}${noLines ? ", and takes no comments on lines" : ""}: posted once all the same`, {}, () => ({ review: rev2([A, B, C]), tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     // With no comments on lines, the second file comment is for one of those.
     yield* on(w, wf); push(); edit((s) => { s.noLines = noLines; s.failOn = [{ on: on1, left: noLines ? 1 : 0, after }]; }); yield* tick2(w, wf); yield* until(() => runsOf()[0]?.status === "paused"); yield* wf.resume(runsOf()[0].id); yield* until(over); yield* go(w, wf);
@@ -3910,6 +3935,7 @@ scenarios.push(
   ], (w) => {
     const [message = ""] = said(w), items = message.match(/Finding \d+/g) ?? [];
     return [...eq("errors left", read().failOn, []), ...eq("parts tried", asked("addPullRequestReview"), 3), ...eq("PR", standing(), [[50, 50, 3, "success", 1, true]]), ...eq("run", runsOf().map((r: any) => r.status), ["completed"]), ...eq("turns", turns(w), ["review", "tell@T1"]),
+      ...eq("resolved", comments().filter((c: any) => c.resolved).length, 50),
       ...eq("findings", items.sort(), points(50).map((p) => p.title).sort()), ...has("link", message, pr().reviews?.at(-1)?.url ?? "missing review"), ...within()];
   }),
   test("limits: GitHub says the query was too much without taking the second part: the first part doesn't count for it", { failOn: [{ on: "addPullRequestReview(", left: 1, resource: true }] }, () => ({ review: rev2(points(50)) }), Effect.fn(function* (w: any, wf: any) {
