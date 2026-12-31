@@ -6871,13 +6871,20 @@ const review = workflow(
       }
     }
     const earlier = { ...decided?.value.earlier, ...keptNow?.value.earlier };
-    // A replacement must not shed the original finding's hold or dispute history.
+    // The author can push before reporting a hold. Journal which originals must
+    // survive after the reviewer has identified the matching copies.
+    const protectedKeys = !keptNow ? [] : yield* step("protected findings", { returns: Schema.Array(Schema.String) },
+      Effect.map(stateOf(pr.id).get, entry => {
+        const state = Option.getOrElse(entry, () => before.state);
+        return apart.filter(({ key, point }) => state.hold?.keys?.includes(key) || state.decisions?.[key] ||
+          point.insisted || state.insisted?.includes(key)).map(({ key }) => key);
+      }));
     const copies = new Set<Found>();
-    for (const { name, key, point } of apart) {
+    for (const { name, key } of apart) {
       const match = /^duplicate N(\d+)$/.exec(earlier[name]?.is);
       const copy = match && candidates[Number(match[1]) - 1];
       if (!copy) continue;
-      if (before.state.hold?.keys?.includes(key) || before.state.decisions?.[key] || point.insisted || before.state.insisted?.includes(key)) {
+      if (protectedKeys.includes(key)) {
         copies.add(copy);
         earlier[name] = { is: "left open", reason: "" };
       } else earlier[name] = { ...earlier[name], is: "duplicate" };
@@ -8522,9 +8529,12 @@ const stopForPause = Effect.fn(function* (run: string, route: Route, author: Aut
       if (comments.some(hasReply)) return false;
       const keys = [...comments.filter(c => !c.resolved).map(c => c.id), ...(s.kept ?? []).map(keyFor)];
       const held = s.hold?.sha === sha ? Object.values(s.hold.batches ?? {}).flat() : [];
-      // A resolved or partial batch is not a terminal handoff. Don't rescan its comments on every tick.
-      if (!keys.length || !keys.every(k => held.includes(k) || blockedKey(s, k))) return null;
       if (route.dispute ? !keys.includes(route.dispute.key) : !s.hold?.batches?.[route.batch!]?.some(k => keys.includes(k))) return null;
+      if (!keys.every(k => held.includes(k) || blockedKey(s, k))) {
+        // Keep only this generation eligible when a later push settles the independent work.
+        yield* note(id, last => olderPause(last, old.pr) ? { ...last, stamp } : last);
+        return null;
+      }
       return yield* withTools(async call => {
         const { thread } = await call("t3_thread_read", { threadId: author.threadId, limit: 1, runLimit: 1 });
         return thread?.threadId === author.threadId && !thread.readOnly && !thread.archived && !thread.movedTo &&

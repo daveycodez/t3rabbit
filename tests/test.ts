@@ -1336,14 +1336,23 @@ const pauseCases = [
     edit(s=>{s.busy=false;}); yield* go(w,wf);
     return [...eq("no fifth turn",[said(w).length,gates().length],[4,1]),...has("checkpoint",progressNotes()[4]??"","Review round 5")];
   })),
-  ...[false,true].map(isSecurity=>test("pause: a held review-body duplicate stays off the new review, security="+isSecurity,{},()=>({
-    review:[rev2([{...A,where:"src/gone.ts:4",isSecurity}]),rev2([{...B,isSecurity}])],
-    tell:{reply:"F1 held: Decision needed"},kept:{output:{earlier:{E1:{is:"duplicate N1",reason:"Same cause"}}}},
-  }),Effect.fn(function* (w:any,wf:any){
-    yield* pushes(w,wf); push(); yield* go(w,wf);
-    return [...has("candidate",said(w,"kept")[0]??"","Bad word"),
-      ...eq("no repost or work",[posted().length,comments().length,said(w).length,said(w,"remind").length],[1,0,1,0])];
-  }))),
+  ...["ordinary", "security", "withheld"].map(kind => test("pause: hold arrives during duplicate review, " + kind,
+    {pr:{private:kind !== "withheld"}, authorBusy:true, reviewing:true}, () => {
+      const isSecurity = kind !== "ordinary";
+      return {
+        review:[rev2([{...A,where:"src/gone.ts:4",isSecurity}]),rev2([{...B,isSecurity}])],
+        tell:{reply:"F1 held: Decision needed",held:()=>read().authorBusy},
+        kept:{output:{earlier:{E1:{is:"duplicate N1",reason:"Same cause"}}},held:()=>read().reviewing},
+      };
+    }, Effect.fn(function* (w:any,wf:any) {
+      yield* on(w,wf); push(); yield* tick2(w,wf); yield* until(over);
+      yield* tick2(w,wf); yield* until(()=>said(w).length===1);
+      push(); yield* tick2(w,wf); yield* until(()=>said(w,"kept").length===1);
+      edit(s=>{s.authorBusy=false;}); yield* until(()=>!!stored("t3rabbit/pr/")[0].hold);
+      edit(s=>{s.reviewing=false;}); yield* go(w,wf);
+      return [...has("candidate",said(w,"kept")[0]??"","Bad word"),
+        ...eq("no repost or work",[posted().length,comments().length,said(w).length,said(w,"remind").length],[kind==="withheld"?0:1,0,1,0])];
+    }))),
 
   test("pause: a renamed private duplicate keeps its hold while an independent finding proceeds", {pr:{private:false}}, () => ({
     review:[rev2([{...A,isSecurity:true}]),rev2([{...B,isSecurity:true},{...A,isSecurity:true,where:"a.txt:3",problem:"Moved cause"}])],
@@ -1413,15 +1422,16 @@ const pauseCases = [
       return result;
     }))),
   test("pause: legacy held causes keep an older watch through independent work, then release it", {threads:[creator]}, () => ({
-    review:[rev2([A]),rev2([B],E1("still needed")),rev2([], {earlier:{E1:{is:"still needed",reason:"A"},E2:{is:"fixed",reason:"B"}}}), rev2([],E1("fixed"))],
-    tell:[{reply:"F1 held: Scope decision"},{reply:"F1 unpushed: Checking"}],
+    review:[rev2([A,C]),rev2([B],{earlier:{E1:{is:"still needed",reason:"A"},E2:{is:"fixed",reason:"C"}}}),rev2([], {earlier:{E1:{is:"still needed",reason:"A"},E2:{is:"fixed",reason:"B"}}}), rev2([],E1("fixed"))],
+    tell:[{reply:"F1 held: Scope decision\nF2 unpushed: Checking"},{reply:"F1 unpushed: Checking"}],
   }),Effect.fn(function* (w:any,wf:any) {
     yield* pushes(w,wf);
     // Legacy deliveries have no structured author summary. The link predates the report.
     sql("UPDATE workflow_steps SET name='legacy' WHERE name='author summary'");
-    sql("UPDATE workflow_store SET value_json=json_remove(value_json,'$.pause','$.openKeys','$.hold.keys','$.hold.whole','$.history.answered') WHERE key LIKE 't3rabbit/pr/%'");
+    sql("UPDATE workflow_store SET value_json=json_remove(value_json,'$.reviewRun','$.pause','$.openKeys','$.hold.keys','$.hold.whole','$.history.answered') WHERE key LIKE 't3rabbit/pr/%'");
     yield* watching("merged");
     sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].linkedAt','2025-01-01T00:00:00Z','$.pullRequests[0].watch.startedAt','2025-01-01T00:00:00Z')");
+    yield* go(w,wf,2); // The upgrade scan sees an open finding beside the held one.
     push(); yield* go(w,wf);
     const active=watches(), count=stored("t3rabbit/pr/")[0].history.answered.length;
     push(); yield* go(w,wf);
