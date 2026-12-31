@@ -65,7 +65,12 @@ const USUAL_FOLDER = path.join(process.env.HOME!, ".t3"); let t3Folder = USUAL_F
 // ---- a real repo, and the state GitHub and T3 would report
 const S = path.join(F, "state.json");
 const read = () => JSON.parse(fs.readFileSync(S, "utf8"));
-const edit = (f: (s: any) => void) => { const s = read(); f(s); fs.writeFileSync(`${S}.new`, JSON.stringify(s)); fs.renameSync(`${S}.new`, S); };
+const lock = createRequire(import.meta.url)("./lock.cjs");
+const edit = (f: (s: any) => void) => {
+  const free = lock(`${S}.lock`);
+  try { const s = read(); f(s); fs.writeFileSync(`${S}.new`, JSON.stringify(s)); fs.renameSync(`${S}.new`, S); }
+  finally { free(); }
+};
 const O = path.join(F, "origin");
 const g = (...a: string[]) => execFileSync("git", ["-C", O, ...a], { encoding: "utf8" }).trim();
 let n = 0;
@@ -1420,26 +1425,37 @@ const scenarios: any[] = [
   // ---- crashes and failures
   test("fake GitHub: a late answer about review threads leaves newer resolutions alone", {}, () => ({}), Effect.fn(function* () {
     const file = path.join(D, "bin/gh"), run = compileFunction(fs.readFileSync(file, "utf8").replace(/^#!/, "//"), ["process", "console", "require"], { filename: file });
-    const require = createRequire(import.meta.url), wrong: string[] = [];
+    const require = createRequire(file), wrong: string[] = [];
     const args = ["api", "graphql", "-f", "id=PR_0", "-f", "query=query($id: ID!) { node(id: $id) { ... on PullRequest { reviewThreads(first: 100) { nodes { isResolved } } } } }"];
-    // Resolve the threads right after gh takes its snapshot, before it can save anything.
-    const delayed = { ...fs, readFileSync: (file: string, encoding: BufferEncoding) => {
-      const was = fs.readFileSync(file, encoding);
-      if (file === S) resolveAll();
-      return was;
-    } };
-    for (const failOn of [[], [{ on: "addPullRequestReview(", left: 1 }]]) {
+    const on = "reviewThreads(", unrelated = { on: "addPullRequestReview(", left: 1 };
+    for (const { failOn, left, fails, changes } of [
+      { failOn: [], left: [] },
+      { failOn: [unrelated], left: [unrelated] },
+      { failOn: [{ on, left: 1 }], left: [{ on, left: 0 }] },
+      { failOn: [{ on, left: 0 }, unrelated], left: [unrelated], fails: "before" },
+      { failOn: [{ on, left: 0, after: true }], left: [], fails: "after" },
+      { failOn: [{ on, left: 0, sets: { page: 80 }, pr: { private: false } }], left: [], changes: true },
+    ]) {
       edit((s) => { s.failOn = failOn; s.page = 100; s.prs[0].threads = Array.from({ length: 50 }, (_, i) => ({ id: `T${i}`, resolved: false, comments: [] })); });
-      const proc = Object.assign(new EventEmitter(), { argv: [process.execPath, file, ...args], env: process.env });
-      let answer: any;
-      try { run(proc, { log: (text: string) => { answer = JSON.parse(text); } }, (name: string) => name === "fs" ? delayed : require(name)); }
+      // Resolve the threads once, right after gh takes its snapshot, before it can save anything.
+      let first = true;
+      const delayed = { ...fs, readFileSync: (file: string, encoding: BufferEncoding) => {
+        const was = fs.readFileSync(file, encoding);
+        if (file === S && first) { first = false; resolveAll(); }
+        return was;
+      } };
+      const exit = new Error("exit"), proc = Object.assign(new EventEmitter(), { argv: [process.execPath, file, ...args], env: process.env, exit: () => { throw exit; } });
+      let answer: any, error = "";
+      try { run(proc, { log: (text: string) => { answer = JSON.parse(text); }, error: (text: string) => { error = text; } }, (name: string) => name === "fs" ? delayed : require(name)); }
+      catch (e) { if (e !== exit) throw e; }
       finally { proc.emit("exit"); }
-      wrong.push(...eq("open in the answer", answer.data.node.reviewThreads.nodes.filter((t: any) => t.isResolved === false).length, 50),
-        ...eq(`resolved with ${JSON.stringify(failOn)}`, pr().threads.filter((t: any) => t.resolved).length, 50), ...eq("failures left", read().failOn, failOn));
+      const which = JSON.stringify(failOn);
+      wrong.push(...eq(`error with ${which}`, error, fails ? "HTTP 502" : ""),
+        ...eq(`open in the answer with ${which}`, answer?.data.node.reviewThreads.nodes.filter((t: any) => t.isResolved === false).length, fails === "before" ? undefined : 50),
+        ...eq(`resolved with ${which}`, pr().threads.filter((t: any) => t.resolved).length, 50), ...eq(`failures left with ${which}`, read().failOn, left));
+      if (changes) wrong.push(...eq("scheduled changes", [read().page, pr().private], [80, false]));
     }
-    edit((s) => { s.failOn = [{ on: "reviewThreads(", left: 1 }]; });
-    execFileSync(file, args);
-    return [...wrong, ...eq("matching counter", read().failOn, [{ on: "reviewThreads(", left: 0 }])];
+    return wrong;
   })),
   ...["addPullRequestReview(", "file comment"].flatMap((on1) => [false, true].flatMap((after) => [false, true].map((noLines) => test(`GitHub fails ${after ? "just after" : "at"} ${on1.replace("(", "")}${noLines ? ", and takes no comments on lines" : ""}: posted once all the same`, {}, () => ({ review: rev2([A, B, C]), tell: FIXES }), Effect.fn(function* (w: any, wf: any) {
     // With no comments on lines, the second file comment is for one of those.
