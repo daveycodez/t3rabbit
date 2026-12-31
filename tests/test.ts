@@ -694,10 +694,10 @@ const FOUND_A = { claude: { points: [A] }, codex: { points: [A] } };
 const fixers = (w: any) => said2(w, "tell").filter((t: any) => t.prompt.includes(FIX)).map((t: any) => t.thread);
 const FOREIGN = { ...THEIRS, pr: { by: "octocat", perm: "READ", private: false }, threads: [ASKER], reads: FOUND_A };
 
-/** Give the test engine the two tables the app uses for a PR watch, as T3 Code makes them. */
+/** Give the test engine the tables the app uses for a PR watch, as T3 Code makes them. */
 const watching = Effect.fn(function* (mode?: "checks" | "merged", creators?: any[]) {
   const empty = new DatabaseSync(yield* Effect.promise(emptyDatabase), { readOnly: true }), db = new DatabaseSync(process.env.STEPS_DB!);
-  for (const { sql } of empty.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_threads','orchestration_command_receipts')").all()) db.exec(String(sql));
+  for (const { sql } of empty.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_threads','orchestration_command_receipts','orchestration_v2_projection_turn_items')").all()) db.exec(String(sql));
   const link = { host: "github.com", repository: "me/app", number: 7, url, linkedAt: ago(2), source: "created", snapshot: null, stack: null };
   if (creators) creators.forEach((t, i) => putThread(db, t.threadId, i, { pullRequests: t.pullRequests.map((pr:any) => ({ ...link, ...pr })) }));
   else putThread(db, "T-author", 1, { pullRequests: [{ ...link, ...(mode && { watch: { ...newWatch(ago(1)), ...(mode === "merged" && { until: mode }) } }) }] });
@@ -712,6 +712,7 @@ const applyWatch = (command: any) => {
   if (eq("command", [type, threadId, host, repository, number, link], ["thread.pull-request.watch", "T-author", "github.com", "me/app", 7, undefined]).length) throw new Error(JSON.stringify(command));
   const db = new DatabaseSync(process.env.STEPS_DB!, { timeout: 3000 }), now = new Date(Date.now()).toISOString(), was = currentWatch();
   const watch = { ...(was ? { ...was, requestedAt: now } : newWatch(now)), until: until === "merged" ? until : undefined };
+  if (watching && command.expectedEndedWatch !== sql("SELECT json_extract(payload_json,'$.pullRequests[0].endedWatch.startedAt') AS ended FROM orchestration_v2_projection_threads WHERE thread_id='T-author'")[0].ended) { db.close(); return; }
   if (watching) db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(json_set(payload_json, '$.pullRequests[0].watch', json(?)), '$.pullRequests[0].endedWatch') WHERE thread_id = 'T-author'").run(JSON.stringify(watch));
   else db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(json_set(payload_json, '$.pullRequests[0].endedWatch', json_extract(payload_json, '$.pullRequests[0].watch')), '$.pullRequests[0].watch') WHERE thread_id = 'T-author'").run();
   put(db, "orchestration_command_receipts", { command_id: commandId, aggregate_id: threadId, aggregate_kind: "thread", command_type: type, status: "accepted", accepted_at: now });
@@ -1774,6 +1775,48 @@ const scenarios: any[] = [
       ...has("review", said(w, "review")[0], "Do not infer missing requirements or passing checks")];
   })),
   // ---- The author's PR watch
+  ...["clean", "missed push", "other PR", "no change", "stop", "relinked", "other turn", "same head", "renewed", "manual during sign-in"].map(mode =>
+    test("PR watch: restart after cleanup, " + mode, {}, () => ({ review: () => rev2([]) }), Effect.fn(function* (w:any,wf:any) {
+      yield* watching("merged");
+      const sha = yield* pushes(w,wf);
+      const [turn] = sql("SELECT * FROM workflow_steps WHERE name='tell' AND run_id IN (SELECT run_id FROM workflow_steps WHERE name='verdict delivered')");
+      const wrapped = mode === "missed push";
+      const result = { url: mode === "other PR" ? url+"1" : url, wasWatching: mode !== "no change", watching: false };
+      const db = new DatabaseSync(process.env.STEPS_DB!);
+      put(db, "orchestration_command_receipts", { command_id:"server:mcp-pr-watch:T-author:1", aggregate_id:"T-author", aggregate_kind:"thread",
+        command_type:"thread.pull-request.watch", status:"accepted", accepted_at:turn.started_at });
+      put(db, "orchestration_v2_projection_turn_items", { thread_id:"T-author", run_id:mode === "other turn" ? "other" : turn.turn_id,
+        type:"dynamic_tool", status:"completed", payload_json:JSON.stringify(wrapped
+          ? { toolName:"mcp__t3-code__unwatch_pull_request", output:{ content:JSON.stringify(result) } }
+          : { toolName:"t3-code.unwatch_pull_request", output:result }) });
+      const ended = { ...currentWatch(), headSha: mode === "same head" ? null : sha, stoppedAt: mode === "stop" ? turn.started_at : undefined };
+      if (mode === "renewed") ended.requestedAt = turn.started_at;
+      db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json=json_remove(json_set(payload_json,'$.pullRequests[0].endedWatch',json(?)),'$.pullRequests[0].watch')").run(JSON.stringify(ended));
+      db.close();
+      if (mode === "relinked") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].linkedAt','2099-01-01T00:00:00Z')");
+      if (wrapped) {
+        sql("UPDATE orchestration_v2_projection_turn_items SET status='running'");
+        push(); yield* go(w,wf);
+        if (watches().length) return ["Restarted without proof"];
+        sql("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
+      }
+      if (mode === "same head") sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.sha','') WHERE key LIKE 't3rabbit/pr/%'");
+      else push();
+      if (mode === "manual during sign-in") {
+        const hold = path.join(F,"hold-sign-in"); fs.writeFileSync(hold,"");
+        const look = yield* Effect.forkChild(tick2(w,wf));
+        yield* until(() => fs.readFileSync(path.join(F,"auth.log"),"utf8").includes("t3rabbit watch"), 5000);
+        const reached = fs.readFileSync(path.join(F,"auth.log"),"utf8").includes("t3rabbit watch");
+        const changed = new DatabaseSync(process.env.STEPS_DB!);
+        put(changed, "orchestration_command_receipts", { command_id:"manual", aggregate_id:"T-author", aggregate_kind:"thread",
+          command_type:"thread.pull-request.watch", status:"accepted", accepted_at:new Date().toISOString() });
+        changed.close(); fs.rmSync(hold); yield* Fiber.join(look);
+        if (!reached) return ["Never reached the dispatch check"];
+      }
+      yield* go(w,wf);
+      return [...eq("watch",watches(), mode === "clean" || wrapped ? ["merged","checks"] : []),
+        ...eq("reviews",said(w,"review").length,wrapped ? 3 : 2)];
+    }))),
   test("PR watch: no GitHub checks, a security review, a finding and an accepted reply", { pr: { perm: "READ" }, hold: true }, () => ({
     review: rev2([], { needsSecurityReview: true }), security: { output: { points: [B] }, held: () => read().hold }, tell: { reply: "Not needed", held: () => read().fixing }, replies: OK,
   }), Effect.fn(function* (w: any, wf: any) {

@@ -8503,8 +8503,50 @@ const WATCHES = "t3rabbit/watch/";
 const Watched = Schema.Struct({ id: Schema.String, threadId: Schema.String, url: Schema.String, command: Schema.String, release: Schema.optional(Schema.Boolean) });
 type Watched = typeof Watched.Type;
 
+type NewPush = { run: string; sha: string };
+/** An ordinary Unwatch can also lack stoppedAt. Only the clean verdict turn for
+ * this PR can prove cleanup. A later review may already have missed its watch. */
+const endedByReviewer = Effect.fn(function* (item: Watched, push: NewPush, linked: string, started: string, requested: string) {
+  const { id, threadId, url } = item;
+  const state = Option.getOrUndefined(yield* stateOf(id).get);
+  if (!state?.sha || state.sha === push.sha || state.url !== url || state.closed !== undefined ||
+      state.next?.sha !== push.sha || !sameOwner(item, state.author) || state.ended || parked(state)) return null;
+  const stamp = state.stamp;
+  if (stamp && (stamp.threadId !== threadId || stamp.url !== url || stamp.linkedAt !== linked ||
+      stamp.started !== started || stamp.requested !== requested)) return null;
+  // Completed messages can lose their input. Their keys name the review run or the settled commit.
+  const [proof] = yield* rowsOf(
+    `WITH last AS (
+       SELECT command_id, accepted_at FROM orchestration_command_receipts
+       WHERE aggregate_kind='thread' AND aggregate_id=$threadId AND command_type='thread.pull-request.watch' AND status='accepted'
+       ORDER BY result_sequence DESC LIMIT 1
+     ), calls AS (
+       SELECT c.command_id, CASE WHEN json_valid(json_extract(i.payload_json,'$.output.content'))
+         THEN json_extract(i.payload_json,'$.output.content') ELSE json_extract(i.payload_json,'$.output') END AS reply
+       FROM last c JOIN workflow_runs m ON m.workflow='t3rabbit-message' AND m.subject_url=$url
+       JOIN workflow_steps s ON s.run_id=m.run_id AND s.name='tell' AND s.status='completed'
+       JOIN workflow_steps v ON v.run_id=m.run_id AND v.name='verdict delivered' AND v.status='completed'
+       JOIN orchestration_v2_projection_turn_items i ON i.thread_id=s.thread_id AND i.run_id=s.turn_id
+       WHERE s.thread_id=$threadId AND s.environment_id IS NULL AND m.status IN ('completed','skipped')
+         AND (m.idempotency_key GLOB $prefix || '*/settled' AND m.idempotency_key <> $prefix || $sha || '/settled'
+           OR EXISTS (SELECT 1 FROM workflow_runs r WHERE r.workflow='t3rabbit' AND r.subject_url=$url
+             AND m.idempotency_key GLOB $prefix || r.run_id || '/[0-9]*'
+             AND r.status='completed' AND json_extract(r.input_json,'$.id')=$id AND json_extract(r.input_json,'$.sha')<>$sha))
+         AND i.type='dynamic_tool' AND i.status='completed'
+         AND json_extract(i.payload_json,'$.toolName') IN ('t3-code.unwatch_pull_request','mcp__t3-code__unwatch_pull_request')
+         AND c.command_id GLOB 'server:mcp-pr-watch:' || $threadId || ':*'
+         AND c.accepted_at BETWEEN s.started_at AND s.ended_at AND c.accepted_at >= max($started,$requested,$linked)
+         AND c.accepted_at < (SELECT started_at FROM workflow_runs WHERE run_id=$run AND ended_at IS NULL AND status<>'paused')
+     )
+     SELECT command_id FROM calls WHERE json_extract(reply,'$.url')=$url COLLATE NOCASE
+       AND json_type(reply,'$.wasWatching')='true' AND json_type(reply,'$.watching')='false' LIMIT 1`,
+    { id, threadId, url, prefix: id + "@", ...push, linked, started, requested });
+  return proof?.command_id ?? null;
+});
+
 /** The tools don't say who last asked for a watch. Even asking for the same one again changes requestedAt. */
-const watchLink = Effect.fn(function* ({ threadId, url, command }: Watched, inspectEnd = false) {
+const watchLink = Effect.fn(function* (item: Watched, inspectEnd: boolean | NewPush = false) {
+  const { threadId, url, command } = item;
   const [row] = yield* rowsOf(
     `SELECT p.value AS link, c.accepted_at AS accepted
      FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') p
@@ -8522,28 +8564,34 @@ const watchLink = Effect.fn(function* ({ threadId, url, command }: Watched, insp
   if (host !== "github.com" || pageOf({ repo: repository, number }).toLowerCase() !== url.toLowerCase()) return null;
   if (typeof linkedAt !== "string" || (snapshot !== null && snapshot?.state !== "open")) return null;
   if (watch !== undefined && (typeof watch?.startedAt !== "string" || ![undefined, "merged"].includes(watch.until))) return null;
-  // Only the pause/resume path inspects a previously ended watch. Stop always wins.
+  // A verified resume has its own pause receipt. Stop always wins.
   if (endedWatch !== undefined && (!inspectEnd || watch || endedWatch?.stoppedAt || !endedWatch?.startedAt)) return null;
   const started = watch?.startedAt ?? endedWatch?.startedAt;
   const requested = watch?.requestedAt ?? endedWatch?.requestedAt ?? started;
+  let cleanup: string | null = null;
+  if (endedWatch && typeof inspectEnd === "object") {
+    if (endedWatch.headSha === inspectEnd.sha || !started || !requested || !linkedAt) return null;
+    cleanup = yield* endedByReviewer(item, inspectEnd, linkedAt, started, requested);
+    if (!cleanup) return null;
+  }
   const merged = watch?.until === "merged";
   return {
     target: { threadId, host, repository, number },
-    linkedAt, started, requested, ended: endedWatch?.startedAt ?? null, accepted: row.accepted,
+    linkedAt, started, requested, cleanup, ended: endedWatch?.startedAt ?? null, accepted: row.accepted,
     merged, ours: merged && requested === row.accepted,
   };
 });
 
 /** Check again after signing in. Without a link in the command T3 Code can't put back a PR that was unlinked. */
-const setReviewWatch = Effect.fn(function* (runId: string, item: Watched, before: NonNullable<Effect.Success<ReturnType<typeof watchLink>>>, until: "merged" | "checks") {
+const setReviewWatch = Effect.fn(function* (runId: string, item: Watched, before: NonNullable<Effect.Success<ReturnType<typeof watchLink>>>, until: "merged" | "checks", restart?: NewPush) {
   const origin = yield* surelyOwnOrigin(runId, "t3rabbit-watch");
   yield* Effect.acquireUseRelease(
     signIn("1m", ["--scope", "orchestration:operate", "--label", "t3rabbit watch"]),
     Effect.fn(function* ({ token }) {
       if ((yield* surelyOwnOrigin(runId, "t3rabbit-watch")) !== origin) return yield* Effect.fail(new Error("T3 Code's address changed."));
-      const link = yield* watchLink(item, !!before.ended);
+      const link = yield* watchLink(item, restart ?? !!before.ended);
       if (!link || link.linkedAt !== before.linkedAt || link.ended !== before.ended ||
-          link.started !== before.started || link.requested !== before.requested) return;
+          link.started !== before.started || link.requested !== before.requested || link.cleanup !== before.cleanup) return;
       if (until === "merged" ? link.merged : !link.ours) return;
       yield* askApp(origin, token, "orchestration.dispatchCommand", {
         type: "thread.pull-request.watch", ...link.target, watching: true, until, expectedEndedWatch: link.ended,
@@ -8559,11 +8607,11 @@ const sameGeneration = (link: WatchLink, stamp: WatchStamp) =>
   link.linkedAt === stamp.linkedAt && link.started === stamp.started && link.requested === stamp.requested;
 const pauseCommand = (stamp: WatchStamp) => stamp.command + ":pause";
 
-const watchAuthor = Effect.fn(function* (runId: string, item: Watched, sha: string, promote: boolean, resume: boolean) {
+const watchAuthor = Effect.fn(function* (runId: string, item: Watched, sha: string, promote: boolean, resume: boolean, restart?: NewPush) {
   const state = Option.getOrUndefined(yield* stateOf(item.id).get);
   const carried = parked(state);
   const ended = resume && state?.ended;
-  const link = yield* watchLink(item, !!ended);
+  const link = yield* watchLink(item, restart ?? !!ended);
   if (!link) return;
   if (carried && state) {
     if (state.ended || !link.started || !state.author || !sameOwner(item, state.author)) return;
@@ -8575,7 +8623,7 @@ const watchAuthor = Effect.fn(function* (runId: string, item: Watched, sha: stri
       if (!legacy || !(Date.parse(link.requested) <= legacy.at) || !(Date.parse(link.linkedAt) <= legacy.at)) return;
     }
   }
-  if (link.ended) {
+  if (link.ended && !link.cleanup) {
     if (!ended || ended.threadId !== item.threadId || ended.url !== item.url || !sameGeneration(link, ended)) return;
     const receipt = yield* watchLink({ ...item, command: pauseCommand(ended) }, true);
     if (!receipt?.accepted || !receipt.ended || !sameGeneration(receipt, ended)) return;
@@ -8585,7 +8633,7 @@ const watchAuthor = Effect.fn(function* (runId: string, item: Watched, sha: stri
     const entry = store.entry(WATCHES + item.id + "/" + item.threadId, Watched);
     if (!link.ended && Option.isSome(yield* entry.get)) return;
     yield* entry.set(item);
-    yield* Effect.ignore(setReviewWatch(runId, item, link, "merged"));
+    yield* Effect.ignore(setReviewWatch(runId, item, link, "merged", restart));
     const after = yield* watchLink(item);
     if (!after?.ours || after.linkedAt !== link.linkedAt) return;
     current = after;
@@ -8781,10 +8829,10 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
   const open = new Map(prs.map(({ pr }) => [pr.id, pr]));
   /** Start first, so a failure to watch can't hold up the review. Only automatic reviews of the user's own PRs do this. */
   const mine = new Set(prs.filter(({ opener }) => opener.isUser).map(({ pr }) => pr.id));
-  const holdWatch = (pr: Pr, author: Author, id: string, resume = false) =>
+  const holdWatch = (pr: Pr, author: Author, id: string, resume = false, restart?: NewPush) =>
     Effect.ignoreCause(Effect.timeout(watchAuthor(runId, {
       id: pr.id, threadId: author.threadId, url: pr.url, command: `t3rabbit:watch:${id}`,
-    }, pr.sha, canWatch(pr), resume), "10 seconds"));
+    }, pr.sha, canWatch(pr), resume, restart), "10 seconds"));
   const startReview = Effect.fn(function* (pr: Reviewing & { author: Author | null; of: "push" | "replies" | "security"; shows: boolean }, key: string, isOff = false) {
     const last = Option.getOrUndefined(yield* stateOf(pr.id).get);
     const resumed = pr.of === "push" && !pr.isAsked && !pr.isOnce && mine.has(pr.id) && !isOff &&
@@ -8796,7 +8844,8 @@ const look = Effect.fn(function* (runId: string, plan: WatchPlan) {
     const { author } = pr;
     if (pr.of === "push" && !pr.isAsked && !pr.isOnce && !isOff && author && !author.environment && mine.has(pr.id)) {
       yield* note(pr.id, state => ({ ...state, watchAllowed: canWatch(pr) }));
-      yield* holdWatch(pr, author, id, resumed);
+      const restart = !resumed && !pausedStart && canWatch(pr) && last?.sha && last.sha !== pr.sha ? { run: id, sha: pr.sha } : undefined;
+      yield* holdWatch(pr, author, id, resumed, restart);
     }
     // Invalidate old batches on a replacement run, even if it reviews the same commit.
     if (pr.of === "push" && states.get(pr.id)?.hold) {
