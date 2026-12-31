@@ -8168,8 +8168,10 @@ const takeBackPrivate = Effect.fn(function* (runId: string) {
           ({ sessionId }) => signOut(sessionId));
         if (!ok) return;
       }
+      // The stopped turn can report an uncertain result before its cancellation is confirmed.
       if (stale || !value.turn) yield* entry.update(old =>
-        Option.isSome(old) && old.value.status === "queued" && old.value.step === held.step
+        Option.isSome(old) && old.value.step === held.step &&
+        (old.value.status === "queued" || (stale && old.value.status === "uncertain" && old.value.turn === turnId))
           ? { ...old.value, turn: turnId, status: stale ? "superseded" : "queued" } : Option.getOrUndefined(old));
     }), "12 seconds"));
   }

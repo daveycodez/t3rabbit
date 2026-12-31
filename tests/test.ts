@@ -258,7 +258,9 @@ const tools = (threads: Record<string, any[]>, broken = false) => Effect.promise
       if (command.type === "queued-run.cancel") {
         const ok = withdrawTurn(command.threadId, command.runId);
         if (read().loseWithdrawal) return socket.close();
-        return socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: ok ? "Success" : "Failure" } }));
+        const confirm = () => socket.send(JSON.stringify({ _tag: "Exit", requestId: m.id, exit: { _tag: ok ? "Success" : "Failure" } }));
+        // The stopped turn may finish before the caller hears that its cancellation succeeded.
+        return read().delayWithdrawal ? setTimeout(confirm, 750) : confirm();
       }
       if (!read().refuseWatch) applyWatch(command);
       if (read().dropReply) return socket.close();
@@ -980,7 +982,7 @@ const scope111 = [
       ...eq("grouped", message.split("replay · ").length,3),
       ...eq("private",/Other commit/.test(message) || /Current job|package missing/.test(hub()),false)];
   })),
-  ...["owner", "offline", "moved", "closed", "reassigned"].map(mode => test("delivery: private notice " + mode, { hold:true }, () => ({
+  ...["owner", "offline", "moved", "closed", "reassigned"].map(mode => test("delivery: private notice " + mode, { hold:true, delayWithdrawal:mode==="moved" }, () => ({
     review: rev2([A]), tell: {reply:"F1 held: Scope expanded"},
     "private notice": { reply:"OK", held: () => read().hold },
   }), Effect.fn(function* (w:any,wf:any) {
