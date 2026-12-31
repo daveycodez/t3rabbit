@@ -31,7 +31,7 @@ Before fixing, the agent records `git diff --shortstat` against the PR's merge b
 
 **A pause normally applies to one finding.** If a fix needs a decision, other fixes can proceed. A dispute also leaves unrelated work alone. T3Rabbit pauses the whole batch when growth or scope affects it all, when it can't establish review history, or before a fifth automatic fix cycle.
 
-Each commit counts once when the author answers a fix request. Reviews without that work, repeated replies and retries don't spend another round. Every eligible push still gets reviewed. Resolved findings leave the hold. A fully covered clean review clears the holds, round count and size comparison. An incomplete review leaves them in place.
+Each commit counts once when a fix request reaches the author, even if the turn ends without a usable answer. Reviews without that work, repeated replies and retries don't spend another round. Every eligible push still gets reviewed. Resolved findings leave the hold. A fully covered clean review clears the holds, round count and size comparison. An incomplete review leaves them in place.
 
 The private notice separates new and carried findings and includes available evidence and check results. Unchanged pauses stay quiet. The notice asks for a summary in chat without using tools during that turn. No reply is required.
 

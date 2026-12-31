@@ -4422,11 +4422,11 @@ const rated = (points: ReadonlyArray<Pick<Found, "severity">>, link?: string) =>
 };
 const ANSWERED = "Classify only the latest response to this finding. Use question, acknowledgment or evidence for those alone, left open for unrelated remarks. Use still needed for actual disagreement only if the finding survives rechecking. Use decision for an apparent user override (including a reported decision), even on a push. An ambiguous claim stays open. Never treat a claim of identity as confirmation.";
 const REASON = "Your concise reply. Preview Markdown. Answer every question. Cite concrete evidence for insisting, including why the reply fails. For a second disagreement summarize both sides briefly. Give a one-line reason for dropping.";
-const ruling = (comment: Comment | null, push: boolean, canReplace = false) => {
+const ruling = (comment: Comment | null, push: boolean, duplicates: string[] = []) => {
   const reply = !comment || hasReply(comment);
   return Schema.Struct({
     is: Schema.Literals(comment?.resolved ? ["left open"] : [
-      ...(push ? ["fixed"] : []), ...(canReplace ? ["duplicate"] : []), "still needed", "dropped", ...(reply ? ["left open", "question", "acknowledgment", "evidence", "decision"] : []),
+      ...(push ? ["fixed"] : []), ...duplicates, "still needed", "dropped", ...(reply ? ["left open", "question", "acknowledgment", "evidence", "decision"] : []),
     ]).annotate({ description: `Drop nits, false alarms and changes not worth making in this PR. ${reply ? ANSWERED : ""}` }),
     reason: (reply && (!push || comment) ? Schema.String.check(Schema.isNonEmpty()) : Schema.String).annotate({ description: REASON }),
   });
@@ -4663,11 +4663,11 @@ const startBackground = Effect.fn(function* () {
 });
 
 // Reuse identical shapes to stay under T3's schema size limit on large reviews.
-const outcomes = (open: ReadonlyArray<Open>, push: boolean, canReplace = false) => {
+const outcomes = (open: ReadonlyArray<Open>, push: boolean, duplicates: string[] = []) => {
   const forms = new Map<string, Schema.Codec<unknown>>();
   return Schema.Struct(Object.fromEntries(open.map(({ name, comment }) => {
     const kind = !comment ? "Private" : comment.resolved ? "Resolved" : hasReply(comment) ? "Reply" : "Open";
-    if (!forms.has(kind)) forms.set(kind, Schema.suspend(() => ruling(comment, push, canReplace)).annotate({ identifier: kind }));
+    if (!forms.has(kind)) forms.set(kind, Schema.suspend(() => ruling(comment, push, duplicates)).annotate({ identifier: kind }));
     return [name, forms.get(kind)!];
   }))).annotate({ description: RECHECK });
 };
@@ -5222,7 +5222,10 @@ const canResume = (items: any[], turn: string, threadId: string, repo: string, n
     single && /^(?:resume automatic fixes|t3rabbit resume|unpause(?: it| this pr)?(?: and fix (?:all(?: the findings)?|everything))?)$/.test(text);
 };
 
+// An empty receipt also blocks the legacy lookup until this new decision is delivered.
+const unreported = { receipt: "", signature: "" };
 const pauseReceipt = Effect.fn(function* (id: string, last: State, author: Author) {
+  if (last.pause?.receipt === "") return;
   // Only a confirmed handoff is a resume boundary. Older builds recorded receipts without a pause field.
   const saved = last.pause ? Option.getOrUndefined(yield* store.entry(RECEIPTS + last.pause.receipt, Receipt).get)
     : (yield* store.entries(RECEIPTS, Receipt)).map(({ value }) => value).filter(r => r.route?.id === id &&
@@ -5445,22 +5448,25 @@ const priorHeads = Effect.fn(function* (pr: Pr, state: State, base: string) {
   if (history.answered || !history.heads.length || !history.first) return { ...history, answered: history.answered ?? [] };
   // Completed message inputs may have been erased. Their keys still name the review run.
   const rows = yield* rowsOf(
-    "WITH answers AS (SELECT DISTINCT substr(m.idempotency_key, length($id)+2, 32) AS review " +
+    "WITH answers AS (SELECT DISTINCT substr(m.idempotency_key, length($id)+2) AS delivery " +
     "FROM workflow_runs m JOIN workflow_steps s USING(run_id) " +
-    "WHERE m.workflow='t3rabbit-message' AND m.idempotency_key GLOB $prefix AND s.name='author summary' AND s.status='completed') " +
-    "SELECT DISTINCT substr(r.idempotency_key, length($id)+2, 40) AS sha, a.review FROM workflow_runs r " +
-    "LEFT JOIN answers a ON a.review=r.run_id WHERE r.workflow='t3rabbit' AND r.idempotency_key GLOB $prefix",
+    "WHERE m.workflow='t3rabbit-message' AND m.idempotency_key GLOB $prefix || '/[0-9]*' AND instr(m.idempotency_key,' ')=0 " +
+    "AND json_extract(m.input_json,'$.isReport') IS NOT 1 AND s.name IN ('tell','it is there','note what it has','author summary') AND s.status='completed') " +
+    "SELECT DISTINCT substr(r.idempotency_key, length($id)+2, 40) AS sha, a.delivery FROM workflow_runs r " +
+    "LEFT JOIN answers a ON substr(a.delivery,1,instr(a.delivery,'/')-1)=r.run_id WHERE r.workflow='t3rabbit' AND r.idempotency_key GLOB $prefix",
     { id: pr.id, prefix: pr.id + "@*" }).pipe(Effect.timeout("3 seconds"), Effect.option);
   const retained = Option.getOrElse(rows, () => []);
   const known = new Set(retained.map(row => row.sha));
   if (history.heads.some(sha => !known.has(sha))) return { ...history, first: "", answered: [] };
-  const answered = new Set(retained.filter(row => row.review).map(row => row.sha));
+  const answered = new Set(retained.filter(row => row.delivery).map(row => row.sha));
   return { ...history, answered: history.heads.filter(sha => answered.has(sha)) };
 });
 
 const Progress = Schema.Struct({ round: Schema.Number, text: Schema.String });
+const roundFor = (history: State["history"], sha: string) =>
+  history?.first ? new Set([...(history.answered ?? []), sha]).size : 0;
 const reviewProgress = Effect.fn(function* (pr: Pr, base: string, history: NonNullable<State["history"]>) {
-  const round = history.first ? new Set([...(history.answered ?? []), pr.sha]).size : 0;
+  const round = roundFor(history, pr.sha);
   const first = { sha: history.first, base: history.base };
   const folder = repoFolder(pr.repo);
   const size = (sha: string) => Effect.map(git(folder, [...DIFF, "--shortstat", base, sha, "--"]), (s) => s.trim() || "empty");
@@ -5634,7 +5640,8 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
     const batches = { ...s.hold?.batches };
     for (const [id, earlier] of Object.entries(batches)) if (earlier.some(key => surviving.includes(key))) delete batches[id];
     if (current) batches[about] = surviving;
-    return { ...s, hold: { sha: s.reviewed.sha, batch: about, explicit: explicit || !!s.hold?.explicit,
+    const expanded = (whole && !s.hold?.whole) || surviving.some(key => !s.hold?.keys?.includes(key));
+    return { ...s, pause: expanded ? unreported : s.pause, hold: { sha: s.reviewed.sha, batch: about, explicit: explicit || !!s.hold?.explicit,
       whole: whole || !!s.hold?.whole, keys: [...new Set([...(s.hold?.keys ?? []), ...surviving])], batches } };
   }));
   if (defer || !state?.hold || state.hold.sha !== sha || state.reviewed?.sha !== sha) return;
@@ -6271,7 +6278,7 @@ const review = workflow(
             const old = s.hold;
             const inherited = Object.values(old?.batches ?? {}).flat();
             const keys = (old?.keys ?? (inherited.length ? inherited : previous)).filter(key => openKeys.includes(key));
-            const whole = old?.whole ?? (!!old && !old.explicit && (!history.first || (history.answered?.length ?? 0) >= 4));
+            const whole = old?.whole ?? (!!old && !old.explicit && (!history.first || roundFor(history, pr.sha) >= 5));
             const incomplete = s.owed || s.unsecured !== undefined;
             const hold = !old || clean || (!whole && !keys.length && !incomplete) ? undefined :
               { ...old, keys, whole, ...(pr.of === "replies" ? {} : { batch: run.id, sha: pr.sha, batches: {} }) };
@@ -6416,7 +6423,7 @@ const review = workflow(
             `${source} replied:\n${quote(assessed(key) ?? reply?.says ?? clean(before.state.answer ?? ""))}`,
             `Reviewer:\n${quote(reason || point.evidence || point.problem)}`,
           ].join("\n\n");
-          yield* note(pr.id, state => ({ ...state, decisions: { ...state.decisions, [key]: { review: run.id, summary } } }));
+          yield* note(pr.id, state => ({ ...state, pause: unreported, decisions: { ...state.decisions, [key]: { review: run.id, summary } } }));
         }
       }));
       return results;
@@ -6488,7 +6495,8 @@ const review = workflow(
       const insisted = rulings.filter(({ is }) => is === "still needed");
       /** Without those on GitHub if someone else opened the PR, who has the answer there. */
       const forThread = rulings.filter(({ comment, point }) => !isTheirs || (!comment && !point.review));
-      const gated = before.state.hold?.whole || !before.state.history?.first || (before.state.history.answered?.length ?? 0) >= 4;
+      const cycle = roundFor(before.state.history, pr.sha);
+      const gated = before.state.hold?.whole || !cycle || cycle >= 5;
       const info = forThread.filter(one => !one.pending && ["question", "evidence"].includes(one.is));
       const followUp = forThread.filter(one => !one.pending && (one.is === "still needed" || (!gated && info.includes(one))));
       const answerNote = info.length && gated ? "Reviewer answers only. No edits or posting for these findings.\n" +
@@ -6822,15 +6830,17 @@ const review = workflow(
             Schema.Struct({ ...Earlier(together), ...incidental }),
           );
     const foundNow = all.filter(({ isSecurity }) => isSecurity);
+    let candidates = foundNow;
     const askKept = (found: typeof foundNow) => ({
       brief: [
         ASK_KEPT,
         ...about,
         listing(apart),
         ...answered,
-        ...(found.length === 0 ? [] : [`These are new. Say \`duplicate\` for one above that is the same as one of these:\n\n${found.map(barredItem).join("\n\n")}`]),
+        ...(found.length === 0 ? [] : ["For the same cause fully covered by one fix, identify the matching new finding (e.g. duplicate N1). Otherwise keep them separate.\n\n" +
+          found.map((point, i) => "N" + (i + 1) + ". " + barredItem(point)).join("\n\n")]),
       ].join("\n\n"),
-      returns: Schema.Struct({ earlier: outcomes(apart, true, found.length > 0), ...incidental }),
+      returns: Schema.Struct({ earlier: outcomes(apart, true, found.map((_, i) => "duplicate N" + (i + 1))), ...incidental }),
     });
     let keptNow: Did | undefined;
     if (!isLate && apart.length > 0) {
@@ -6844,11 +6854,23 @@ const review = workflow(
       }
       if (keptNow === undefined) {
         // If none of them can just now, the rest doesn't wait for that. The others do it without those.
-        const { brief, returns } = askKept(foundNow.filter(({ fromSecurity }) => !fromSecurity));
+        candidates = foundNow.filter(({ fromSecurity }) => !fromSecurity);
+        const { brief, returns } = askKept(candidates);
         keptNow = yield* askOne("kept", brief, returns);
       }
     }
     const earlier = { ...decided?.value.earlier, ...keptNow?.value.earlier };
+    // A replacement must not shed the original finding's hold or dispute history.
+    const copies = new Set<Found>();
+    for (const { name, key, point } of apart) {
+      const match = /^duplicate N(\d+)$/.exec(earlier[name]?.is);
+      const copy = match && candidates[Number(match[1]) - 1];
+      if (!copy) continue;
+      if (before.state.hold?.keys?.includes(key) || before.state.decisions?.[key] || point.insisted || before.state.insisted?.includes(key)) {
+        copies.add(copy);
+        earlier[name] = { is: "left open", reason: "" };
+      } else earlier[name] = { ...earlier[name], is: "duplicate" };
+    }
     const pointOf = ({ where, title, problem, severity, isSecurity }: Found): Point => ({
       where,
       problem: `**${severity === "major" ? "Major" : "Minor"}${isSecurity ? " · Security" : ""}: ${title.trim().replace(/\.$/, "")}**\n\n${problem}`,
@@ -6857,7 +6879,7 @@ const review = workflow(
     /** What goes on GitHub, and what only its thread is told. */
     const isPosted = ({ isSecurity }: Found) => pr.posts && (pr.isPrivate || !isSecurity);
     const posted = all.filter(isPosted).map((one) => ({ ...pointOf(one), severity: one.severity, by: one.by }));
-    const kept = all.filter((one) => !isPosted(one)).map(pointOf);
+    const kept = all.filter((one) => !isPosted(one) && !copies.has(one)).map(pointOf);
     const by = listOf([...reviews, ...secured].map((one) => nameOf(one.by)));
 
     // Observations stay with the trusted owner. Never feed checks to the matcher, issues or public comments.
@@ -7172,6 +7194,12 @@ const tellThread = workflow(
     const sentTo = (arrived: boolean) => ({ ...to, arrived });
     /** Notes what the thread has in full once it has this, and returns the message without what it had before. */
     const items = told.isReport ? [] : actionItems(told).filter(one => one.label && message.includes(inFull(one)));
+    // A delivered fix turn can change the branch even when its structured answer is missing.
+    const delivered = (state: State, isThere: boolean) => {
+      const history = state.history;
+      return isThere && items.length && told.progress && history?.heads.includes(told.sha)
+        ? { ...state, history: { ...history, answered: [...new Set([...(history.answered ?? []), told.sha])] } } : state;
+    };
     const noteGot = (name: string, isThere: boolean) =>
       step(
         name,
@@ -7188,7 +7216,7 @@ const tellThread = workflow(
             const context = ownerContext(told, to);
             if (context) says = says.replace("\n\n", () => "\n\n" + context + "\n\n");
             const keys = [...new Set(keysIn(told))].filter((key) => !had.has(key));
-            return { ...state, got: keys.length === 0 ? others : [...others, { run: run.id, ...to, keys, isThere }] };
+            return { ...delivered(state, isThere), got: keys.length === 0 ? others : [...others, { run: run.id, ...to, keys, isThere }] };
           });
           return says;
         }),
@@ -7198,7 +7226,7 @@ const tellThread = workflow(
       step(
         isThere ? "it is there" : "it isn't there",
         { returns: Schema.Void },
-        Effect.asVoid(note(id, (state) => ({ ...state, got: state.got?.flatMap((one) => (one.run !== run.id ? [one] : isThere ? [{ ...one, isThere }] : [])) }))),
+        Effect.asVoid(note(id, (state) => ({ ...delivered(state, isThere), got: state.got?.flatMap((one) => (one.run !== run.id ? [one] : isThere ? [{ ...one, isThere }] : [])) }))),
       );
     let arrived = false;
     if (before !== undefined) {
@@ -7258,21 +7286,18 @@ const tellThread = workflow(
     const missing = items.filter(one => !one.id &&
       (!answers || ["unpushed", "done"].includes(answers[one.label!]!.status)));
     const incomplete = !answers || missing.length > 0;
-    const ready = answers && missing.length ? items.filter(item => !missing.includes(item)) : [];
+    const mixed = !!answers && missing.length > 0 && missing.length < items.length;
     const record = Effect.fn(function* (name: string, answers: Answers, items: Telling[]) {
       const replies = items.map(item => ({ item, ...answers[item.label!]! }));
       const batch = replies.some(r => r.status === "held batch");
       const held = batch ? replies : replies.filter(r => r.status === "held");
       const paused = held.map(r => r.item);
       const fixed = replies.filter(r => r.status === "done");
-      const fresh = name === "author summary" && ready.length ? replies.filter(r => missing.includes(r.item)) : replies;
+      const fresh = name === "author summary" && mixed ? replies.filter(r => missing.includes(r.item)) : replies;
       const disputed = fresh.filter(r => !r.item.id && ["skipped", "answered", "no commit needed"].includes(r.status));
       const summary = yield* step(name, { returns: Schema.String }, Effect.gen(function* () {
         const pushed = fixed.length > 0 && (yield* Effect.orElseSucceed(Effect.map(prNow(id), now => now.id === id && now.sha !== told.sha && now.url === told.url), () => false));
         const state = yield* note(id, s => {
-          const history = s.history;
-          if ((name === "author summary" || name === "before clarification") && history?.heads.includes(told.sha) && told.progress)
-            s = { ...s, history: { ...history, answered: [...new Set([...(history.answered ?? []), told.sha])] } };
           const reported = { ...s.reported };
           const authorEvidence = { ...s.authorEvidence };
           for (const { item, status, reason } of fresh) {
@@ -7314,11 +7339,11 @@ const tellThread = workflow(
           });
         }),
       );
-    // A push can start the next review during the wait. Save the settled IDs now,
+    // A push can start the next review during the wait. Save the whole answer now,
     // but defer the combined pause notice and the reply review until the author finishes.
     let saved = false;
-    if (answers && ready.length) {
-      const early = yield* record("before clarification", answers, ready);
+    if (answers && mixed) {
+      const early = yield* record("before clarification", answers, items);
       saved = yield* answer("remember before clarification", early.text, early.keys);
     }
     if (missing.length && (yield* untilDone()) && (yield* isStill("clarify this head?", false, scopeMessage(told, missing, run.id, author)))) {
@@ -7339,7 +7364,7 @@ const tellThread = workflow(
       }
     }
     if (!answers) return yield* skip("Incomplete author answers. Findings remain open.");
-    if (ready.length && !(yield* isStill("still current after clarification?"))) return yield* skip("The PR has moved on.");
+    if (mixed && !(yield* isStill("still current after clarification?"))) return yield* skip("The PR has moved on.");
     const answeredItems = items.filter(item => answers![item.label!]);
     const response = yield* record("author summary", answers, answeredItems);
     const remembered = yield* answer("remember its answer", response.text, response.keys);
