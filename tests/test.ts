@@ -1203,8 +1203,10 @@ const scope107 = [
     const incomplete = afterStart().filter(r => r.detail?.includes("Incomplete author answers")).length;
     resolveAll(); push(); yield* go(w, wf); push(); yield* go(w, wf);
     return [...eq("incomplete turns",incomplete,4), ...eq("rounds", counts, [[1,0],[2,0],[3,0],[4,0],[4,1],[4,2]]),
-      ...has("fifth", paused[0]?.prompt ?? "", "Review round 5"), ...has("unchecked", paused[0]?.prompt ?? "", "Not yet checked by the author"),
-      ...eq("no unchanged repeat",paused.length,1), ...eq("no waits",questions(),[]),
+      ...has("fifth", paused[0]?.prompt ?? "", "Four automatic fix cycles used."), ...has("unchecked", paused[0]?.prompt ?? "", "Not yet checked by the author"),
+      ...eq("one start and finish per paused push",paused.length,2),
+      ...has("unchanged",paused[1]?.prompt??"","No new findings. One remains open."),
+      ...eq("no repeated reason or size",/Four automatic|Review round|insertions/.test(paused[1]?.prompt??""),false), ...eq("no waits",questions(),[]),
       ...eq("clean reset", gates().length, 2), ...has("round reset", progressNotes().at(-1) ?? "", "Review round 1")];
   })),
   test("scope107: held and declined private findings follow different paths", {pr:{perm:"READ"}}, () => ({
@@ -1225,7 +1227,7 @@ const scope107 = [
     push(); yield* go(w,wf,4);
     return [...eq("still reviewed",said(w,"review").length,2), ...eq("no edits or reminders",[said(w).length,said(w,"remind").length],[1,0]),
       ...eq("open",comments()[0]?.resolved,false), ...eq("reports",gates().map(g=>g.status),["completed","skipped"]),
-      ...eq("one report",notices(w).length,1), ...eq("no public hold",hub().includes("Cumulative growth"),false)];
+      ...eq("one report and one closeout",notices(w).length,2), ...eq("no public hold",hub().includes("Cumulative growth"),false)];
   })),
   ...["Fix https://github.com/me/app/issues/8 from scratch and open a new PR against main. Do not read the previous thread, PR #21, or its branch or reuse any of that work.",
     "Fix me/app#8 and replace PR #21"].map((opening,i)=>test("scope107: replacement task " + i, {
@@ -1326,6 +1328,91 @@ const recoveries = [
 ];
 
 const pauseCases = [
+  test("continuity: carried private dispute pairs with news", {pr:{perm:"READ"},threads:[creator]},()=>({
+    review:[rev2([A]),rev2([],E1("still needed")),rev2([],E1("fixed"))],
+    tell:{reply:"F1 skipped: user said to stop"},replies:{output:{rulings:{E1:{is:"decision",reason:"Confirm scope"}}}},
+  }),Effect.fn(function* (w:any,wf:any){
+    yield* pushes(w,wf); yield* go(w,wf); const first=stored("t3rabbit/pr/")[0].pause.receipt;
+    push(); yield* go(w,wf); const second=stored("t3rabbit/pr/")[0].pause.receipt;
+    push(); yield* go(w,wf);
+    return [...eq("receipt stays valid",second,first),...eq("paired",[w.starts.length,notices(w).length],[3,3]),
+      ...has("unchanged",notices(w)[1]?.prompt??"","One remains open."),...has("clean",notices(w)[2]?.prompt??"","No findings remain open.")];
+  })),
+
+  test("continuity: held pushes get paired news and one manual pass never resumes automation", {threads:[creator]}, () => ({
+    review:[rev2([A]),rev2([],E1("still needed")),rev2([],E1("still needed")),rev2([],E1("fixed"))],
+    tell:{reply:"F1 held: Product choice"},
+  }), Effect.fn(function* (w:any,wf:any) {
+    yield* watching("merged"); yield* pushes(w,wf);
+    const original=stored("t3rabbit/pr/")[0].pause.receipt, prompts=notices(w), heads:string[]=[], receipts:string[]=[];
+    for(const text of ["fix it","do it","leave it"]) {
+      edit(s=>{s.items=[{type:"user_message",runId:prompts[0].key,position:1,createdBy:"system",creationSource:"server"},{...request,position:2,text}];});
+      heads.push(push()); yield* go(w,wf); receipts.push(stored("t3rabbit/pr/")[0].pause?.receipt);
+    }
+    const messages=notices(w).map(t=>t.prompt), state=stored("t3rabbit/pr/")[0];
+    const subject=(sha:string)=>"[PR #7]("+url+") at ["+sha.slice(0,7)+"]("+url+"/commits/"+sha+")";
+    return [...eq("starts",w.starts.slice(1).map(t=>t.prompt),heads.map(h=>"> 🐰 **T3Rabbit** has started reviewing "+subject(h)+". Automatic fixes remain paused.")),
+      ...has("one pass",messages[0],"one manual pass only"),...eq("news only",[watches(),fixers(w).length,messages.length],[["off"],1,4]),
+      ...heads.slice(0,2).flatMap((h,i)=>has("paired",messages[i+1]??"","🐰 **T3Rabbit** finished reviewing "+subject(h)+". No new findings. One remains open. Automatic fixes remain paused.")),
+      ...eq("no repeated rationale",/Product choice|Review round|PR watch|insertions|checkpoint/.test(messages.slice(1).join("")),false),
+      ...has("clean",messages[3]??"","1 resolved. No findings remain open."),
+      ...eq("no hold",[!!state.hold,!!state.pause,state.history.answered],[false,false,[]]),
+      ...eq("same resume boundary",receipts.slice(0,2),[original,original]),...eq("original receipt",stored("t3rabbit/notice/").find(r=>original.startsWith(r.run))?.status,"delivered")];
+  })),
+  test("continuity: resolved cases survive manual pushes and repeat regressions stay private", {threads:[creator]}, () => {
+    const finding=(example:string,change:string)=>({...A,rule:"Pinned tabs",example,change,impact:"broken intent",publicSafe:true});
+    return {
+      review:[rev2([finding("Retain a pinned tab after closing others","new")]),
+        rev2([finding("Keep the selected tab when closing neighbors","regressed")],E1("fixed")),
+        rev2([finding("Closing a group preserves pinned tabs","regressed")],E1("fixed")),
+        rev2([],E1("fixed")),rev2([finding("Restore pinned tabs on restart","regressed")])],
+      tell:[{output:{answers:{F1:{status:"held batch",reason:"Product decision"}}}},FIXES],
+    };
+  }, Effect.fn(function* (w:any,wf:any) {
+    const first=yield* pushes(w,wf), second=push(); yield* go(w,wf);
+    const third=push(); yield* go(w,wf);
+    const held=notices(w).map(t=>t.prompt);
+    push(); yield* go(w,wf); push(); yield* go(w,wf);
+    const example="Retain a pinned tab after closing others", reviews=said(w,"review"), last=said(w).at(-1)??"";
+    return [...has("severity",comments()[0]?.says??"","**Major"), ...has("first in second",reviews[1],example),
+      ...[first,second,third].flatMap((h,i)=>has("comparison",reviews[2],i===0?h.slice(0,8):h)),
+      ...has("changes",held[1]??"","1 regressed, 1 resolved"),...has("fallback",held[2]??"","Repeated regression"),
+      ...has("manual proof",held[1]??"","clause boundaries"), ...has("later reviewer",reviews[4],example),
+      ...has("later fixer",last,example), ...has("proof",last,"observed model behavior"),
+      ...eq("private history",hub().includes(example),false)];
+  })),
+  ...[false,true].map(races=>test("continuity: retire only matching queued start before handoff, race="+races,
+    {hold:true,newsHeld:true,startsOnCancel:races},()=>({review:{...rev2([A]),held:()=>read().hold},tell:FIXES}),
+    Effect.fn(function* (w:any,wf:any){
+      yield* on(w,wf); push(); yield* tick2(w,wf); yield* until(()=>w.starts.length===1&&said(w,"review").length===1);
+      const key=w.starts[0].key;
+      edit(s=>{s.queue={"T-author":[[key,"start"],["other","unrelated"]]};s.hold=false;});
+      yield* until(()=>runsOf()[0]?.status==="completed");
+      const withdrawn=read().withdrawn??[], attempts=read().withdrawals??[], rest=read().queue["T-author"];
+      edit(s=>{s.newsHeld=false;});yield* go(w,wf);
+      return [...eq("target",attempts.map(a=>a.runId),[key]),...eq("safe",withdrawn,races?[]:[key]),
+        ...eq("fix once",fixers(w).length,1),...(races?[]:eq("unrelated",rest,[["other","unrelated"]]))];
+    }))),
+
+  test("continuity: retain sixteen safe cases, isolate the specialist and filter the writer", {threads:[SONNET]}, () => {
+    const item=(rule:string,example:string)=>({...A,rule,example,publicSafe:true,change:"new",impact:"limited",title:rule});
+    const safe=Array.from({length:18},(_,i)=>item("rule "+i,"SampleCase"+i+" stays visible"));
+    const unsafe=[{...item("unsafe","WithheldCanary"),publicSafe:false},{...item("sensitive","SecurityCanary"),isSecurity:true},
+      item("hidden","Invisible\u202eCanary"),item("path","Inspect /tmp/PrivateCanary")];
+    return {review:[rev2([...safe,...unsafe]),rev2([]),rev2([item("rule-17","SampleCaseNew")],{needsSecurityReview:true})],
+      security:{output:{points:[]}},tell:FIXES};
+  },Effect.fn(function* (w:any,wf:any){
+    yield* pushes(w,wf); push(); yield* go(w,wf);
+    const cases=stored("t3rabbit/pr/")[0].examples;
+    push(); yield* go(w,wf);
+    const next=said(w,"review")[2]??"", writer=said(w).at(-1)??"", specialist=said2(w,"security")[0];
+    return [...eq("bounded",cases.length,16),...has("reviewer",next,"SampleCase17"),...has("applies",writer,"SampleCase17"),
+      ...eq("unrelated",writer.includes("SampleCase16"),false),
+      ...eq("excluded",/SampleCase0 |WithheldCanary|SecurityCanary|Invisible|PrivateCanary/.test(JSON.stringify(cases)),false),
+      ...eq("specialist unchanged",/SampleCase|Prior rule examples/.test(JSON.stringify(specialist)),false),
+      ...eq("not published",hub().includes("SampleCase"),false)];
+  }),both(listed('"astra"'),secures('"neon"'))),
+
   test("pause: the fourth fix pushes while its turn is still running", {busy:false}, () => ({
     review: rev2([A]), tell: () => { resolveAll(); return {reply:"F1 done: pushed",held:()=>read().busy}; },
   }),Effect.fn(function* (w:any,wf:any) {
@@ -1389,8 +1476,9 @@ const pauseCases = [
     const clean=stored("t3rabbit/pr/")[0];
     const initial=mode==="renewed"?[]:mode==="checks"?["merged","off"]:["off"];
     return [...eq("first pause",before,initial), ...eq("receipt",!!state.pause,true),
-      ...has("outcome",first?.prompt??"",mode==="renewed"?"No matching watch":"PR watch ended"),
-      ...eq("no duplicate work",carried,[1,1,1,1]),...eq("resumed one fix cycle",fixers(w).length,2),
+      ...eq("confirmed outcome only",first?.prompt.includes("PR watch ended"),mode!=="renewed"),
+      ...eq("no diagnostics",/No matching watch|release unconfirmed/.test(first?.prompt??""),false),
+      ...eq("paired news, no duplicate work",carried,[1,2,2,1]),...eq("resumed one fix cycle",fixers(w).length,2),
       ...eq("only rearm our own",after,mode==="renewed"||mode==="manual stop"?initial:[...initial,"merged","checks"]),
       ...eq("clean",[clean.hold,clean.pause,clean.history.heads,clean.history.answered],[undefined,undefined,[],[]])];
   }))),
@@ -1457,7 +1545,7 @@ const pauseCases = [
     yield* watching("merged");
     const remote=yield* tools({a:[creator]});
     yield* pushes(w,wf); remote.close();
-    return [...eq("untouched",watches(),[]), ...has("accurate",notices(w)[0]?.prompt ?? "","No matching watch confirmed")];
+    return [...eq("untouched",watches(),[]), ...eq("no diagnostics",/No matching watch|watch ended|unconfirmed/.test(notices(w)[0]?.prompt ?? ""),false)];
   })),
   test("pause: changed check evidence invalidates an earlier resume and interrupted coverage keeps the hold", {threads:[creator]}, () => ({
     review:[rev2([A]),rev2([],{...E1("still needed"),checks:[{status:"blocked",detail:"Build unavailable"}]}),
@@ -1493,7 +1581,7 @@ const pauseCases = [
       ...eq("ambiguous",accepted({},false),false),
       ...eq("superseded",accepts([cmd,pause,{...cmd,position:4,text:"hold off"}],"receipt","T-author","me/app",7,true),false),
       ...[{scheduled:true},{inherited:true},{senderThreadId:"other"},{sourceThreadId:"other"},{visibility:"inherited"},
-        {textTruncated:true},{position:1},{createdBy:"agent"},{creationSource:"mcp"},{creationSource:"server"},{text:"> resume automatic fixes"},
+        {text:"fix it"},{text:"do it"},{text:"leave it"},{textTruncated:true},{position:1},{createdBy:"agent"},{creationSource:"mcp"},{creationSource:"server"},{text:"> resume automatic fixes"},
         {text:"don't unpause"},{text:"resume automatic fixes for me/app#8"}].flatMap(extra=>eq(JSON.stringify(extra),accepted(extra),false))];
   })),
 ];
@@ -3879,11 +3967,13 @@ const scenarios: any[] = [
     return [...eq("finished", [waiting, deadline], ["completed", []]),
       ...(choice === "pending" ? [] : has("confirmed on GitHub", before.replies.at(-1), choice === "Drop it" ? "Dropped: The user declined this change." : "The user confirmed this change in T3.")),
       ...eq("reopened for fix", before.resolved, choice !== "Make the change"), ...eq("before push", status, choice === "pending" ? "1 finding, 1 disputed" : choice === "Drop it" ? "nothing left to fix" : "1 finding"),
-      ...eq("verified", three(w), Array(3).fill("nothing left to fix"))];
+      ...eq("verified on GitHub", three(w).slice(0,2), ["nothing left to fix", "nothing left to fix"]),
+      ...(choice === "pending" ? has("clean closeout", notices(w).at(-1)?.prompt ?? "", "1 resolved. No findings remain open.")
+        : eq("verified in thread", three(w)[2], "nothing left to fix"))];
   }))),
   test("one comment: a finding that only got to the thread is up to the user: the message says so", { pr: { perm: "READ" } }, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], tell: { reply: "No" }, replies: { output: { rulings: { E1: { is: "still needed", reason: "It crashes" } } } } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf, 6); push(); yield* go(w, wf); const last = said(w).findLast((one: string) => one.includes("Reviewed ")) ?? "";
-    return [...has("counts", last, `Reviewed ${L7}: 2 findings, 1 disputed. ${FIX_HERE}`), ...eq("which", last.endsWith(`\n\n${LEAVE}a.txt:1: T`), true), ...eq("nothing on GitHub", [talk(), checks()], [[], []])];
+    return [...has("counts", last, `Reviewed ${L7}: 2 findings, 1 disputed. 1 new, 1 carried over. ${FIX_HERE}`), ...eq("which", last.endsWith(`\n\n${LEAVE}a.txt:1: T`), true), ...eq("nothing on GitHub", [talk(), checks()], [[], []])];
   })),
   test("one comment: a security problem on a public repo is only in the message, which counts it", { pr: { private: false }, threads: [SONNET] }, () => ({ review: [rev2([A], { needsSecurityReview: true }), rev2([], E1("fixed"))], security: { output: { points: [{ ...B, title: "Leaky" }] } }, kept: keptAre("still needed", "still needed", "x"), tell: { reply: "No" } }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); const one = [three(w), talk()[0]], seen = JSON.stringify([read().talked, read().statuses]); push(); yield* go(w, wf);
