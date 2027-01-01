@@ -723,6 +723,25 @@ const applyWatch = (command: any) => {
   db.close(); edit((s) => (s.watches ??= []).push(watching ? until : "off"));
 };
 
+// Synthetic T3 detail, independent of the linked thread's last watch snapshot.
+const watchDetail = (source: string) => source.replace("T3.pullRequests.read({ project, url })", `Effect.sync(() => {
+  const fs = process.getBuiltinModule("node:fs"), dir = process.env.FAKE;
+  const { detail, prs: [pr] } = JSON.parse(fs.readFileSync(dir + "/state.json", "utf8"));
+  fs.appendFileSync(dir + "/reads", JSON.stringify({ project, url }) + "\\n");
+  if (detail === "error") throw new Error("Read failed");
+  if (detail === "renew") {
+    const db = new DatabaseSync(process.env.STEPS_DB);
+    db.exec("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].watch.requestedAt','2099-01-01T00:00:00Z')");
+    db.close();
+  }
+  return { url: pr.url, headSha: pr.sha, state: "open", checks: [], ...detail };
+})`) + "\n";
+const watchReads = () => fs.existsSync(path.join(F, "reads")) ? fs.readFileSync(path.join(F, "reads"), "utf8").trim().split("\n").map(x => JSON.parse(x)) : [];
+const emptyChecks = (sha: string, more = {}) => {
+  const watch = { ...currentWatch(), headSha: sha, passed: false, passedChecks: [], checksPending: true, checksAwaitedSince: ago(0), ...more };
+  sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].watch',json('" + JSON.stringify(watch) + "'))");
+};
+
 const BUG = { title: "Counter resets on refresh", where: "src/long.ts:5", evidence: "Refreshing in line 5 resets a saved counter to zero on the base.", fix: "Restore the saved value.", verified: true, publishable: true };
 const fileIt = { action: "file", verifiedSafe: true, reason: "Reproduced on base at line 5." };
 const choose = (decisions: object = { B1: fileIt }) => ({ output: { decisions } });
@@ -2161,6 +2180,37 @@ const scenarios: any[] = [
       ...has("review", said(w, "review")[0], "Do not infer missing requirements or passing checks")];
   })),
   // ---- The author's PR watch
+  ...["clean", "rapid pushes", "checks", "merge", "renewed", "renew during read", "relinked", "late CI", "pending", "error", "missing", "different PR", "newer head", "closed", "unresolved", "incomplete"].map(mode =>
+    test("PR watch: zero checks, " + mode, { hold: true }, () => ({
+      review: () => ({ ...rev2(mode === "unresolved" ? [A] : [], { needsSecurityReview: mode === "incomplete" }), held: () => read().hold }),
+      security: timedOut, "security evidence only": LIMIT,
+    }), Effect.fn(function* (w: any, wf: any) {
+      yield* watching(mode === "checks" ? "checks" : mode === "merge" ? "merged" : undefined);
+      yield* on(w, wf); let sha = push(); yield* tick2(w, wf);
+      yield* until(() => said(w, "review").length === 1);
+      if (mode === "rapid pushes") { sha = push(); yield* tick2(w, wf); }
+      emptyChecks(sha, mode === "renewed" ? { requestedAt: "2099-01-01T00:00:00Z" } :
+        mode === "pending" ? { checksAwaitedSince: null } : {});
+      if (mode === "relinked") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].linkedAt','2099-01-01T00:00:00Z')");
+      edit(s => {
+        s.hold = false;
+        s.detail = mode === "renew during read" ? "renew" : mode === "late CI" ? { checks: [{ name: "Build", status: "pending" }] } :
+          mode === "missing" ? { checks: null } : mode === "error" ? "error" :
+          mode === "different PR" ? { url: url8 } : mode === "newer head" ? { headSha: "newer" } :
+          mode === "closed" ? { state: "closed" } : {};
+      });
+      yield* until(over); yield* go(w, wf, 6);
+      const stop = mode === "clean" || mode === "rapid pushes";
+      const requests = mode === "merge" ? [] : ["renewed", "renew during read", "relinked"].includes(mode) ? ["merged"] : ["merged", stop ? "off" : "checks"];
+      const verify = stop || ["renew during read", "late CI", "error", "missing", "different PR", "newer head", "closed"].includes(mode);
+      const checks = [...eq("watch", watches(), requests), ...eq("fresh read", watchReads(), verify ? [{ project: "p", url }] : []),
+        ...eq("watch present", !!currentWatch(), !stop)];
+      if (mode === "clean") {
+        push(); yield* go(w, wf, 5);
+        checks.push(...eq("new head", watches(), ["merged", "off", "merged", "checks"]));
+      }
+      return checks;
+    }), watchDetail)),
   ...["clean", "missed push", "untrusted", "other PR", "no change", "stop", "relinked", "other turn", "same head", "renewed", "manual during sign-in"].map(mode =>
     test("PR watch: restart after cleanup, " + mode, {can:{mallory:"none"},reads:FOUND_A}, () => ({ review: () => rev2([]) }), Effect.fn(function* (w:any,wf:any) {
       yield* watching("merged");
@@ -2208,11 +2258,12 @@ const scenarios: any[] = [
   test("PR watch: no GitHub checks, a security review, a finding and an accepted reply", { pr: { perm: "READ" }, hold: true }, () => ({
     review: rev2([], { needsSecurityReview: true }), security: { output: { points: [B] }, held: () => read().hold }, tell: { reply: "Not needed", held: () => read().fixing }, replies: OK,
   }), Effect.fn(function* (w: any, wf: any) {
-    yield* watching(); yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => said(w, "security").length > 0); const during = watches();
+    yield* watching(); yield* on(w, wf); const sha = push(); yield* tick2(w, wf); yield* until(() => said(w, "security").length > 0); const during = watches();
+    emptyChecks(sha);
     edit((s) => { s.hold = false; s.fixing = true; }); yield* until(over); yield* tick2(w, wf); yield* until(() => said(w).length > 0); yield* tick2(w, wf); const fixing = watches();
     edit((s) => { s.fixing = false; }); yield* until(over); yield* go(w, wf);
-    return [...eq("one start including security", w.starts.length, 1), ...eq("during", [during, fixing], [["merged"], ["merged"]]), ...eq("watches", watches(), ["merged", "checks"]), ...eq("turns", turns(w), ["review", "security", "tell@T-author", "replies", "tell@T-author"]), ...has("released",news(w)[0], "All findings settled"), ...has("finding", said(w)[0] ?? "", "Bad word")];
-  })),
+    return [...eq("one start including security", w.starts.length, 1), ...eq("during", [during, fixing], [["merged"], ["merged"]]), ...eq("watches", watches(), ["merged", "off"]), ...eq("fresh read after settlement", watchReads(), [{ project: "p", url }]), ...eq("turns", turns(w), ["review", "security", "tell@T-author", "replies", "tell@T-author"]), ...has("released",news(w)[0], "All findings settled"), ...has("finding", said(w)[0] ?? "", "Bad word")];
+  }), watchDetail),
   test("PR watch: checks have passed, and a newer push waits for the first review", { hold: true }, () => ({ review: () => ({ ...rev2([]), held: () => read().hold }) }), Effect.fn(function* (w: any, wf: any) {
     yield* watching("checks"); const before = currentWatch(); yield* on(w, wf); const first = push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1 && w.starts.length === 1);
     const second = push(); yield* tick2(w, wf); edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf);
