@@ -2801,6 +2801,34 @@ const scenarios: any[] = [
     return [...eq("ended",ended,["skipped"]), ...eq("open",comments()[0].resolved,false),
       ...eq("no follow-up",[said(w,"remind"),said(w,"replies"),questions()],[[],[],[]])];
   })),
+  test("a trusted push starts on the first eligible look with an independent subagent, but the reminder waits", {
+    hold: true, threads: [{ ...creator, status: "idle", pendingBackgroundTasks: [
+      { taskId: "helper", kind: "subagent", childThreadId: "T-helper" },
+      { taskId: "web", kind: "command", description: "Web dev server" },
+      { taskId: "api", kind: "command", description: "API dev server" },
+      { taskId: "pull-request-watch:me/app:7", kind: "monitor" },
+    ] }],
+  }, () => ({ review: [{ ...rev2([]), held: () => read().hold }, rev2([A])] }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf);
+    const first = push(); yield* tick2(w, wf); yield* until(() => said(w, "review").length === 1);
+    const head = push(); yield* tick2(w, wf);
+    const waiting = checks(head);
+    edit(s => { s.hold = false; }); yield* until(over);
+
+    // One look after the prior review clears, without advancing the clock.
+    yield* tick2(w, wf); yield* until(over);
+    const reviews = said(w, "review");
+    const checked = stored("t3rabbit/pr/")[0].full;
+    yield* tick2(w, wf);
+    yield* until(() => afterStart().some(r => r.detail === "sleep wait 1") || over());
+    const before = turns(w);
+    edit(s => { s.threads[0].pendingBackgroundTasks = s.threads[0].pendingBackgroundTasks.filter(t => t.kind !== "subagent"); });
+    const back = later(11 * 60_000); yield* until(over); back();
+    return [...eq("only the prior review delays it", waiting, ["pending: Waits for the review before it"]),
+      ...eq("reviewed heads", reviews.map((text: string, i: number) => text.includes("current head " + [first, head][i])), [true, true]),
+      ...eq("trusted head", checked, head), ...eq("before helper finishes", before, ["review", "review", "tell@T-author"]),
+      ...eq("after helper finishes", turns(w), [...before, "remind@T-author"])];
+  })),
   test("no reminder while the agent waits for a helper", { threads: [thread({ status: "running" })] }, () => ({ review: rev2([A]) }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => over()); yield* tick2(w, wf); yield* until(() => said(w).length === 1); yield* Effect.sleep(1500); const before = said(w, "remind").length; edit((s) => { s.threads[0].status = "completed"; }); const back = later(11 * 60_000); yield* until(() => said(w, "remind").length === 1, 40_000); back();
     return [...eq("before", before, 0), ...eq("after", said(w, "remind").length, 1)];
