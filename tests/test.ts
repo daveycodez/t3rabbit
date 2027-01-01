@@ -1444,7 +1444,11 @@ const pauseCases = [
         const laterOn = later(5 * 60_000); yield* go(w, wf); laterOn();
         checks.push(...eq("no retries", runsOf("t3rabbit-intent").length, 1), ...eq("one notice", notices(w).length, 2));
         if (mode === "eligibility restored") edit(s => { s.offIn = {}; });
-        else conversation([...items, { text: "Where is the menu?" }]);
+        else {
+          const screenshot = { text: "", attachments: [{}] };
+          conversation([...items, screenshot]); yield* tick2(w, wf); yield* until(over);
+          conversation([...items, screenshot, { text: "Where is the menu?" }]);
+        }
         const change = later(6 * 60_000); yield* go(w, wf); change();
         if (mode === "disconnected") checks.push(...eq("quiet", notices(w).length, 2));
       }

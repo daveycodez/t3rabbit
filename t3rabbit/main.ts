@@ -400,6 +400,7 @@ const State = Schema.Struct({
   pauseStart: Schema.optional(Schema.String),
   intent: Schema.optional(Schema.Struct({ cursor: Schema.String, key: Schema.String, boundary: Schema.String,
     interpreter: Schema.optional(Schema.String), unavailable: Schema.optional(Schema.String), withdrawn: Schema.optional(Schema.String),
+    explained: Schema.optional(Schema.Boolean),
     intent: Schema.String, evidence: Schema.Array(Schema.String), seal: Schema.String, retry: Schema.Number })),
   examples: Schema.optional(Schema.Array(RuleExample)),
   retiredStart: Schema.optional(Schema.String),
@@ -5731,7 +5732,10 @@ const intentJob = workflow("t3rabbit-intent", {
       const fresh = Option.getOrUndefined(yield* stateOf(pr.id).get);
       if (!fresh || (fresh.reviewRun ?? fresh.sha) !== source || (yield* exchangeFor(pr, fresh))?.boundary !== input.boundary ||
         !(yield* resumeTarget(pr, input.author))) return "";
+      // The decision changes with every reply. Its failure notice lasts until the pause ends.
+      const noAnswer = !cached && !answer;
       const decision = { cursor, interpreter, unavailable, withdrawn: cached ? old.withdrawn : undefined,
+        explained: noAnswer || old?.explained,
         key: input.key, boundary: input.boundary, seal: pauseSeal(state), intent, evidence,
         retry: intent === "pending" || (grant && !request && !unavailable) ? Date.now() + 2 * MINUTE : 0 };
       // Persist a retryable decision before queuing. A crash between the two writes must not spend permission.
@@ -5742,7 +5746,7 @@ const intentJob = workflow("t3rabbit-intent", {
         if (Option.getOrUndefined(saved)?.permission === request.permission)
           yield* note(pr.id, s => matchesGrant(request, s) ? { ...s, intent: decision } : s);
       }
-      if (cached || old?.intent === intent && (old.key === input.key || !answer && old.seal === decision.seal)) return "";
+      if (cached || (noAnswer && old?.explained) || (old?.intent === intent && old.key === input.key)) return "";
       return intent === "unavailable" ? "No configured reviewer can safely interpret your reply. Automatic fixes remain paused. I'll check again when eligibility or your input changes." :
         intent === "pending" ? "I couldn't verify your request. Automatic fixes remain paused. I'll retry." :
         intent === "unclear" || intent === "resume" && !grant ? "I couldn't confirm permission for ongoing fixes on this PR. They remain paused." : "";
