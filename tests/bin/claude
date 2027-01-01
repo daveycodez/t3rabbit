@@ -32,6 +32,7 @@ if (a.includes("--input-format") && of("--input-format") === "stream-json") {
   return;
 }
 if (a[0] === "app-server" && a.includes("mcp_servers={}")) {
+  let unavailable = false;
   const send = item => console.log(JSON.stringify(item));
   require("readline").createInterface({input:process.stdin}).on("line", line=>{
     const {id, method, params} = JSON.parse(line);
@@ -41,7 +42,8 @@ if (a[0] === "app-server" && a.includes("mcp_servers={}")) {
       if (!params.ephemeral || !params.isolatedDynamicTools || !params.baseInstructions || !params.developerInstructions ||
           params.dynamicTools.length || params.environments.length || params.selectedCapabilityRoots.length || params.allowProviderModelFallback!==false) process.exit(1);
       fs.appendFileSync(path.join(F,"starts.log"),params.model+"\n");
-      if(s.intentDown || params.model===s.unavailable) process.exit(2);
+      if (s.intentDown) process.exit(2);
+      unavailable = params.model === s.unavailable;
       send({id,result:{model:params.model,modelProvider:"openai",isolatedDynamicTools:!s.unsafe,thread:{id:"isolated",ephemeral:true},
         approvalPolicy:"never",instructionSources:s.globalPreferences?[path.join(process.env.HOME,".codex","AGENTS.md")]:[],sandbox:{type:"readOnly",networkAccess:false}}});
     }
@@ -50,6 +52,8 @@ if (a[0] === "app-server" && a.includes("mcp_servers={}")) {
       fs.appendFileSync(path.join(F,"intent.log"),params.input[0].text+"\n");
       while(JSON.parse(fs.readFileSync(S,"utf8")).delayIntent) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
       send({id,result:{turn:{id:"turn"}}});
+      if (unavailable) return send({ method: "turn/completed", params: { threadId: "isolated",
+        turn: { id: "turn", status: "failed", error: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } } } } } });
       send({method:"item/completed",params:{threadId:"isolated",turnId:"turn",item:{type:"agentMessage",text:JSON.stringify(s.interpretation)}}});
       send({method:"turn/completed",params:{threadId:"isolated",turn:{id:"turn",status:"completed"}}});
     }

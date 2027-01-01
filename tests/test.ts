@@ -1390,7 +1390,9 @@ const pauseCases = [
         const laterOn = later(5 * 60_000); yield* go(w, wf); laterOn();
         checks.push(...eq("no retries", runsOf("t3rabbit-intent").length, 1), ...eq("one notice", notices(w).length, 2));
         if (mode === "eligibility restored") edit(s => { s.offIn = {}; });
+        else conversation([...items, { text: "Where is the menu?" }]);
         const change = later(6 * 60_000); yield* go(w, wf); change();
+        if (mode === "disconnected") checks.push(...eq("quiet", notices(w).length, 2));
       }
       yield* go(w, wf);
       const log = path.join(F, "starts.log");
@@ -1428,10 +1430,13 @@ const pauseCases = [
     yield* watching("merged"); yield* on(w, wf);
     for (let i = 0; i < 5; i++) { push(); yield* go(w, wf); }
     const first = notices(w)[0].key, sha = push(); yield* go(w, wf);
+    edit(s => { s.prs[0].threads.find((t: any) => !t.resolved).resolved = true; });
     conversation([{ runId: first }, { text: "Please turn automatic fixing back on" }, { runId: notices(w)[1].key }, { text: "What is the release date?" }]);
     yield* go(w, wf, 6);
     const s = stored("t3rabbit/pr/")[0];
-    return [...eq("exactly one pass", [fixers(w).length, runsOf().length], [5, 6]),
+    const prompt = said2(w, "tell").at(-1).prompt;
+    return [...eq("remaining", [prompt.includes("Wrong value"), prompt.includes("Bad word")], [false, true]),
+    ...eq("exactly one pass", [fixers(w).length, runsOf().length], [5, 6]),
     ...eq("budget", [s.history.answered, s.history.heads, s.hold], [[sha], [sha], undefined]),
     ...eq("watch", watches(), ["off", "merged", "off", "merged", "checks"])];
   })),
@@ -1445,7 +1450,7 @@ const pauseCases = [
     conversation([...messages, { text: "Now resume for this dispute too" }], "resume", ["H2"]); yield* go(w, wf);
     return eq("fresh evidence", [before, fixers(w).length], [1, 2]);
   })),
-  test("resume intent: retract queued work before delivery", { threads: [creator], busy: true }, () => ({
+  ...["stop", "read failed", "usage limit"].map(mode => test("resume intent: retract queued work before delivery, " + mode, { threads: [creator], busy: true }, () => ({
     review: rev2([A]), tell: [{ reply: "F1 held: Scope" }, { reply: "F1 done: delivered", held: () => read().busy }],
   }), Effect.fn(function* (w: any, wf: any) {
     yield* watching("merged"); yield* pushes(w, wf);
@@ -1454,10 +1459,15 @@ const pauseCases = [
     yield* until(() => fixers(w).length === 2);
     const key = said2(w, "tell").at(-1).key;
     edit(s => { s.queue = { "T-author": [[key, "queued"]] }; });
-    conversation([...initial, { text: "Actually stop." }], "stay_paused", ["H2"]);
-    yield* tick2(w, wf); edit(s => { s.busy = false; }); yield* go(w, wf);
-    return [...eq("cancelled", read().withdrawn, [key]), ...eq("still paused", !!stored("t3rabbit/pr/")[0].hold, true)];
-  })),
+    if (mode === "stop") conversation([...initial, { text: "Actually stop." }], "stay_paused", ["H2"]);
+    if (mode === "read failed") edit(s => { s.failOn = [{ on: "reviewThreads(first: 100", left: 0 }]; });
+    if (mode === "usage limit") edit(s => { s.providers = [{ ...CODEX, constraints: ["usage limit"] }, CLAUDE]; });
+    yield* tick2(w, wf); if (read().withdrawn?.includes(key)) yield* until(over);
+    edit(s => { s.busy = false; delete s.providers; });
+    const retry = later(4 * 60_000); yield* go(w, wf); retry();
+    return [...eq("cancelled", read().withdrawn, [key]), ...eq("still paused", !!stored("t3rabbit/pr/")[0].hold, mode === "stop"),
+      ...eq("dispatches", fixers(w).length, mode === "stop" ? 2 : 3), ...eq("readings", interpreted().length, mode === "stop" ? 2 : 1)];
+  }))),
 
   ...["multiline", "one pass", "retract", "quoted", "ambiguous", "wrong PR", "unknown target", "bad evidence", "no evidence", "scheduled", "scheduled context", "forwarded", "inherited", "truncated", "relinked", "different account", "unsafe", "disabled", "disabled before dispatch", "other provider", "outage", "fallback", "revoked", "launch"].map(mode =>
     test("resume intent: " + mode, { threads: [creator] }, () => ({
@@ -1480,7 +1490,10 @@ const pauseCases = [
       if (mode === "one pass") { items[1].text = "Fix the counter?"; human.text = "Yes, please."; }
       if (mode === "retract") items.push({ text: "Actually, hold off." });
       if (mode === "quoted") human.text = 'The help says "start automatic fixes". What does that mean?';
-      if (mode === "multiline") items.push({ text: "Where is the menu?" });
+      if (mode === "multiline") {
+        items.splice(1, 0, { text: "Earlier screenshot", attachments: [{}] });
+        items.push({ text: "Where is the menu?" });
+      }
       if (["ambiguous", "wrong PR"].includes(mode)) sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_insert(payload_json,'$.pullRequests[#]',json_set(json_extract(payload_json,'$.pullRequests[0]'),'$.number',8,'$.url','" + url8 + "'))");
       if (mode === "other provider") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.providerInstanceId','claudeAgent')");
       if (mode === "relinked") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pullRequests[0].linkedAt','2099-01-01T00:00:00Z')");
@@ -1520,7 +1533,7 @@ const pauseCases = [
       if (["scheduled", "forwarded", "inherited", "truncated", "relinked", "different account", "unsafe", "disabled"].includes(mode))
         checks.push(...eq("never sent", seen, []));
       if (mode === "scheduled context") checks.push(...eq("direct only", seen[0]?.messages, [{ id: "H1", human: "Yes" }]));
-      if (mode === "multiline") checks.push(...eq("exchange", seen[0]?.messages, [{ id: "H1", human: human.text, context: items[1].text }, { id: "H2", human: items[3].text }]),
+      if (mode === "multiline") checks.push(...eq("exchange", seen[0]?.messages, [{ id: "H1", human: human.text, context: items[2].text }, { id: "H2", human: items[4].text }]),
         ...eq("one inference", seen.length, 1));
       if (mode === "ambiguous" || mode === "outage") checks.push(...has("feedback", notices(w)[1]?.prompt ?? "", "remain paused"));
       if (mode === "disabled before dispatch") checks.push(...eq("already interpreted", seen.length, 1));

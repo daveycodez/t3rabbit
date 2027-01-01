@@ -399,7 +399,7 @@ type RuleExample = typeof RuleExample.Type;
 const State = Schema.Struct({
   pauseStart: Schema.optional(Schema.String),
   intent: Schema.optional(Schema.Struct({ cursor: Schema.String, key: Schema.String, boundary: Schema.String,
-    interpreter: Schema.optional(Schema.String), unavailable: Schema.optional(Schema.String),
+    interpreter: Schema.optional(Schema.String), unavailable: Schema.optional(Schema.String), withdrawn: Schema.optional(Schema.String),
     intent: Schema.String, evidence: Schema.Array(Schema.String), seal: Schema.String, retry: Schema.Number })),
   examples: Schema.optional(Schema.Array(RuleExample)),
   retiredStart: Schema.optional(Schema.String),
@@ -5316,8 +5316,8 @@ const classify = Effect.fn(function* <R>(tool: Tool, model: Model, data: Exchang
           if (!turn || finished || params.threadId !== thread || params.turn.id !== turn) return invalid();
           if (params.turn.status !== "completed") {
             const info = params.turn.error?.codexErrorInfo;
-            if (reply || !["usageLimitExceeded", "rateLimitExceeded", "serverOverloaded", "modelNotFound",
-              "internalServerError", "unauthorized", "flexUnavailable"].includes(info)) return invalid();
+            if (params.turn.status !== "failed" || reply || ["cyberPolicy", "bioPolicy", "misalignmentPolicyViolation",
+              "tooManyDenials", "inferenceHookDenied"].includes(info)) return invalid();
             throw new Error("Interpreter unavailable");
           }
           finished = true;
@@ -5484,7 +5484,7 @@ const exchangeFor = Effect.fn(function* (pr: Pick<Pr, "id" | "url" | "repo" | "s
   if (boundaries.length !== turns.size || new Set(boundaries.map(r => r.run_id)).size !== turns.size) return;
   const since = boundaries.find(b => b.run_id === start.turn)?.created_at;
   if (!since) return;
-  const rows = yield* rowsOf(`SELECT m.message_id id,m.created_at at,m.updated_at updated,
+  const recent = yield* rowsOf(`SELECT m.message_id id,m.created_at at,m.updated_at updated,
       json_extract(m.payload_json,'$.text') human, json_array_length(m.payload_json,'$.attachments') attachments,
       json_extract(m.payload_json,'$.textTruncated') truncated, ${directRun} verified,
       (SELECT CASE WHEN a.role='assistant' AND a.streaming=0 AND a.run_id IS NOT NULL
@@ -5495,14 +5495,17 @@ const exchangeFor = Effect.fn(function* (pr: Pick<Pr, "id" | "url" | "repo" | "s
        FROM orchestration_v2_projection_messages a WHERE a.thread_id=m.thread_id AND a.created_at<m.created_at
        AND a.created_at>$since ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1) prior
     FROM orchestration_v2_projection_messages m WHERE m.thread_id=$thread AND m.created_at>$since AND ${directHuman}
-    ORDER BY m.created_at,m.rowid LIMIT 101`, { thread, since, turns: JSON.stringify([...turns]) });
-  if (!rows.length) return;
+    ORDER BY m.created_at DESC,m.rowid DESC LIMIT 101`, { thread, since, turns: JSON.stringify([...turns]) });
+  if (!recent.length) return;
+  // An incomplete reply cuts off earlier permission. Later complete replies can stand on their own.
+  const gap = recent.findIndex(r => !r.verified || !r.id || typeof r.human !== "string" || r.attachments || r.truncated ||
+    !Number.isFinite(Date.parse(r.at)));
+  const rows = recent.slice(0, gap < 0 ? recent.length : gap).reverse();
   const budget = !!hold?.whole && !hold.explicit && last.history?.answered?.length === 4;
   const data: Exchange = { target: "P" + (target + 1), prs: links.map(({ repo, number }, i) => ({ id: "P" + (i + 1), repo, number })),
     reason: budget ? "Automatic fix limit reached" : "Automatic fixes paused for a decision on open findings",
     messages: rows.map((r, i) => ({ id: "H" + (i + 1), human: r.human, ...(r.prior ? { context: r.prior } : {}) })) };
-  const complete = rows.length <= 100 && rows.every(r => r.verified && r.id && typeof r.human === "string" && !r.attachments && !r.truncated &&
-    Number.isFinite(Date.parse(r.at))) && JSON.stringify(data).length <= 60000;
+  const complete = rows.length > 0 && rows.length <= 100 && JSON.stringify(data).length <= 60000;
   // Changed budget reports describe the same pause. Independent decisions always require later permission.
   const floor = Math.max(...boundaries.filter(b => !budget || b.run_id === start.turn ||
     receipts.some(r => r.turn === b.run_id && r.route?.dispute)).map(b => Date.parse(b.created_at)));
@@ -5629,7 +5632,7 @@ const resumeRequest = Effect.fn(function* (pr: Pr, state: State, author: Author,
   if (open.some(hasReply)) return;
   const kept = (state.kept ?? []).filter(p => held(keyFor(p)));
   const finds = open.length + kept.length;
-  if (!finds || state.openKeys?.some(key => held(key) && !open.some(c => c.id === key) && !kept.some(p => keyFor(p) === key))) return;
+  if (!finds || state.openKeys?.some(key => held(key) && !comments.some(c => c.id === key) && !kept.some(p => keyFor(p) === key))) return;
   const room = Math.floor(MESSAGE_ROOM * 0.8 / finds);
   let index = 0;
   const list = (findings: Telling[]) => numbered({ findings, heads: "known" }, () => "F" + (++index));
@@ -5642,7 +5645,7 @@ const resumeRequest = Effect.fn(function* (pr: Pr, state: State, author: Author,
   if (message.length > MESSAGE_ROOM) return;
   return { id: pr.id, url: pr.url, number: pr.number, sha: pr.sha, owner: author, permission,
     lists: [github, privateItems], message, progress, round: 1, asks: !!open.length, finds,
-    about: "resume-" + permission, since: Date.now(), tries: 0, notBefore: 0 } satisfies Untold;
+    about: "resume-" + permission + (state.intent?.withdrawn ? "-" + state.intent.withdrawn : ""), since: Date.now(), tries: 0, notBefore: 0 } satisfies Untold;
 });
 
 const intentJob = workflow("t3rabbit-intent", {
@@ -5665,12 +5668,15 @@ const intentJob = workflow("t3rabbit-intent", {
         answer.intent === "unclear" || answer.targets.includes(input.data.target) ? answer.intent : "unrelated";
       const grant = intent === "resume" && evidence.length > 0 &&
         evidence.every(id => input.rows.some(r => r.id === id && Date.parse(r.at) > input.floor));
-      const request = grant ? yield* resumeRequest(pr, state, input.author, input.boundary) : undefined;
+      const routes = cached && grant ? yield* interpreters(pr.repo, input.link.project) : undefined;
+      const unavailable = routes && !routes.some(c => c.id === interpreter) ? keyOf(...routes.map(c => c.id)) : result?.unavailable;
+      const request = grant && !unavailable ? yield* resumeRequest(pr, state, input.author, input.boundary) : undefined;
       const fresh = Option.getOrUndefined(yield* stateOf(pr.id).get);
       if (!fresh || (fresh.reviewRun ?? fresh.sha) !== source || (yield* exchangeFor(pr, fresh))?.boundary !== input.boundary ||
         !(yield* resumeTarget(pr, input.author))) return "";
-      const decision = { cursor, interpreter, unavailable: result?.unavailable, key: input.key, boundary: input.boundary, seal: pauseSeal(state), intent, evidence,
-        retry: intent === "pending" || (grant && !request) ? Date.now() + 2 * MINUTE : 0 };
+      const decision = { cursor, interpreter, unavailable, withdrawn: cached ? old.withdrawn : undefined,
+        key: input.key, boundary: input.boundary, seal: pauseSeal(state), intent, evidence,
+        retry: intent === "pending" || (grant && !request && !unavailable) ? Date.now() + 2 * MINUTE : 0 };
       // Persist a retryable decision before queuing. A crash between the two writes must not spend permission.
       const staged = yield* note(pr.id, s => pauseSeal(s) === decision.seal && parked(s)
         ? { ...s, intent: request ? { ...decision, retry: Date.now() + 2 * MINUTE } : decision } : s);
@@ -5679,7 +5685,7 @@ const intentJob = workflow("t3rabbit-intent", {
         if (Option.getOrUndefined(saved)?.permission === request.permission)
           yield* note(pr.id, s => matchesGrant(request, s) ? { ...s, intent: decision } : s);
       }
-      if (cached || old?.key === input.key && old.intent === intent) return "";
+      if (cached || old?.intent === intent && (old.key === input.key || !answer && old.seal === decision.seal)) return "";
       return intent === "unavailable" ? "No configured reviewer can safely interpret your reply. Automatic fixes remain paused. I'll check again when eligibility or your input changes." :
         intent === "pending" ? "I couldn't verify your request. Automatic fixes remain paused. I'll retry." :
         intent === "unclear" || intent === "resume" && !grant ? "I couldn't confirm permission for ongoing fixes on this PR. They remain paused." : "";
@@ -7694,10 +7700,13 @@ const Message = Schema.Struct({
 });
 /** Only an undelivered result loses its place in the author's history. If the PR goes back
  * to this SHA before the next review starts, it needs a fresh result. Keep any newer push. */
-const missedResult = (run: string, told: typeof Message.Type, replaced: boolean) =>
+const missedResult = (run: string, told: typeof Message.Type, head?: string) =>
   note(told.id, (state) => ({
     ...state,
-    sha: replaced && state.sha === told.sha && state.url === told.url ? "" : state.sha,
+    // Only a confirmed withdrawal or an unsent turn may get a new dispatch key.
+    intent: head === told.sha && told.permission && state.intent && matchesGrant(told, state)
+      ? { ...state.intent, withdrawn: run, retry: Date.now() + 2 * MINUTE } : state.intent,
+    sha: head && head !== told.sha && state.sha === told.sha && state.url === told.url ? "" : state.sha,
     got: state.got?.filter((one) => one.run !== run || one.isThere),
   }));
 /** What the key of a message has that is only news. */
@@ -7727,12 +7736,16 @@ const tellThread = workflow(
         // Don't pause and retry a start notice long after the review if GitHub can't confirm the commit.
         const now = yield* told.isStart ? Effect.orElseSucceed(prNow(id), () => null) : prNow(id);
         if (!now?.open || now.sha !== told.sha || now.repo !== told.repo) {
-          if (sending && !told.isNews) yield* missedResult(run.id, told, !!now?.open && now.sha !== told.sha);
+          if (sending && !told.isNews) yield* missedResult(run.id, told, now?.open && now.repo === told.repo ? now.sha : undefined);
           return false;
         }
         if ((sending || checking) && blockedByScope(checking ?? told, Option.getOrUndefined(yield* stateOf(id).get))) return false;
         if (sending && told.permission) {
-          if (!sameOwner(author, told.owner) || !(yield* verifiedGrant(told, Option.getOrUndefined(yield* stateOf(id).get)))) return false;
+          if (!sameOwner(author, told.owner)) return false;
+          if (!(yield* verifiedGrant(told, Option.getOrUndefined(yield* stateOf(id).get)))) {
+            if (!told.sent) yield* missedResult(run.id, told, now.sha);
+            return false;
+          }
           if (name === "still so?" && (now.isPrivate || has(SETTINGS.watchPublic, now.repo)))
             yield* Effect.ignoreCause(Effect.timeout(watchAuthor(run.id, {
               id, url: told.url, threadId: author.threadId, command: "t3rabbit:watch:" + told.about + "/" + told.tries,
@@ -8626,7 +8639,7 @@ const withdrawMessage = Effect.fn(function* (runId: string, run: Listed, held: N
       if (!accepted && !(yield* queued))
         yield* note(told.id, state => deliveredFix(state, told));
       if (!accepted || step !== "tell" || told.isNews) return;
-      yield* missedResult(run.id, told, !closed && now.sha !== told.sha);
+      yield* missedResult(run.id, told, closed ? undefined : now.sha);
       if (closed) yield* reportClosed(told);
     }),
     ({ sessionId }) => signOut(sessionId),
