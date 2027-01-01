@@ -22,6 +22,8 @@ export default t3rabbit({
   // postOnOtherRepos: ["owner/repo"],
 
   // Which models review, best first, how many of them, and how hard they think.
+  // Pause replies and brief context can go to these providers in order, even on another account.
+  // Only eligible general reviewers with verified tool isolation interpret replies, at low effort.
   // reviewers: { "*": { use: 2, from: ["astra", "opus:medium", "neon"] } },
   // securityReviewers: { "*": { from: ["neon", "opus"], always: true } },
   // defaultEffort: "medium",

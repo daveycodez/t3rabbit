@@ -699,7 +699,7 @@ const FOREIGN = { ...THEIRS, pr: { by: "octocat", perm: "READ", private: false }
 /** Give the test engine the tables the app uses for a PR watch, as T3 Code makes them. */
 const watching = Effect.fn(function* (mode?: "checks" | "merged", creators?: any[]) {
   const empty = new DatabaseSync(yield* Effect.promise(emptyDatabase), { readOnly: true }), db = new DatabaseSync(process.env.STEPS_DB!);
-  for (const { sql } of empty.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_threads','orchestration_command_receipts','orchestration_v2_projection_turn_items','orchestration_v2_projection_messages')").all()) db.exec(String(sql));
+  for (const { sql } of empty.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_threads','orchestration_command_receipts','orchestration_v2_projection_turn_items','orchestration_v2_projection_messages','orchestration_v2_projection_runs')").all()) db.exec(String(sql));
   const link = { host: "github.com", repository: "me/app", number: 7, url, linkedAt: ago(2), source: "created", snapshot: null, stack: null };
   if (creators) creators.forEach((t, i) => putThread(db, t.threadId, i, { pullRequests: t.pullRequests.map((pr:any) => ({ ...link, ...pr })) }));
   else putThread(db, "T-author", 1, { pullRequests: [{ ...link, ...(mode && { watch: { ...newWatch(ago(1)), ...(mode === "merged" && { until: mode }) } }) }] });
@@ -1333,10 +1333,16 @@ const recoveries = [
 // Populate the local projection independently of what the thread tools report.
 const conversation = (items: any[], intent = "resume", evidence = ["H1"], targets = ["P1"]) => {
   const db = new DatabaseSync(process.env.STEPS_DB!);
-  db.exec("DELETE FROM orchestration_v2_projection_messages");
+  db.exec("DELETE FROM orchestration_v2_projection_messages; DELETE FROM orchestration_v2_projection_runs");
   for (const [i, item] of items.entries()) {
     const date = new Date(Date.now() - 1000 + (item.position ?? i)).toISOString(), id = "msg" + i;
     const role = item.role ?? "user", turn = item.runId ?? "run" + i;
+    if (role === "user") {
+      const providerInstanceId = item.provider ?? "codex";
+      put(db, "orchestration_v2_projection_runs", { thread_id: "T-author", run_id: turn, status: "completed",
+        provider_instance_id: providerInstanceId, payload_json: JSON.stringify({ id: turn, threadId: "T-author", userMessageId: id,
+          providerInstanceId, modelSelection: { instanceId: providerInstanceId }, ...item.origin }) });
+    }
     put(db, "orchestration_v2_projection_messages", { thread_id: "T-author", message_id: id, run_id: turn,
       role, streaming: 0, created_at: date, updated_at: date, payload_json: JSON.stringify({
         id, threadId: "T-author", runId: turn, role, createdBy: "user", creationSource: "web", text: "", attachments: [],
@@ -1349,7 +1355,56 @@ const interpreted = () => fs.existsSync(path.join(F, "intent.log")) ?
   fs.readFileSync(path.join(F, "intent.log"), "utf8").trim().split("\n").map(s => JSON.parse(s)) : [];
 
 const pauseCases = [
-
+  ...["Claude first", "Claude author", "Antigravity author", "mixed history", "model removed", "order",
+    "refusal", "invalid answer", "ambiguous", "wrong model", "extra tools", "hooks", "gateway", "environment",
+    "ambiguous accounts", "disabled during startup", "disconnected", "missing run", "scheduled run", "other origin",
+    "eligibility restored", "default first", "global preferences"].map(mode => test("resume route: " + mode, { threads: [creator], defaultModel: "gpt-6.3-astra" }, () => ({
+      review: rev2([A]), tell: [{ reply: "F1 held: Check scope" }, FIXES],
+    }), Effect.fn(function* (w: any, wf: any) {
+      yield* watching("merged"); yield* pushes(w, wf);
+      const provider = mode === "Claude author" ? "claudeAgent" : mode === "Antigravity author" ? "antigravity" : "codex";
+      sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.providerInstanceId','" + provider + "')");
+      const origin = mode === "other origin" ? { userMessageId: "different" } : mode === "scheduled run" ? { scheduledTaskId: "task" } : {};
+      const first = { text: "Keep making automatic repairs. FirstSynthetic", provider, origin };
+      const items = [{ runId: notices(w)[0].key }, first, ...(mode === "mixed history" ? [{ text: "Where is the panel?", provider: "antigravity" }] : [])];
+      conversation(items, mode === "ambiguous" ? "unclear" : "resume", mode === "invalid answer" ? ["H99"] : ["H1"]);
+      if (mode === "missing run") sql("DELETE FROM orchestration_v2_projection_runs WHERE run_id='run1'");
+      edit(s => {
+        if (mode === "global preferences") s.globalPreferences = true;
+        if (mode === "order") s.unavailable = "claude-opus-5-6";
+        if (mode === "refusal") s.refuse = true;
+        if (mode === "wrong model") s.unsafeClaude = { model: "another" };
+        if (mode === "extra tools") s.unsafeClaude = { tools: ["StructuredOutput", "Read"] };
+        if (mode === "hooks") s.instances = { claudeAgent: { driver: "claudeAgent", config: { launchArgs: "--extra" } } };
+        if (mode === "gateway") s.instances = { claudeAgent: { driver: "claudeAgent", config: { baseUrl: "test" } } };
+        if (mode === "environment") s.instances = { claudeAgent: { driver: "claudeAgent", environment: [{ key: "TEST" }] } };
+        if (mode === "ambiguous accounts") s.providers = [CLAUDE, { ...CLAUDE, providerInstanceId: "claude-work" }, CODEX];
+        if (mode === "disabled during startup") s.disableDuringWarmup = true;
+        if (mode === "eligibility restored" || mode === "disconnected") s.offIn = { p1: ["codex", "claudeAgent"] };
+      });
+      yield* tick2(w, wf); yield* until(over);
+      if (mode === "model removed") edit(s => { s.providers = [CODEX]; });
+      if (mode === "mixed history") sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.providerInstanceId','claudeAgent')");
+      const checks: string[] = [];
+      if (mode === "disconnected" || mode === "eligibility restored") {
+        const laterOn = later(5 * 60_000); yield* go(w, wf); laterOn();
+        checks.push(...eq("no retries", runsOf("t3rabbit-intent").length, 1), ...eq("one notice", notices(w).length, 2));
+        if (mode === "eligibility restored") edit(s => { s.offIn = {}; });
+        const change = later(6 * 60_000); yield* go(w, wf); change();
+      }
+      yield* go(w, wf);
+      const log = path.join(F, "starts.log");
+      const starts = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : [];
+      const opus = "claude-opus-5-6", astra = "gpt-6.3-astra";
+      const excluded = ["missing run", "scheduled run", "other origin", "disconnected"].includes(mode);
+      const limited = excluded || ["refusal", "invalid answer", "ambiguous", "model removed"].includes(mode);
+      const expected = excluded ? [] : ["Claude author", "Antigravity author", "default first", "global preferences", "gateway", "environment", "hooks", "ambiguous accounts"].includes(mode)
+        ? [astra] : ["order", "wrong model", "extra tools", "disabled during startup"].includes(mode) ? [opus, astra] : [opus];
+      const persisted = JSON.stringify(["workflow_runs", "workflow_steps", "workflow_store"].map(table => sql("SELECT * FROM " + table)));
+      return [...checks, ...eq("no stored chat", persisted.includes("FirstSynthetic"), false),
+        ...has("disclosure", notices(w)[0].prompt, "eligible general reviewer providers"), ...eq("starts", starts, expected), ...eq("disclosures", interpreted().length, excluded ? 0 : 1),
+        ...eq("fix turns", fixers(w).length, limited ? 1 : 2), ...eq("no prompt", questions(), [])];
+    }), listed(mode === "default first" ? '"default","opus"' : ["Claude author", "Antigravity author", "global preferences"].includes(mode) ? '"neon","astra","opus"' : '"opus","astra"'))),
 
   (() => { let agent: any; return { name: "resume intent: restart after classification consumes permission once",
       agent: (t: any) => (agent ??= by({ review: rev2([A]), tell: [{ reply: "F1 held: Scope" }, FIXES] }))(t),
@@ -1459,10 +1514,10 @@ const pauseCases = [
         checks.push(...eq("failed closed", fixers(w).length, 1), ...eq("offline", interpreted().length, 0));
         edit(s => { s.intentDown = false; }); const retry = later(3 * 60_000); yield* go(w, wf); retry();
       }
-      const resumed = ["multiline", "outage", "fallback", "launch"].includes(mode);
+      const resumed = ["multiline", "outage", "fallback", "launch", "other provider"].includes(mode);
       const state = stored("t3rabbit/pr/")[0];
       const seen = interpreted();
-      if (["scheduled", "forwarded", "inherited", "truncated", "relinked", "different account", "unsafe", "disabled", "other provider"].includes(mode))
+      if (["scheduled", "forwarded", "inherited", "truncated", "relinked", "different account", "unsafe", "disabled"].includes(mode))
         checks.push(...eq("never sent", seen, []));
       if (mode === "scheduled context") checks.push(...eq("direct only", seen[0]?.messages, [{ id: "H1", human: "Yes" }]));
       if (mode === "multiline") checks.push(...eq("exchange", seen[0]?.messages, [{ id: "H1", human: human.text, context: items[1].text }, { id: "H2", human: items[3].text }]),

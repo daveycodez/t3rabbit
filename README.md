@@ -39,6 +39,8 @@ Each commit counts once when a fix request reaches the author, even if the turn 
 
 A paused PR still gets a start and a result for each reviewed push. The start says automatic fixes remain paused. Changed results distinguish new findings, regressions, resolutions and carried findings. An unchanged result gives the remaining count and keeps the original pause notice valid for resuming. These notifications request a short summary in chat without tools during that turn. No reply is required.
 
+**Who can see a pause reply?** T3Rabbit shares the direct exchange with eligible providers from the repo’s [general reviewer list](#reviewers), in order. This can be a different account or provider from the author’s. Changing the author thread’s model does not change that order.
+
 **To continue**, reply in your own words in the local author thread after the pause notice. T3Rabbit interprets your meaning in context. Asking to lift the pause restarts ongoing fixes. A short agreement to a proposed edit normally asks your agent for one manual pass. The same agreement after an offer to resume automatic fixes can restart automation. When several PRs are linked, make the target clear. A correction takes precedence, while a later unrelated message leaves your decision intact.
 
 A manual pass leaves the watch and automatic fix budget under T3Rabbit’s control. The agent checks that the open PR and local checkout still match the commit in the notice and asks before proceeding if it moved. Permission to resume never authorizes a merge.
@@ -49,7 +51,9 @@ Once permission is clear, T3Rabbit can send the still-open paused findings on th
 
 **Privacy and availability.** A fresh tool-free inference receives the direct human messages since the pause, up to 320 characters of immediately preceding assistant context per reply, linked repo names and PR numbers, and the kind of pause. The workflow stores decision metadata only. It does not copy the conversation into findings or GitHub. Incomplete exchanges, attachments, more than 100 messages or inputs over 60,000 characters leave fixes paused.
 
-This requires the author’s own enabled Codex instance, a model with low effort in the repo’s reviewer list, file-based sign-in and an app-server that confirms isolated dynamic tools and an ephemeral session. Windows and providers without verified isolation stay paused. On an operational failure, at most one other eligible model on the same instance can try. T3Rabbit never forwards the conversation to another provider for a fallback.
+T3Rabbit uses the first eligible general reviewer at low effort in a separate session. Codex must confirm a tool-free ephemeral session and a ChatGPT sign-in. Claude runs without session persistence or hooks. A synthetic turn checks its model and isolation before any conversation is sent. Native Antigravity cannot interpret replies, but authors using it can resume through another eligible reviewer. Windows, ambiguous accounts, custom gateways, extra launch arguments and provider environment overrides are unsupported.
+
+If a service fails, T3Rabbit can try the next eligible reviewer within a 100-second budget. It retries later if services remain unavailable. A refusal, an invalid answer or ambiguity leaves work paused without asking another model. If no configured reviewer qualifies, T3Rabbit explains once and checks again when eligibility or human input changes.
 
 What it posts on GitHub starts with a line like this:
 
@@ -296,6 +300,8 @@ The order in `reviewers` stays, and those that can't be used are left out. If no
 > A review is never an approval, and the check only says that a review is done. Don't let anything merge PRs just because the check is green. A PR can talk a reviewer into finding nothing.
 
 ### Reviewers
+
+**Sharing pause replies.** This list also selects who can interpret replies during a pause. The first eligible reviewer can receive direct human messages, short assistant excerpts, linked PR names and numbers, and a brief reason for the pause. An operational failure can pass the same exchange to the next eligible provider, including a different account. Name the instance explicitly with `@provider` when multiple accounts match. The security reviewer list and the author’s model do not select the interpreter.
 
 `reviewers` says which models review, best first, and how many of them to `use`, for each repo:
 
