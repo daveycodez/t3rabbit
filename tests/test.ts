@@ -726,6 +726,60 @@ const fileIt = { action: "file", verifiedSafe: true, reason: "Reproduced on base
 const choose = (decisions: object = { B1: fileIt }) => ({ output: { decisions } });
 const summaryOf = (w: any) => said(w, "existing summary").join("\n");
 const oldBugs = [
+  (() => {
+    let agent: any;
+    const other = { ...BUG, title: "A row disappears", where: "a.txt:1" };
+    return { name: "incidental: numbers follow filing keys across pushes and restart", agent: (t: any) => (agent ??= by({
+      review: [BUG, other, BUG].map(bug => rev2([], { existing: [bug] })),
+      "choose issues": [choose(), choose({ B2: fileIt })], "existing summary": { reply: "OK" },
+    }))(t), check: (w: any) => Effect.gen(function* () {
+      agent = undefined; reset();
+      yield* w.server(Effect.fn(function* (wf: any) { yield* pushes(w, wf); yield* go(w, wf); return []; }));
+      return yield* w.server(Effect.fn(function* (wf: any) {
+        for (let i = 0; i < 2; i++) { push(); yield* go(w, wf, 6); }
+        const messages = said(w, "existing summary");
+        return [...eq("receipts", messages.map((s: string) => s.split("\n").filter(line => line.startsWith("B"))), [
+          ["B1 · [Filed #50](https://github.com/me/app/issues/50) — " + BUG.title],
+          ["B2 · [Filed #51](https://github.com/me/app/issues/51) — " + other.title],
+          ["B1 · [Already tracked #50](https://github.com/me/app/issues/50) — " + BUG.title],
+        ]), ...eq("no repeats", [summaryOf(w).includes(BUG.evidence), summaryOf(w).includes(BUG.fix)], [false, false]),
+        ...has("proposal", said(w, "choose issues")[0], BUG.evidence), ...has("archive", privateCopies(), BUG.evidence)];
+      }));
+    }) };
+  })(),
+  test("incidental: concurrent batches seed from old reports and stay separate by immutable PR", {}, () => ({}),
+    Effect.fn(function* (_w: any, wf: any) {
+      const report = (key: string, titles: string[], id = "P", version = 4) => wf.start("t3rabbit-existing", {
+        pr: { id, url, repo: "me/app", title: "Change", number: 7, sha: key, isPrivate: true, posts: false, checks: false },
+        repository: "R", viewer: "U", own: false, automatic: false, careful: false, author: null, base: "base", tip: "tip",
+        since: Date.now(), bugs: titles.map(title => ({ ...BUG, title })),
+      }, { version, idempotencyKey: key });
+      yield* report("old", ["First", "Second"], "P", 3); yield* until(over);
+      const before = stored("t3rabbit/existing-ids/");
+      yield* Effect.all([report("left", ["Third", "Second"]), report("right", ["FIRST!", "Fourth", "Third"]),
+        report("other", ["Fourth"], "Q")], { concurrency: "unbounded" });
+      yield* until(over);
+      const ids = Object.fromEntries(sql(`SELECT r.idempotency_key k, s.result_json v FROM workflow_runs r
+        JOIN workflow_steps s USING(run_id) WHERE s.name='assign pre-existing IDs'`).map(r => [r.k, JSON.parse(r.v).value]));
+      const ledgers = stored("t3rabbit/existing-ids/");
+      return [...eq("legacy", before, []), ...has("old labels", details(), "B2. " + BUG.where + " — Second"),
+        ...eq("seed", [ids.left?.[1], ids.right?.[0]], ["B2", "B1"]), ...eq("shared", ids.left?.[0], ids.right?.[2]),
+        ...eq("appended", [ids.left?.[0], ids.right?.[1]].sort(), ["B3", "B4"]), ...eq("other PR", ids.other, ["B1"]),
+        ...eq("opaque", ledgers.flat().every((v: string) => /^[a-f0-9]{32}$/.test(v)), true),
+        ...eq("sizes", ledgers.map(a => a.length).sort(), [1, 4])];
+    })),
+  test("incidental: separate evidence gets independent decisions and one receipt per issue", {}, () => ({
+    review: rev2([], { existing: [BUG, { ...BUG, evidence: "A second reproduction." }, { ...BUG, evidence: "Unconfirmed variant." }] }),
+    "choose issues": choose({ B1: fileIt, B1_2: fileIt, B1_3: { ...fileIt, action: "decline", reason: "No reproduction." } }),
+    "existing summary": { reply: "OK" },
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w, wf); yield* go(w, wf);
+    const text = summaryOf(w);
+    return [...eq("one link", text.split("/issues/50").length, 2), ...eq("one issue", read().issues?.length, 1),
+      ...has("retained", privateCopies(), "A second reproduction."), ...has("reason", text, "No reproduction."),
+      ...has("evidence", text, "Unconfirmed variant."), ...eq("filed evidence omitted", text.includes("A second reproduction."), false)];
+  })),
+
   test("incidental: public drafts stay private even when the author says file", { pr: { private: false } }, () => ({
     review: rev2([], { existing: [{ ...BUG, title: "Author name lost" }, { ...BUG, where: "src/long.ts:7", title: "Wrong build command" },
       { ...BUG, where: "a.txt:1", title: "A" }, { ...BUG, where: "a.txt:2", title: "Withheld", publishable: false }] }),
@@ -734,7 +788,7 @@ const oldBugs = [
     yield* pushes(w, wf); yield* go(w, wf);
     const report = summaryOf(w), [brief] = said(w, "choose issues");
     return [...eq("no waits", questions(), []), ...has("withheld", report, "Withheld"), ...has("private", report, "Public draft only"),
-      ...has("draft", report, BUG.evidence), ...has("second", report, "Wrong build command"), ...has("offline", brief, "Do not read GitHub issues"),
+      ...has("pending", report, "pending an explicit request"), ...has("draft", report, BUG.evidence), ...has("second", report, "Wrong build command"), ...has("offline", brief, "Do not read GitHub issues"),
       ...eq("same file withheld", brief.includes("a.txt"), false), ...eq("filed", read().issues, undefined)];
   })),
   test("incidental: boundaries on a read-only push keep the summary private without asking", {
@@ -762,7 +816,7 @@ const oldBugs = [
     yield* pushes(w, wf); yield* go(w, wf, 3); const issues = read().issues ?? [], summary = summaryOf(w);
     return [...eq("one issue", issues.length, 1), ...has("evidence", issues[0]?.body ?? "", BUG.evidence), ...has("fix", issues[0]?.body ?? "", BUG.fix),
       ...eq("no private content", JSON.stringify(issues).includes("Do not publish"), false), ...eq("PR unchanged", [comments(), posted(), checks().at(-1)], [[], [], "success: Nothing left to fix"]),
-      ...["/issues/50", "Already scheduled.", "Do not publish", "Private"].flatMap((part) => has("summary", summary, part)), ...eq("no private data on PR", hub().includes(BUG.title), false)];
+      ...[lostIssue ? "[Already tracked #50]" : "[Filed #50]", "Already scheduled.", "Do not publish", "**Private**"].flatMap((part) => has("summary", summary, part)), ...eq("no private data on PR", hub().includes(BUG.title), false)];
   }))),
   ...["WRITE", "MAINTAIN", "TRIAGE", "READ", "UNKNOWN"].map((perm) => test(`incidental: no issue with ${perm} even when posting is allowed`, { pr: { perm } }, () => ({
     review: rev2([], { existing: [BUG] }), "choose issues": choose(), "existing summary": { reply: "OK" },

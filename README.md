@@ -86,7 +86,9 @@ The author’s agent can check eligible bugs after review. T3Rabbit checks open 
 
 - On a **public repository**, T3Rabbit only prepares a private draft. Even a recommendation to file cannot publish it. You can separately instruct your agent to publish a specific draft.
 - On a **private repository**, automatic filing of verified, non-sensitive bugs remains enabled by default. Use `fileIssues: []` to disable it or list the repositories you want.
-- The private summary includes evidence and links or reasons for skipping each report. Read-only reports stay local. No issue decision holds up the PR.
+Each PR keeps its own numbers for these bugs across pushes and restarts. A bug keeps its number when its normalized issue title matches. If two reports for the same issue have different evidence, the agent decides on each separately, for example `B4` and `B4_2`.
+
+The closing message shows one linked receipt per filed or already tracked issue. Unfiled reports keep their evidence, suggested fix and reason. Private risks are flagged and public drafts wait for your explicit request. T3Rabbit keeps the full private record, including the evidence for filed issues. Read-only reports stay local. No issue decision holds up the PR.
 
 ## What it needs
 
