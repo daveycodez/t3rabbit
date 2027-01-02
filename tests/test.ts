@@ -1322,14 +1322,14 @@ const quickSecurity = (s:string) => s.replace('SECURITY_TIMEOUT = "20 minutes"',
   .replace("it was not done after 20m", "it was not done after 500ms");
 const timedOut = { ending:"stopped", detail:"it was not done after 20m" };
 const recoveries = [
-  test("recovery: a hanging specialist gets one fresh turn after a confirmed stop", { confirmStop:true, threads:[SONNET] },()=>({
+  test("recovery: a hanging specialist switches models after a confirmed stop", { confirmStop:true, threads:[SONNET] },()=>({
     review:rev2([A],{needsSecurityReview:true}), security:{hang:true},
     "security evidence only":{output:{points:[B],checks:[{status:"blocked",detail:"Playback was unavailable"}]}}, tell:FIXES,
   }),Effect.fn(function* (w:any,wf:any) {
     const sha=yield* pushes(w,wf);
     const first=said2(w,"security")[0], retry=said2(w,"security evidence only")[0];
-    return [...eq("one fresh retry",models(w),["review: gpt-6.3-astra","security: gemini-4-neon","security evidence only: gemini-4-neon"]),
-      ...eq("permissions",retry?.runtimeMode,first.runtimeMode), ...eq("same brief",retry?.prompt.endsWith(first.prompt),true),
+    return [...eq("one fresh retry",models(w),["review: gpt-6.3-astra","security: gemini-4-neon","security evidence only: claude-opus-5-6"]),
+      ...eq("permissions",retry?.launch.runtimeMode,"auto"), ...eq("same brief",retry?.prompt.endsWith(first.prompt),true),
       ...["read-only file tools","Do not run shell commands, tests, project code or probes","Do not ask for permissions","verification gaps"].flatMap(s=>has("restrictions",retry?.prompt??"",s)),
       ...eq("covered",stored("t3rabbit/pr/")[0].secured?.sha,sha), ...eq("both findings",comments().length,2),
       ...has("owner",said(w)[0]??"","Playback was unavailable"), ...eq("private",hub().includes("Playback was unavailable"),false)];
@@ -1363,23 +1363,46 @@ const recoveries = [
   }),Effect.fn(function* (w:any,wf:any) {
     yield* pushes(w,wf); yield* goesAt(w,wf,7,80);
     const state=stored("t3rabbit/pr/")[0];
-    return [...eq("three turns",models(w).filter(m=>m.startsWith("security")).length,3), ...eq("no same-head loop",runsOf().length,1),
+    return [...eq("distinct attempts",models(w).filter(m=>m.startsWith("security")).sort(),["security 2: claude-opus-5-6","security evidence only: gpt-6.2-sol","security: gemini-4-neon"]), ...eq("no same-head loop",runsOf().length,1),
       ...eq("coverage",[state.owed,state.unsecured,state.secured],[undefined,"",undefined]), ...has("incomplete",details(),"0/2")];
-  }),both(quickSecurity,listed('"astra"'),secures('"neon", "opus"',", use: 2, always: true"))),
-  test("recovery: a replacement that times out gets the single recovery, not another replacement", {threads:[SONNET]},()=>({
+  }),both(quickSecurity,listed('"astra"'),secures('"neon", "opus", "sol"',", use: 2, always: true"))),
+  test("recovery: a timeout after a quota failure moves to the next unused model", {threads:[SONNET]},()=>({
     review:rev2([], {needsSecurityReview:true}), security:LIMIT, "security 2":timedOut,"security evidence only":{output:{points:[]}},
   }),Effect.fn(function* (w:any,wf:any) {
     const sha=yield* pushes(w,wf);
-    return [...eq("same replacement model",models(w),["review: gpt-6.3-astra","security: gemini-4-neon","security 2: claude-opus-5-6","security evidence only: claude-opus-5-6"]),
+    return [...eq("distinct attempts",models(w),["review: gpt-6.3-astra","security: gemini-4-neon","security 2: claude-opus-5-6","security evidence only: gpt-6.3-astra"]),
       ...eq("covered",stored("t3rabbit/pr/")[0].secured?.sha,sha)];
   }),both(listed('"astra"'),secures('"neon","opus","astra"'))),
-  test("recovery: a deferred timeout is bounded too", {threads:[SONNET]},()=>({
-    review:rev2([]),security:[LIMIT,timedOut],"security evidence only":timedOut,
+  test("recovery: a deferred timeout has no eligible replacement", {threads:[SONNET]},()=>({
+    review:rev2([]),security:[LIMIT,timedOut],
   }),Effect.fn(function* (w:any,wf:any) {
     yield* pushes(w,wf); yield* goesAt(w,wf,6,15,90);
-    return [...eq("no retry loop",runsOf().length,2),...eq("one retry",said(w,"security evidence only").length,1),
+    return [...eq("no retry loop",runsOf().length,2),...eq("no retry",said(w,"security evidence only"),[]),
       ...eq("error",checks().at(-1),"error: Review incomplete."), ...has("warned",details(),"Security review incomplete")];
   }),secures('"neon"',", always: true")),
+  ...["writer last", "same model elsewhere", "disabled during timeout", "sibling finished"].map(mode =>
+    test("recovery: " + mode, { threads: mode === "writer last" ? [thread()] : [SONNET] }, () => ({
+      review: rev2([], { needsSecurityReview: true }),
+      security: () => {
+        if (mode === "disabled during timeout") edit(s => { s.offIn = { p1: ["claudeAgent"] }; });
+        return timedOut;
+      },
+      "security 2": { output: { points: [] } }, "security evidence only": { output: { points: [] } },
+    }), Effect.fn(function* (w: any, wf: any) {
+      const sha = yield* pushes(w, wf);
+      return [...eq("first", said2(w, "security")[0]?.model.model, mode === "same model elsewhere" ? "claude-opus-5-6" : "gemini-4-neon"),
+        ...eq("replacement", said2(w, "security evidence only").map(t => t.model.model), ["gpt-6.2-sol"]),
+        ...eq("coverage", stored("t3rabbit/pr/")[0].secured?.sha, sha)];
+    }), both(listed('"astra"'), secures(mode === "same model elsewhere" ? '"opus","opus@antigravity","sol"' :
+      '"astra","neon","opus","sol"', mode === "sibling finished" ? ", use: 2" : "")))),
+  ...["permission denied", "model refused to answer"].map(detail =>
+    test("recovery: no replacement after " + detail, {}, () => ({
+      review: rev2([A], { needsSecurityReview: true }), security: { ending: "failed", refused: true, detail },
+    }), Effect.fn(function* (w: any, wf: any) {
+      yield* pushes(w, wf);
+      return [...eq("one specialist", models(w).length, 2), ...eq("no clearance", checks().at(-1), "error: Review incomplete."),
+        ...eq("no work", [posted(), said(w), questions()], [[], [], []])];
+    }))),
   ...["closed","pushed","superseded"].map(change=>test("recovery: no fresh turn when "+change,{},()=>({
     review:rev2([A],{needsSecurityReview:true}), security:()=>{
       if(change==="closed") edit(s=>{s.prs[0].state="CLOSED";});

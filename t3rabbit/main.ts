@@ -3707,30 +3707,30 @@ const Able = Schema.Struct({
   off: Schema.Array(Schema.Struct({ provider: Schema.String, project: Schema.String })),
 });
 
-/** A model's go at a review. `is` says how it went: "off" if its provider turned out to be, and "on" as long as it hasn't failed. */
+/** A timed-out model keeps its place reserved across providers. An ordinary failure can fall back to another account. */
 const Turn = Schema.Struct({
   nth: Schema.Number,
   /** Which one of the list it is. The default model comes after those, and then the one for its limit. */
   entry: Schema.Number,
   model: Model,
-  is: Schema.Literals(["on", "failed", "off"]),
+  is: Schema.Literals(["on", "failed", "off", "timeout"]),
   /** The one whose place it takes. */
   after: Schema.optional(Schema.Number),
 });
 type Turn = typeof Turn.Type;
 /** The next one to review, given those that did or do so already. The same model never does it twice, but can take its own place elsewhere. */
-const nextOf = ({ models, defaults }: Pick<typeof Able.Type, "models" | "defaults">, turns: ReadonlyArray<Turn>): Pick<Turn, "entry" | "model"> | undefined => {
+const nextOf = ({ models, defaults }: Pick<typeof Able.Type, "models" | "defaults">, turns: ReadonlyArray<Turn>, offIn?: (id: string) => string | undefined): Pick<Turn, "entry" | "model"> | undefined => {
   const off = new Set(turns.filter(({ is }) => is === "off").map(({ model }) => model.instanceId));
   const ran = turns.filter(({ is }) => is !== "off");
   for (const [entry, { name, on }] of models.entries()) {
     // An entry's next provider is only for when the one before is off.
-    const model = on.find(({ instanceId }) => !off.has(instanceId));
+    const model = on.find(({ instanceId }) => !off.has(instanceId) && offIn?.(instanceId) === undefined);
     if (model === undefined) continue;
     const isTaken = ran.some(
       (one) =>
         one.entry === entry ||
         (one.model.instanceId === model.instanceId && one.model.model === model.model) ||
-        (one.is === "on" && (kindOf(one.model.model) === kindOf(model.model) || kindOf(models[one.entry]?.name ?? "") === kindOf(name))),
+        ((one.is === "on" || one.is === "timeout") && (kindOf(one.model.model) === kindOf(model.model) || kindOf(models[one.entry]?.name ?? "") === kindOf(name))),
     );
     if (!isTaken) return { entry, model };
   }
@@ -3738,8 +3738,9 @@ const nextOf = ({ models, defaults }: Pick<typeof Able.Type, "models" | "default
   if (ran.some(({ entry }) => entry < models.length)) return undefined;
   const [first, second] = defaults;
   const did = turns.find(({ entry }) => entry === models.length);
-  const [entry, model] = did === undefined ? [models.length, first] : [models.length + 1, did.is === "failed" ? second : undefined];
-  return model === undefined || off.has(model.instanceId) || turns.some((one) => one.entry === entry) ? undefined : { entry, model };
+  if (did?.is === "timeout" && second && kindOf(did.model.model) === kindOf(second.model)) return undefined;
+  const [entry, model] = did === undefined ? [models.length, first] : [models.length + 1, did.is === "failed" || did.is === "timeout" ? second : undefined];
+  return model === undefined || off.has(model.instanceId) || offIn?.(model.instanceId) !== undefined || turns.some((one) => one.entry === entry) ? undefined : { entry, model };
 };
 /** The ones that start, of at most so many. The first has the number after `tries`. */
 const firstOf = (able: Parameters<typeof nextOf>[0], use: number, tries = 0) => {
@@ -5063,6 +5064,7 @@ const INCOMPLETE = "Review incomplete.";
 const SECURITY_TIMEOUT = "20 minutes";
 // T3 appends detail when the stop wasn't confirmed. Those turns may still be running.
 const STOPPED_ON_TIMEOUT = "the agent's turn was stopped: it was not done after 20m";
+const SECURITY_REFUSAL = /refusal|(?:model|user|provider) refused|refused (?:the |to |by )|policy (?:block|deni)|approval (?:denied|rejected|required)|permission (?:request|denied)|access denied|safety policy/i;
 const RECOVER_SECURITY = "Recovery attempt. Use only the existing diff and repository files through read-only file tools. Do not run shell commands, tests, project code or probes. Do not ask for permissions. Report material verification gaps in checks.";
 const LATER = "The security review can't run just now. It is tried again.";
 /** What the check says if one that every push has to get never came, as when the user stopped it. */
@@ -6236,7 +6238,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 21,
+    version: 22,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -6361,21 +6363,20 @@ const review = workflow(
         step(
           `${name}: after ${nth}`,
           { returns: Schema.Struct({ next: Schema.NullOr(Turn), isAlone: Schema.Boolean }) },
-          Effect.map(
-            turnsOf(run.id).update((last) => {
+          Effect.gen(function* () {
+            const offIn = is === "timeout" ? (yield* providersFor(pr.repo)).offIn : undefined;
+            const now = yield* turnsOf(run.id).update((last) => {
               const all = Option.getOrElse(last, (): Record<string, ReadonlyArray<Turn>> => ({}));
               const turns = (all[key] ?? first).map((one) => (one.nth === nth ? { ...one, is } : one));
-              const next = turns.some(({ after }) => after === nth) ? undefined : nextOf(able, turns);
+              const next = turns.some(({ after }) => after === nth) ? undefined : nextOf(able, turns, offIn);
               return { ...all, [key]: next === undefined ? turns : [...turns, { ...next, nth: Math.max(...turns.map((one) => one.nth)) + 1, is: "on", after: nth }] };
-            }),
-            (now) => {
-              const turns = Option.getOrThrow(now)[key]!;
-              return { next: turns.find(({ after }) => after === nth) ?? null, isAlone: !turns.some((one) => one.is === "on" && one.after !== nth) };
-            },
-          ),
+            });
+            const turns = Option.getOrThrow(now)[key]!;
+            return { next: turns.find(({ after }) => after === nth) ?? null, isAlone: !turns.some((one) => one.is === "on" && one.after !== nth) };
+          }),
         );
       /** One turn. `goesOn` has it finish what others found something in already, though there is a newer push. */
-      const take = Effect.fn(function* (turn: Turn, isFirst: boolean, goesOn: boolean, recovery = false) {
+      const take = Effect.fn(function* (turn: Turn, isFirst: boolean, goesOn: boolean, recovery?: Turn) {
         const { nth, model } = turn;
         const its = recovery ? "security evidence only" : `${name}${nth === 1 ? "" : ` ${nth}`}`;
         const gone = recovery ? "" : yield* step(`${its}: still so?`, { returns: Schema.String }, stillSo(pr));
@@ -6390,7 +6391,7 @@ const review = workflow(
           project: homeAt,
           model,
           // What it reads can be from anyone.
-          runtimeMode: guarded.includes(model.instanceId) ? "auto" : "approval-required",
+          runtimeMode: guarded.includes(model.instanceId) && (!recovery || guarded.includes(recovery.model.instanceId)) ? "auto" : "approval-required",
           title: `${name === "security" ? "Security review" : pr.of === "replies" ? "Replies on" : "Review"} ${label}`,
         };
         const failed = (why: string) =>
@@ -6419,7 +6420,7 @@ const review = workflow(
           const read: any = yield* security
             ? step.try(its, { returns: Schema.NullOr(returns as Schema.Codec<any>) }, work.pipe(Effect.timeoutOption(SECURITY_TIMEOUT), Effect.map(Option.getOrNull)))
             : step.try(its, { returns }, work);
-          if (security && (read.outcome === "failed" ? read.reason.includes("it was not done after") : read.value === null))
+          if (security && (read.outcome === "failed" ? read.reason.includes("it was not done after") || SECURITY_REFUSAL.test(read.reason) : read.value === null))
             return { is: "incomplete" as const };
           if (read.outcome === "failed") return yield* fails(read.reason);
           const { value } = read;
@@ -6452,7 +6453,8 @@ const review = workflow(
           returns, quiet: "10 minutes", timeout: security ? SECURITY_TIMEOUT : "1 hour" } as any);
         if (got.outcome === "failed") {
           if (security && !recovery && got.reason === STOPPED_ON_TIMEOUT) return { is: "timeout" as const, turn };
-          if (security && /could not be stopped|may still be running|it was not done after/.test(got.reason)) return { is: "incomplete" as const };
+          if (security && (/could not be stopped|may still be|it was not done after/.test(got.reason) || SECURITY_REFUSAL.test(got.reason)))
+            return { is: "incomplete" as const };
           if (recovery) return failed(got.reason);
           return yield* fails(got.reason, got.thread);
         }
@@ -6499,8 +6501,11 @@ const review = workflow(
       // One fresh attempt across the entire security job, never per replacement or per sibling.
       const index = ends.findIndex(one => one?.is === "timeout");
       const timed = ends[index];
-      if (timed?.is === "timeout" && !ends.some(one => one?.is === "stopped" || one?.is === "incomplete" || one?.is === "gone"))
-        ends[index] = yield* inPool(take(timed.turn, index === 0, false, true));
+      if (timed?.is === "timeout" && !ends.some(one => one?.is === "stopped" || one?.is === "incomplete" || one?.is === "gone")) {
+        // Keep the timeout as a coverage gap if no different model can take this place.
+        const { next } = yield* takeOver(timed.turn, "timeout");
+        if (next) ends[index] = yield* inPool(take(next, index === 0, false, timed.turn));
+      }
       const did = ends.flatMap(end => end?.is === "done" ? [end.did] : []);
       const failed = [...(able.failed === null ? [] : [able.failed]), ...all.flatMap((one) => one.failed)];
       const outs = all.flatMap((one) => one.outs);
