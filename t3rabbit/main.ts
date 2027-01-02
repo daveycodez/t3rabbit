@@ -6308,7 +6308,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 34,
+    version: 35,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -7636,8 +7636,10 @@ const review = workflow(
       if (!githubOnly || !comment || comment.resolved || !evidence || updates.get(key)?.raised) return;
       if (!pr.isPrivate && (comment.isSecurity || restricted.has(key))) return;
       const words = evidence.trim().replace(/\s+/g, " ");
-      const unsafe = !comment.isShown || !words || defused(words, "") !== words ||
-        /[\p{Cc}\p{Cf}@]|:\/\/|\]\(|\[(?:removed|folder|email)\]|[a-z0-9_=-]{40,}|\b(?:secrets?|passwords?|credentials?|tokens?|api[ -]?key)\s*[:=]/iu.test(words) ||
+      // A single assignment operator or a quoted field value can expose a credential.
+      const assignment = /\b(?:secrets?|passwords?|credentials?|tokens?|api[ _-]?key)\b["']?\s*(?:=(?![=>])|:\s*["'])/i.test(words);
+      const unsafe = !comment.isShown || !words || assignment || defused(words, "") !== words ||
+        /[\p{Cc}\p{Cf}@]|:\/\/|\]\(|\[(?:removed|folder|email)\]|[a-z0-9_=-]{40,}/iu.test(words) ||
         (onlyReads && /[<>]/.test(words));
       if (!pr.isPrivate && (unsafe || sensitiveText(words) || /<|api[ -]?key|bypass|\b(?:cve|ssrf|pii|idor|path traversal)\b/i.test(words))) return;
       const detail = unsafe ? "Recheck the increased impact. Details withheld." : cutTo(words, 500);

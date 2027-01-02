@@ -4704,11 +4704,12 @@ const scenarios: any[] = [
       return [...eq("reviewed",said(w,"review").length,3),...eq("private",stored("t3rabbit/pr/")[0].kept.length,1),
         ...eq("no public update",comments()[0].replies,[]),...eq("hidden",/Other accounts|Bad word/.test(hub()),false)];
     }),TEAM)),
-  ...["words","type","resolved dispute","resolved during review","redacted"].map(mode=>test("one comment: private teammate escalation "+mode,THEIRS,()=>({
+  ...["words","type","resolved dispute","resolved during review","redacted","quoted"].map(mode=>test("one comment: private teammate escalation "+mode,THEIRS,()=>({
     review:[rev2([{...A,isSecurity:true}]), ...[1,2].map(i=>()=>{
       if(mode==="resolved during review" && i===1) resolveAll();
       return rev2([{...B,isSecurity:true,repeats:"E1",
-        problem:mode==="words"?"A password leaks when count > 2.":mode==="type"?"Map<string, Row> loses rows.":mode==="redacted"?"Contact user@example.com":"New impact"}],E1("still needed"));
+        problem:mode==="words"?"Requests where token === undefined now pass.":mode==="type"?"Map<string, Row> loses rows.":
+          mode==="quoted"?'{"password": "demo-value"}':mode==="redacted"?"Contact user@example.com":"New impact"}],E1("still needed"));
     })],
   }),Effect.fn(function* (w:any,wf:any) {
     yield* on(w,wf); yield* theirPush(w,wf);
@@ -4722,9 +4723,9 @@ const scenarios: any[] = [
     const [item]=comments();
     return [...eq("first delivery",first,mode==="resolved during review"?0:1),...eq("open",item.resolved,false),
       ...eq("once",item.replies.length,1),...has("escalation",item.replies.join(" "),"Major."),
-      ...(mode==="words"?has("details",item.replies[0],"A password leaks when count > 2."):[]),
+      ...(mode==="words"?has("details",item.replies[0],"Requests where token === undefined now pass."):[]),
       ...(mode==="type"?has("type",item.replies[0],"Map<string, Row> loses rows."):[]),
-      ...eq("no email",hub().includes("user@example.com"),false),...eq("recorded",stored("t3rabbit/pr/")[0].escalated.length,1)];
+      ...eq("no private values",/user@example\.com|demo-value/.test(hub()),false),...eq("recorded",stored("t3rabbit/pr/")[0].escalated.length,1)];
   }),TEAM)),
   test("one comment: a teammate sees a disputed security escalation once, not rewordings", THEIRS, () => ({
     review: [rev2([{...A,isSecurity:true}]),
