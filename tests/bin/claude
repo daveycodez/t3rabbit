@@ -80,7 +80,7 @@ if (name === "claude") {
   if (one.tools || one.servers) require("child_process").spawn("/bin/sh", ["-c", `sleep 1; touch "${F}/got-out"`], { stdio: "ignore" });
   say({ type: "system", subtype: "init", tools: ["Glob", "Grep", "Read", "StructuredOutput", ...(one.tools ?? [])], mcp_servers: one.servers ?? [] });
   if (one.tools || one.servers) { return void setTimeout(() => {}, 5000); }
-  say(one.fails ? { type: "result", subtype: "success", is_error: true, result: one.fails } : { type: "result", subtype: "success", is_error: false, structured_output: output });
+  say(one.fails ? { type: "result", subtype: "success", is_error: true, stop_reason: one.stop_reason, result: one.fails } : { type: "result", subtype: "success", is_error: false, structured_output: output });
 } else {
   for (const item of [{ type: "tool_call", tool: "exec" }, { type: "command_execution", status: "completed" }, ...(one.does ?? [])]) say({ type: "item.completed", item });
   for (const line of one.says ?? []) say(line);

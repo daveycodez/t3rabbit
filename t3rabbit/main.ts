@@ -3918,12 +3918,13 @@ const backAt = (account: Account | undefined, { model }: Model): number | null |
 };
 /** When a model has usage again: the later of the two times, as far as they are known. */
 const backOf = ({ said, read = null }: Out) => (said === null || read === null ? (said ?? read) : Math.max(said, read));
-/** Whether a model that just failed is out of usage, by the thread it had, if any, and by what T3 Code read. If not, or nobody knows, this is null. */
-const whetherOut = Effect.fn(function* (model: Model, thread: Thread | undefined) {
-  const { lastErrorClass, usageLimitResetAt }: any = thread === undefined ? {} : yield* Effect.orElseSucceed(
+/** A security refusal takes precedence over the account's usage status. */
+const whetherOut = Effect.fn(function* (model: Model, thread: Thread | undefined, security: boolean) {
+  const { lastErrorCode, lastErrorClass, usageLimitResetAt }: any = thread === undefined ? {} : yield* Effect.orElseSucceed(
     withTools(async (call) => (await call("t3_thread_read", { threadId: thread.threadId, limit: 1, runLimit: 1 })).thread ?? {}),
     () => ({}),
   );
+  if (security && lastErrorCode === "refusal") return "refusal" as const;
   const read = backAt(accountOf(yield* readUsage, model), model);
   const said = Date.parse(usageLimitResetAt);
   if (lastErrorClass !== "usage_limit" && read === undefined) return null;
@@ -4123,6 +4124,7 @@ const askClaude = Effect.fn(function* ({ command, home }: Tool, { model, options
         isChecked = true;
       } else if (said.type !== "system" && !isChecked) throw new Error("it didn't say which tools it has");
       if (said.type !== "result") return;
+      if (said.stop_reason === "refusal") throw new Error("model refused to answer");
       if (said.is_error || said.structured_output === undefined) throw new Error(String(said.result || said.subtype));
       answer = said.structured_output;
     },
@@ -5064,7 +5066,7 @@ const INCOMPLETE = "Review incomplete.";
 const SECURITY_TIMEOUT = "20 minutes";
 // T3 appends detail when the stop wasn't confirmed. Those turns may still be running.
 const STOPPED_ON_TIMEOUT = "the agent's turn was stopped: it was not done after 20m";
-const SECURITY_REFUSAL = /refusal|(?:model|user|provider) refused|refused (?:the |to |by )|policy (?:block|deni)|approval (?:denied|rejected|required)|permission (?:request|denied)|access denied|safety policy/i;
+const SECURITY_REFUSAL = /model refused to answer|safeguards flagged this message|^(?:the agent's turn was cut short: |claude: |codex: )?(?:failed: )?(?:permission (?:request )?denied|approval (?:denied|rejected|required))\.?$/i;
 const RECOVER_SECURITY = "Recovery attempt. Use only the existing diff and repository files through read-only file tools. Do not run shell commands, tests, project code or probes. Do not ask for permissions. Report material verification gaps in checks.";
 const LATER = "The security review can't run just now. It is tried again.";
 /** What the check says if one that every push has to get never came, as when the user stopped it. */
@@ -6238,7 +6240,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 22,
+    version: 23,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -6402,7 +6404,8 @@ const review = workflow(
         const fails = Effect.fn(function* (why: string, thread?: Thread) {
           const how = failed(why);
           if (how.is !== "failed") return how;
-          return { ...how, out: yield* step(`${its}: is it out of usage?`, { returns: Schema.NullOr(Out) }, whetherOut(model, thread)) };
+          const out = yield* step(`${its}: is it out of usage?`, { returns: Schema.Union([Schema.NullOr(Out), Schema.Literal("refusal")]) }, whetherOut(model, thread, security));
+          return out === "refusal" ? { is: "incomplete" as const } : { ...how, out };
         });
         const works = step(
           `${its}: works`,

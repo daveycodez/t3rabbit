@@ -1395,14 +1395,31 @@ const recoveries = [
         ...eq("coverage", stored("t3rabbit/pr/")[0].secured?.sha, sha)];
     }), both(listed('"astra"'), secures(mode === "same model elsewhere" ? '"opus","opus@antigravity","sol"' :
       '"astra","neon","opus","sol"', mode === "sibling finished" ? ", use: 2" : "")))),
-  ...["permission denied", "model refused to answer"].map(detail =>
-    test("recovery: no replacement after " + detail, {}, () => ({
+  ...[
+    ["permission denied", "permission denied", {}],
+    ["refusal without details", "failed", { failure: { lastErrorCode: "refusal" } }],
+    ["Claude refusal", "failed: API Error: Opus 5.6's safeguards flagged this message (https://www.anthropic.com/legal/aup).", { failure: { lastErrorCode: "refusal" } }],
+  ].map(([name, detail, setup]) =>
+    test("recovery: no replacement after " + name, setup, () => ({
       review: rev2([A], { needsSecurityReview: true }), security: { ending: "failed", refused: true, detail },
     }), Effect.fn(function* (w: any, wf: any) {
       yield* pushes(w, wf);
       return [...eq("one specialist", models(w).length, 2), ...eq("no clearance", checks().at(-1), "error: Review incomplete."),
         ...eq("no work", [posted(), said(w), questions()], [[], [], []])];
+    }), secures('"opus","sol"'))),
+  ...["EACCES: permission denied", "403 access denied"].map(detail =>
+    test("recovery: ordinary provider failure " + detail, {}, () => ({
+      review: rev2([], { needsSecurityReview: true }), security: { ending: "failed", detail }, "security 2": { output: { points: [] } },
+    }), Effect.fn(function* (w: any, wf: any) {
+      const sha = yield* pushes(w, wf);
+      return [...eq("replacement", said2(w, "security 2").length, 1), ...eq("coverage", stored("t3rabbit/pr/")[0].secured?.sha, sha)];
     }))),
+  test("recovery: a read-only refusal stops before fallback", { ...STRANGER, reads: {
+    codex: [{ points: [A], needsSecurityReview: true }, { points: [] }], claude: { stop_reason: "refusal", fails: "Request declined" },
+  } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* settled(w, wf);
+    return [...eq("CLI", tools2().map(t => t.name), ["codex", "claude"]), ...has("private", details(), "Security review incomplete")];
+  }), both(READS, listed('"astra"'), secures('"opus","astra"'))),
   ...["closed","pushed","superseded"].map(change=>test("recovery: no fresh turn when "+change,{},()=>({
     review:rev2([A],{needsSecurityReview:true}), security:()=>{
       if(change==="closed") edit(s=>{s.prs[0].state="CLOSED";});
