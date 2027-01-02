@@ -3918,13 +3918,15 @@ const backAt = (account: Account | undefined, { model }: Model): number | null |
 };
 /** When a model has usage again: the later of the two times, as far as they are known. */
 const backOf = ({ said, read = null }: Out) => (said === null || read === null ? (said ?? read) : Math.max(said, read));
-/** A security refusal takes precedence over the account's usage status. */
+const CODEX_DENIALS = ["cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "tooManyDenials", "inferenceHookDenied"];
+/** An unreadable failed turn may have been refused. Neither case permits a security replacement. */
 const whetherOut = Effect.fn(function* (model: Model, thread: Thread | undefined, security: boolean) {
-  const { lastErrorCode, lastErrorClass, usageLimitResetAt }: any = thread === undefined ? {} : yield* Effect.orElseSucceed(
-    withTools(async (call) => (await call("t3_thread_read", { threadId: thread.threadId, limit: 1, runLimit: 1 })).thread ?? {}),
-    () => ({}),
+  const status: any = thread === undefined ? {} : yield* Effect.orElseSucceed(
+    withTools(async (call) => (await call("t3_thread_read", { threadId: thread.threadId, limit: 1, runLimit: 1 })).thread),
+    () => null,
   );
-  if (security && lastErrorCode === "refusal") return "refusal" as const;
+  const { lastErrorCode, lastErrorClass, usageLimitResetAt } = status ?? {};
+  if (security && (!status || lastErrorCode === "refusal" || CODEX_DENIALS.includes(lastErrorCode))) return "incomplete" as const;
   const read = backAt(accountOf(yield* readUsage, model), model);
   const said = Date.parse(usageLimitResetAt);
   if (lastErrorClass !== "usage_limit" && read === undefined) return null;
@@ -4239,7 +4241,7 @@ const askCodex = Effect.fn(function* ({ command, home = join(HOME, ".codex") }: 
       // Another version, or what this computer has set up for all its users, can give it more than was taken away above.
       const isFine = !type?.startsWith("item.") || CODEX_DOES.includes(item?.type) || (item?.type === "tool_call" && CODEX_TOOLS.includes(item.tool));
       if (!CODEX_SAYS.includes(type) || !isFine) throw new Error(`it did more than it should: ${item?.tool ?? item?.type ?? type}`);
-      if (type === "turn.failed") throw new Error(error?.message ?? type);
+      if (type === "turn.failed") throw new Error(CODEX_DENIALS.includes(error?.codexErrorInfo) ? "model refused to answer" : error?.message ?? type);
       if (type === "turn.completed") isDone = true;
     },
   );
@@ -5066,7 +5068,8 @@ const INCOMPLETE = "Review incomplete.";
 const SECURITY_TIMEOUT = "20 minutes";
 // T3 appends detail when the stop wasn't confirmed. Those turns may still be running.
 const STOPPED_ON_TIMEOUT = "the agent's turn was stopped: it was not done after 20m";
-const SECURITY_REFUSAL = /model refused to answer|safeguards flagged this message|^(?:the agent's turn was cut short: |claude: |codex: )?(?:failed: )?(?:permission (?:request )?denied|approval (?:denied|rejected|required))\.?$/i;
+// Text-only failures. A provider's EACCES or HTTP 403 is not a denied tool request.
+const SECURITY_REFUSAL = /\b(?:(?:model|user|provider) refused|safeguards flagged this message|flagged for possible (?:cybersecurity|biological) risk|safety policy|policy (?:blocked|denied|violation)|approval (?:denied|rejected|required)|permission request (?:denied|rejected))\b|^(?:the agent's turn was cut short: |the agent could not be started: |claude: |codex: )?(?:failed: )?permission denied\b/i;
 const RECOVER_SECURITY = "Recovery attempt. Use only the existing diff and repository files through read-only file tools. Do not run shell commands, tests, project code or probes. Do not ask for permissions. Report material verification gaps in checks.";
 const LATER = "The security review can't run just now. It is tried again.";
 /** What the check says if one that every push has to get never came, as when the user stopped it. */
@@ -5380,8 +5383,7 @@ const classify = Effect.fn(function* <R>(tool: Tool, model: Model, data: Exchang
           if (!turn || finished || params.threadId !== thread || params.turn.id !== turn) return invalid();
           if (params.turn.status !== "completed") {
             const info = params.turn.error?.codexErrorInfo;
-            if (params.turn.status !== "failed" || reply || ["cyberPolicy", "bioPolicy", "misalignmentPolicyViolation",
-              "tooManyDenials", "inferenceHookDenied"].includes(info)) return invalid();
+            if (params.turn.status !== "failed" || reply || CODEX_DENIALS.includes(info)) return invalid();
             throw new Error("Interpreter unavailable");
           }
           finished = true;
@@ -6240,7 +6242,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 23,
+    version: 24,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -6404,8 +6406,8 @@ const review = workflow(
         const fails = Effect.fn(function* (why: string, thread?: Thread) {
           const how = failed(why);
           if (how.is !== "failed") return how;
-          const out = yield* step(`${its}: is it out of usage?`, { returns: Schema.Union([Schema.NullOr(Out), Schema.Literal("refusal")]) }, whetherOut(model, thread, security));
-          return out === "refusal" ? { is: "incomplete" as const } : { ...how, out };
+          const out = yield* step(`${its}: is it out of usage?`, { returns: Schema.Union([Schema.NullOr(Out), Schema.Literal("incomplete")]) }, whetherOut(model, thread, security));
+          return out === "incomplete" ? { is: "incomplete" as const } : { ...how, out };
         });
         const works = step(
           `${its}: works`,

@@ -1397,16 +1397,22 @@ const recoveries = [
       '"astra","neon","opus","sol"', mode === "sibling finished" ? ", use: 2" : "")))),
   ...[
     ["permission denied", "permission denied", {}],
+    ["detailed denial", "permission denied for Bash", {}],
+    ["Codex policy block", "failed", { failure: { lastErrorCode: "cyberPolicy" } }],
+    ["lost thread", "failed", { lost: [] }],
     ["refusal without details", "failed", { failure: { lastErrorCode: "refusal" } }],
     ["Claude refusal", "failed: API Error: Opus 5.6's safeguards flagged this message (https://www.anthropic.com/legal/aup).", { failure: { lastErrorCode: "refusal" } }],
   ].map(([name, detail, setup]) =>
     test("recovery: no replacement after " + name, setup, () => ({
-      review: rev2([A], { needsSecurityReview: true }), security: { ending: "failed", refused: true, detail },
+      review: rev2([A], { needsSecurityReview: true }), security: (t: any) => {
+        if (name === "lost thread") edit(s => { s.lost = ["thread-" + t.key]; });
+        return { ending: "failed", refused: true, detail };
+      }, "security 2": { output: { points: [] } },
     }), Effect.fn(function* (w: any, wf: any) {
       yield* pushes(w, wf);
       return [...eq("one specialist", models(w).length, 2), ...eq("no clearance", checks().at(-1), "error: Review incomplete."),
         ...eq("no work", [posted(), said(w), questions()], [[], [], []])];
-    }), secures('"opus","sol"'))),
+    }), secures(name === "Codex policy block" ? '"sol","opus"' : '"opus","sol"'))),
   ...["EACCES: permission denied", "403 access denied"].map(detail =>
     test("recovery: ordinary provider failure " + detail, {}, () => ({
       review: rev2([], { needsSecurityReview: true }), security: { ending: "failed", detail }, "security 2": { output: { points: [] } },
@@ -1414,6 +1420,13 @@ const recoveries = [
       const sha = yield* pushes(w, wf);
       return [...eq("replacement", said2(w, "security 2").length, 1), ...eq("coverage", stored("t3rabbit/pr/")[0].secured?.sha, sha)];
     }))),
+  test("recovery: a read-only Codex policy block stops before fallback", { ...STRANGER, reads: {
+    claude: [{ points: [], needsSecurityReview: true }, { points: [] }],
+    codex: { says: [{ type: "turn.failed", error: { codexErrorInfo: "bioPolicy", message: "failed" } }] },
+  } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w, wf); yield* settled(w, wf);
+    return [...eq("CLI", tools2().map(t => t.name), ["claude", "codex"]), ...has("private", details(), "Security review incomplete")];
+  }), both(READS, listed('"opus"'), secures('"astra","opus"'))),
   test("recovery: a read-only refusal stops before fallback", { ...STRANGER, reads: {
     codex: [{ points: [A], needsSecurityReview: true }, { points: [] }], claude: { stop_reason: "refusal", fails: "Request declined" },
   } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
