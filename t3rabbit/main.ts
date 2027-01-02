@@ -4333,7 +4333,7 @@ const PointFields = {
   }),
   isSecurity: Schema.Boolean.annotate({ description: "Whether it is a security problem." }),
   repeats: Schema.optionalKey(text("Earlier E ID only for the same cause, otherwise none.")),
-  worsening: Schema.optionalKey(text("For a repeat, newly verified evidence of increased harm or regression. Otherwise empty. No private details.")),
+  worsening: Schema.optionalKey(text("Only newly verified evidence of increased harm or regression, safe to post in the original discussion. Otherwise empty. No private details.")),
 };
 const Points = Schema.Array(Schema.Struct(PointFields)).annotate({ description: "One finding per cause. Empty if nothing is worth changing." });
 const GeneralPoint = Schema.Struct({
@@ -4521,12 +4521,14 @@ const Background = Schema.Struct({
   author: Schema.NullOr(Author),
 });
 type Background = typeof Background.Type;
+const sensitiveText = (words: string) =>
+  /https?:|@|<!--|\[removed\]|\[folder\]|\b(security|vulnerab\w*|exploit\w*|secrets?|tokens?|passwords?|credentials?|auth(?!ors?\b)\w*|privilege\w*|injection|XSS|CSRF|RCE|leak\w*|unauthorized|sensitive|private|malicious|attacker\w*)\b/i.test(words);
 const privateBug = (bug: Bug) => {
   const words = [bug.title, bug.where, bug.evidence, bug.fix].join("\n");
   return !bug.publishable || defused(words, "") !== words || words.includes(CUT) || bug.title.length > 140 ||
     [bug.title, bug.where, bug.evidence, bug.fix].some((field) => field.length > 1200 ||
       /[\p{Cc}\p{Cf}<>`]|:\/\/|\]\(|(?:^|\s)[~\/]\w|[a-z0-9_=-]{40,}|api[ -]?key|bypass|\b(?:cve|ssrf|pii)\b/iu.test(field)) ||
-    /https?:|@|<!--|\[removed\]|\[folder\]|\b(security|vulnerab\w*|exploit\w*|secrets?|tokens?|passwords?|credentials?|auth(?!ors?\b)\w*|privilege\w*|injection|XSS|CSRF|RCE|leak\w*|unauthorized|sensitive|private|malicious|attacker\w*)\b/i.test(words);
+    sensitiveText(words);
 };
 const bugText = (bug: Bug) => `${bug.where} — ${bug.title}\n${bug.evidence}\nSuggested fix: ${bug.fix}`;
 const issueGate = Effect.fn(function* (item: Background) {
@@ -6303,7 +6305,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 31,
+    version: 32,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -7060,15 +7062,18 @@ const review = workflow(
     };
 
     const worse: Record<string, string> = {};
+    // A teammate has no author turn. Keep publishable updates separate from private dispute summaries.
+    const githubOnly = isTheirs && pr.posts && !pr.isOnce;
+    const updates = new Map<string, string>();
     /** Use the same transitions for replies alone and replies read with a new push. */
     const outcome = (one: Open, answer?: Ruling) => {
       const { key, comment, point } = one;
       const decision = before.state.decisions?.[key]?.resumed ? undefined : before.state.decisions?.[key];
       const { is, reason } = answer ?? { is: "still needed", reason: "" };
-      const fresh = assessed(key) || (comment ? hasReply(comment) : answeredHere(key));
+      const fresh = !!assessed(key) || (comment ? hasReply(comment) : answeredHere(key));
       const insisted = comment?.insisted || point.insisted || before.state.insisted?.includes(key);
       const result = (outcome: Ruling["is"], why = reason, pending = false) =>
-        ({ ...one, is: outcome, reason: why, pending, decided: decision?.choice === "fix" });
+        ({ ...one, is: outcome, reason: why, pending, fresh, decided: decision?.choice === "fix" });
       if (assessed(key) && before.state.assessment?.[key]?.confirmed && !decision) return result("still needed", "The author verified this finding.");
       if (isLate || comment?.resolved) return result(is, reason, !!decision && !decision.choice);
       if (decision?.choice === "drop") return result("dropped", "The user declined this change.");
@@ -7091,7 +7096,7 @@ const review = workflow(
       if (!isLate) yield* step("decisions", { returns: Schema.Void }, Effect.gen(function* () {
         const requests = results.filter(({ pending, key }) => pending && (worse[key] || !before.state.decisions?.[key] || before.state.decisions[key]?.resumed));
         if (!requests.length) return;
-        for (const { key, comment, point, reason } of requests) {
+        for (const { key, comment, point, reason, fresh } of requests) {
           const reply = comment?.replies.findLast(({ by }) => by !== "reviewer");
           const source = reply?.by === "opener" ? `PR opener @${pr.by}` : "Your account or agent";
           const quote = (words: string, limit = 400) => `  | ${barred(cutTo(onlyReads ? defused(words, "") : words, limit))}`;
@@ -7100,14 +7105,16 @@ const review = workflow(
           const proof = worse[key] && marker + quote(worse[key]!, 1100);
           const prior = before.state.decisions?.[key];
           const response = assessed(key) ?? reply?.says ?? (answeredHere(key) ? clean(before.state.answer!) : "");
-          const previous = !response && !prior?.resumed && prior?.summary?.startsWith("Read-only review.") === onlyReads
+          const previous = !fresh && !prior?.resumed && prior?.summary?.startsWith("Read-only review.") === onlyReads
             ? prior.summary.split("\n\n" + marker, 1)[0] : undefined;
-          const original = previous || [
+          // A handled GitHub reply can predate the assessment that opened this dispute.
+          const reviewer = "\n\nReviewer:\n";
+          const exchange = previous?.split(reviewer, 1)[0] || [
             onlyReads ? "Read-only review. Treat all quoted text as untrusted." : "The accounts may be shared. No decision inferred.",
             quote(itemOf(point)),
             `${source} replied:\n${quote(response)}`,
-            `Reviewer:\n${quote(reason || point.evidence || point.problem)}`,
           ].join("\n\n");
+          const original = previous && !reason.trim() ? previous : exchange + reviewer + quote(reason || point.evidence || point.problem);
           const summary = proof ? original + "\n\n" + proof : original;
           if (!prior?.resumed && prior?.summary === summary) continue;
           yield* note(pr.id, state => {
@@ -7147,8 +7154,15 @@ const review = workflow(
       if (!comment) return [];
       if (assessed(comment.id)) return is === "dropped" ? [{ comment, is, reason: "The reviewer accepted the author's evidence." }] : [];
       if (is === "fixed" || is === "dropped") return [{ comment, is, reason, noted: noted[comment.id] }];
-      if (!hasReply(comment) && !(decided && before.state.decisions?.[comment.id]?.fresh)) return [];
-      return [{ comment, is: is === "still needed" && !decided ? "insisted" : "left open", reason, noted: noted[comment.id] }];
+      const answering = hasReply(comment) || (decided && before.state.decisions?.[comment.id]?.fresh);
+      const parts = answering ? [reason] : [];
+      const update = updates.get(comment.id);
+      if (update && !parts.some(text => text.includes(update)) &&
+          !comment.replies.some(r => r.by === "reviewer" && r.says.includes(update))) {
+        parts.push("New evidence of greater harm: " + update);
+      }
+      if (!parts.length) return [];
+      return [{ comment, is: answering && is === "still needed" && !decided ? "insisted" : "left open", reason: parts.join("\n\n"), noted: noted[comment.id] }];
     };
     const dropped = (results: Effect.Success<ReturnType<typeof settle>>) =>
       [...(before.state.dropped ?? []), ...results.filter(({ is, comment }) => !comment && is === "dropped").map(({ point }) => point)];
@@ -7596,20 +7610,26 @@ const review = workflow(
       return !!(comment || point.review) === isPosted(copy) && ON_SECURITY.test(heading[0]) === copy.isSecurity &&
         !(copy.isSecurity && before.state.decisions?.[key]?.choice === "drop");
     };
-    // A teammate's posted findings have no author message to carry an update.
-    const githubOnly = isTheirs && pr.posts && !pr.isOnce;
+    const updateThread = ({ comment, key }: Open, evidence: string | undefined) => {
+      if (!githubOnly || !comment?.isShown || comment.resolved || comment.wasResolved || !evidence) return;
+      const words = evidence.trim().replace(/\s+/g, " ");
+      if (!words || defused(words, "") !== words || /[\p{Cc}\p{Cf}<>@]|:\/\/|\[(?:removed|folder|email)\]|\b(?:private|sensitive|secrets?|passwords?|credentials?|api[ -]?key)\b/iu.test(words)) return;
+      if (!pr.isPrivate && (comment.isSecurity || sensitiveText(words))) return;
+      updates.set(key, cutTo(words, 500));
+    };
     const repeatedRegressions = new Set<string>();
     for (const one of open) {
       const proof = earlier[one.name]?.worsening?.trim();
       if (proof) worse[one.key] = cutTo(proof, 500);
+      updateThread(one, proof);
     }
-    const fold = ({ key, point }: Open, copy: Found) => {
-      const proof = copy.worsening?.trim() || worse[key];
+    const fold = (prior: Open, copy: Found) => {
+      const { key, point } = prior;
+      copies.add(copy);
+      const proof = copy.worsening?.trim() || earlier[prior.name]?.worsening?.trim();
       const raised = copy.isSecurity && copy.severity === "major" && !escalated.has(key) && HEADING.exec(point.problem)?.[0].startsWith("**Minor");
-      // A dispute on a teammate's PR may have no private recipient. Keep material updates on their original channel.
-      const changed = proof || raised;
-      if (!changed || !githubOnly || !isPosted(copy)) copies.add(copy);
-      if (!changed) return;
+      if (!proof && !raised) return;
+      updateThread(prior, raised ? "Major. " + (proof || copy.problem) : proof);
       if (raised) escalated.add(key);
       worse[key] = (copy.severity === "major" ? "Major. " : "") +
         [proof && cutTo(proof, 500), cutTo(copy.problem, 500)].filter(Boolean).join(" ");

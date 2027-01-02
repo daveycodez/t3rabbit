@@ -4635,17 +4635,57 @@ const scenarios: any[] = [
     yield* pushes(w, wf);
     return eq("comment, check and message", three(w), Array(3).fill(isPrivate ? "nothing left to fix" : "no open comments"));
   }))),
+  test("one comment: refresh uses the latest answer across GitHub and T3", {}, () => ({
+    review: [rev2([A]), ...["First impact","Second impact"].map(worsening =>
+      rev2([], {earlier:{E1:{is:"still needed", reason:"Checked " + worsening, worsening}}}))],
+    tell: [() => { reply(0,"Old GitHub answer"); return {reply:""}; },
+      {output:{answers:{F1:{status:"no commit needed",reason:"Newer T3 answer"}}}}],
+    replies: {output:{rulings:{E1:{is:"still needed",reason:"Still happens"}}}},
+    assessment: {output:{rulings:{E1:{is:"decision",reason:"Confirm scope"}}}},
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* pushes(w,wf); yield* go(w,wf,5);
+    push(); yield* go(w,wf);
+    reply(0,"Latest GitHub answer"); push(); yield* go(w,wf);
+    const [first="",next="",last=""] = notices(w).map(t=>t.prompt);
+    return [...has("dispute",first,"Newer T3 answer"), ...has("retained",next,"Newer T3 answer"),
+      ...has("new rationale",next,"Checked First impact"), ...has("latest",last,"Latest GitHub answer"),
+      ...has("reviewer",last,"Checked Second impact"), ...eq("private",hub().includes("Newer T3 answer"),false)];
+  })),
+  ...[false,true].flatMap(readOnly => ["ruling","dispute","repeat","both","withheld"].map(mode => {
+    const worsening = "Deleting a row also removes its saved draft.";
+    const repeat = mode === "repeat" || mode === "both" ? [{...A,repeats:"E1",worsening}] : [];
+    const evidence = mode === "repeat" ? "" : mode === "withheld" ? "Private notes: " + worsening : worsening;
+    const review = [rev2([A]), ...[true,false].map(first => rev2(repeat,{earlier:{E1:{
+      is:first && mode==="dispute" ? "decision" : "still needed",reason:"Checked the reply",worsening:evidence}}}))];
+    const setup = readOnly ? {...STRANGER,reads:{codex:review.map(r=>r.output)}} : THEIRS;
+    return test("one comment: teammate evidence "+mode+(readOnly?" read-only":" full"),
+      {...setup,pr:{...setup.pr,private:mode==="dispute"}}, () => ({review}),
+      Effect.fn(function* (w:any,wf:any) {
+        const run = readOnly ? settled : theirPush;
+        yield* on(w,wf); yield* run(w,wf);
+        if (mode==="dispute") reply(0,"The user wanted this",{by:"octocat"});
+        yield* run(w,wf,9);
+        const replies = comments()[0].replies;
+        yield* run(w,wf,18);
+        if (mode==="withheld") return [...eq("no public update",comments()[0].replies,[]),...eq("private",hub().includes(worsening),false)];
+        return [...eq("one finding",comments().length,1), ...has("prompt update",replies.at(-1)??"",worsening),
+          ...eq("once",comments()[0].replies.join(" ").split(worsening).length,2),
+          ...eq("one reviewer reply",comments()[0].replies.length,mode==="dispute"?2:1),
+          ...eq("answer only with reply",replies.join(" ").includes("Checked the reply"),mode==="dispute")];
+      }),readOnly?READS:TEAM);
+  })),
   test("one comment: a teammate sees a disputed security escalation once, not rewordings", THEIRS, () => ({
     review: [rev2([{...A,isSecurity:true}]),
       rev2([{...A,isSecurity:true,repeats:"E1",problem:"Same harm"}], E1("still needed")),
       rev2([{...B,isSecurity:true,repeats:"E1"}], E1("decision")),
-      rev2([{...B,isSecurity:true,repeats:"E1",problem:"Still major"}], {earlier:{...E1("still needed").earlier,E2:{is:"still needed",reason:"Open"}}})],
+      rev2([{...B,isSecurity:true,repeats:"E1",problem:"Still major"}], E1("still needed"))],
   }), Effect.fn(function* (w: any, wf: any) {
     yield* on(w,wf); yield* theirPush(w,wf); yield* theirPush(w,wf,3);
     const before = comments().length;
     reply(0,"The user wants to keep this",{by:"octocat"}); yield* theirPush(w,wf,6);
-    const during = comments().length; yield* theirPush(w,wf,9);
-    return [...eq("visible findings",[before,during,comments().length],[1,2,2]),...has("escalation",comments()[1]?.says??"","Bad word"),
+    const during = comments()[0].replies; yield* theirPush(w,wf,9);
+    return [...eq("one finding",[before,comments().length],[1,1]),...has("escalation",during.at(-1)??"","Major. Bad word"),
+      ...eq("unchanged",comments()[0].replies,during),
       ...eq("all pushes reviewed",said(w,"review").length,4)];
   }), TEAM),
   test("one comment: a repeat cannot bypass a decision on the same push", {}, () => ({
