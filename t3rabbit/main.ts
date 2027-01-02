@@ -4144,6 +4144,13 @@ const CODEX_DOES = ["agent_message", "reasoning", "command_execution", "todo_lis
 const CODEX_TOOLS = ["exec", "wait", "exec_command", "write_stdin", "shell", "shell_command", "update_plan"];
 /** The kinds of lines that it writes. */
 const CODEX_SAYS = ["thread.started", "turn.started", "turn.completed", "turn.failed", "item.started", "item.updated", "item.completed", "error"];
+// Codex exec gives no failure code. Match the service diagnostic itself, never a keyword inside a custom denial.
+const CODEX_SERVICE_FAILURES = [
+  /^(?:unexpected status|exceeded retry limit, last status|HTTP|status):? (?:401|429|50[0234])\b/i,
+  /^(?:stream disconnected before completion: )?(?:stream closed before response\.completed|error sending request)(?:$| for url\b)/i,
+  /^(?:we['’]re currently experiencing high demand|selected model is at capacity|your workspace is out of credits|you hit your spend cap|you['’]ve hit your usage limit|you exceeded your (?:current )?quota)\b/i,
+  /^(?:insufficient_quota|quota exceeded|(?:rate|usage) limit(?: exceeded| reached)?|(?:server )?overloaded|(?:503 )?service unavailable|connection (?:refused|reset|timed out)|not signed in|EACCES)(?:[.:]|$)/i,
+];
 /** The folders of macOS that a command needs to run at all, and that have nothing of a person in them. */
 const OF_MACOS = ["System", "usr", "bin", "sbin", "dev"];
 const askCodex = Effect.fn(function* ({ command, home = join(HOME, ".codex") }: Tool, { model, options }: Model, folder: string, own: string, brief: string, shape: object, minutes: number) {
@@ -4241,7 +4248,10 @@ const askCodex = Effect.fn(function* ({ command, home = join(HOME, ".codex") }: 
       // Another version, or what this computer has set up for all its users, can give it more than was taken away above.
       const isFine = !type?.startsWith("item.") || CODEX_DOES.includes(item?.type) || (item?.type === "tool_call" && CODEX_TOOLS.includes(item.tool));
       if (!CODEX_SAYS.includes(type) || !isFine) throw new Error(`it did more than it should: ${item?.tool ?? item?.type ?? type}`);
-      if (type === "turn.failed") throw new Error(`${type}: ${error?.message ?? ""}`);
+      if (type === "turn.failed") {
+        const message = error?.message ?? "";
+        throw new Error(CODEX_SERVICE_FAILURES.some(pattern => pattern.test(message)) ? message : `${type}: ${message}`);
+      }
       if (type === "turn.completed") isDone = true;
     },
   );
@@ -5069,9 +5079,7 @@ const SECURITY_TIMEOUT = "20 minutes";
 // T3 appends detail when the stop wasn't confirmed. Those turns may still be running.
 const STOPPED_ON_TIMEOUT = "the agent's turn was stopped: it was not done after 20m";
 // Text-only failures. A provider's EACCES or HTTP 403 is not a denied tool request.
-const SECURITY_REFUSAL = /\b(?:(?:model|user|provider) refused|safeguards flagged this message|flagged for possible (?:cybersecurity|biological) risk|(?:safety|content|cyber|bio|misalignment)[ _]policy(?:_violation)?|inference[ _]hook[ _](?:blocked|denied)|policy (?:blocked|denied|violation)|approval (?:denied|rejected|required)|permission request (?:denied|rejected))\b|^(?:the agent's turn was cut short: |the agent could not be started: |claude: |codex: )?(?:(?:turn\.)?failed: )?permission denied\b/i;
-// Codex exec gives no code for a failed turn. An opaque message can be a customized refusal.
-const CODEX_SERVICE_FAILURE = /\b(?:overloaded|at capacity|(?:rate|usage) limit|quota|service unavailable|connection (?:refused|reset|timed out)|not signed in|EACCES|403 access denied|(?:HTTP|status) (?:40[13]|429|50[0234]))\b/i;
+const SECURITY_REFUSAL = /\b(?:(?:model|user|provider) refused|safeguards flagged this message|blocked by (?:our )?safety systems|flagged for possible (?:cybersecurity|biological) risk|(?:safety|content|cyber|bio|misalignment)[ _]policy(?:_violation)?|inference[ _]hook[ _](?:blocked|denied)|policy (?:blocked|denied|violation)|approval (?:denied|rejected|required)|permission request (?:denied|rejected))\b|^(?:the agent's turn was cut short: |the agent could not be started: |claude: |codex: )?(?:(?:turn\.)?failed: )?permission denied\b/i;
 const RECOVER_SECURITY = "Recovery attempt. Use only the existing diff and repository files through read-only file tools. Do not run shell commands, tests, project code or probes. Do not ask for permissions. Report material verification gaps in checks.";
 const LATER = "The security review can't run just now. It is tried again.";
 /** What the check says if one that every push has to get never came, as when the user stopped it. */
@@ -6244,7 +6252,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 25,
+    version: 26,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -6429,8 +6437,7 @@ const review = workflow(
             : step.try(its, { returns }, work);
           if (read.outcome === "failed") {
             const { reason } = read;
-            const opaque = reason.includes("turn.failed:") && !CODEX_SERVICE_FAILURE.test(reason);
-            if (security && (opaque || reason.includes("it was not done after") || SECURITY_REFUSAL.test(reason))) return { is: "incomplete" as const };
+            if (security && (reason.includes("turn.failed:") || reason.includes("it was not done after") || SECURITY_REFUSAL.test(reason))) return { is: "incomplete" as const };
             return yield* fails(reason);
           }
           if (security && read.value === null) return { is: "incomplete" as const };

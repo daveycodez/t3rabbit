@@ -1421,12 +1421,19 @@ const recoveries = [
       const sha = yield* pushes(w, wf);
       return [...eq("replacement", said2(w, "security 2").length, 1), ...eq("coverage", stored("t3rabbit/pr/")[0].secured?.sha, sha)];
     }))),
-  ...["Your workspace inference hook blocked this request.", "Custom decision", "Selected model is at capacity."].map(fails =>
+  ...([
+    ["Your workspace inference hook blocked this request.", false],
+    ["Custom decision", false],
+    ["unexpected status 403 Forbidden: Blocked by corporate DLP", false],
+    ["Blocked by workspace guardrail: matched quota rule", false],
+    ["Selected model is at capacity.", true],
+    ["exceeded retry limit, last status: 429 Too Many Requests", true],
+    ["We’re currently experiencing high demand, which may cause temporary errors.", true],
+  ] as const).map(([fails, retry]) =>
     test("recovery: read-only Codex failure " + fails, { ...STRANGER, reads: {
       claude: [{ points: [], needsSecurityReview: true }, { points: [] }], codex: { fails },
     } }, () => ({}), Effect.fn(function* (w: any, wf: any) {
       yield* on(w, wf); yield* settled(w, wf);
-      const retry = fails === "Selected model is at capacity.";
       return [...eq("CLI", tools2().map(t => t.name), retry ? ["claude", "codex", "claude"] : ["claude", "codex"]),
         ...eq("coverage", !!stored("t3rabbit/pr/")[0].secured, retry), ...eq("private", details().includes("Security review incomplete"), !retry)];
     }), both(READS, listed('"opus"'), secures('"astra","opus"')))),
