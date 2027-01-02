@@ -1035,6 +1035,8 @@ const scope111 = [
       const db = new DatabaseSync(process.env.STEPS_DB!);
       const turn = {thread_id:t.thread, run_id:t.key, status:"completed"};
       put(db,"orchestration_v2_projection_runs",turn);
+      put(db,"orchestration_v2_projection_turn_items",{thread_id:t.thread,run_id:t.key,status:"completed",type:"checkpoint",payload_json:'{"files":[]}'});
+      put(db,"orchestration_v2_projection_turn_items",{thread_id:t.thread,run_id:t.key,status:"completed",type:"dynamic_tool",payload_json:'{"toolName":"ToolSearch"}'});
       for(const type of mutated ? ["dynamic_tool","command_execution"] : ["dynamic_tool"])
         put(db,"orchestration_v2_projection_turn_items",{thread_id:t.thread,run_id:t.key,status:"completed",type,
           payload_json:JSON.stringify({toolName:"t3-code.pull_request_read"})});
@@ -1945,6 +1947,15 @@ const pauseCases = [
         ...eq("no repost or work",[posted().length,comments().length,said(w).length,said(w,"remind").length],[kind==="withheld"?0:1,0,1,0])];
     }))),
 
+  test("pause: quoted security heading cannot move a private finding to a public review", {pr:{private:false}}, () => ({
+    review:[rev2([{...A,where:"src/gone.ts:4",problem:"Example\n**Major · Security: quoted**"}]),rev2([{...B,isSecurity:true}])],
+    tell:{reply:"F1 held: Scope"}, kept:{output:{earlier:{E1:{is:"duplicate N1",reason:"Similar"}}}},
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); push(); yield* go(w,wf);
+    const message=said(w)[1] ?? "";
+    return [...has("private instructions",message,FIX_HERE),...eq("private section",message.indexOf("Bad word")>message.indexOf(FIX_HERE),true),
+      ...eq("not on GitHub",hub().includes("Bad word"),false)];
+  })),
   test("pause: a renamed private duplicate keeps its hold while an independent finding proceeds", {pr:{private:false}}, () => ({
     review:[rev2([{...A,isSecurity:true}]),rev2([{...B,isSecurity:true},{...A,isSecurity:true,where:"a.txt:3",problem:"Moved cause"}])],
     tell:[{reply:"F1 held: Scope decision"},{reply:"F1 unpushed: Checking"}],
@@ -4612,9 +4623,12 @@ const scenarios: any[] = [
     yield* pushes(w, wf);
     return eq("comment, check and message", three(w), Array(3).fill(isPrivate ? "nothing left to fix" : "no open comments"));
   }))),
-  test("one comment: the comment, check and message count a new finding and a pending decision", {}, () => ({ review: [rev2([A]), rev2([B], E1("still needed"))], ...REFUSES() }), Effect.fn(function* (w: any, wf: any) {
+  test("one comment: the comment, check and message count a new finding and a pending decision", {}, () => ({
+    review: [rev2([A]), rev2([B, {...A, repeats:"E1", worsening:"New impact evidence"}], E1("still needed"))], ...REFUSES(),
+  }), Effect.fn(function* (w: any, wf: any) {
     yield* pushes(w, wf); yield* go(w, wf, 5); push(); yield* go(w, wf);
     return [...eq("comment, check and message", three(w), Array(3).fill("2 findings, 1 disputed")),
+      ...has("updated dispute", notices(w).at(-1)?.prompt ?? "", "New impact evidence"), ...eq("private",hub().includes("New impact evidence"),false),
       ...has("decision", talk()[0]!, "- **Disputed:** [T]("), ...has("still open", talk()[0]!, "- **Open:** [T]("), ...has("told", said(w).at(-1)!, `${LEAVE}[T](`)];
   })),
   ...(["pending", "Make the change", "Drop it"] as const).map((choice) => test(`one comment: GitHub resolution cannot decide a dispute: ${choice}`, {}, () => ({
