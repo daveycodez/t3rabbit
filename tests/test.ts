@@ -4635,6 +4635,19 @@ const scenarios: any[] = [
     yield* pushes(w, wf);
     return eq("comment, check and message", three(w), Array(3).fill(isPrivate ? "nothing left to fix" : "no open comments"));
   }))),
+  test("one comment: a teammate sees a disputed security escalation once, not rewordings", THEIRS, () => ({
+    review: [rev2([{...A,isSecurity:true}]),
+      rev2([{...A,isSecurity:true,repeats:"E1",problem:"Same harm"}], E1("still needed")),
+      rev2([{...B,isSecurity:true,repeats:"E1"}], E1("decision")),
+      rev2([{...B,isSecurity:true,repeats:"E1",problem:"Still major"}], {earlier:{...E1("still needed").earlier,E2:{is:"still needed",reason:"Open"}}})],
+  }), Effect.fn(function* (w: any, wf: any) {
+    yield* on(w,wf); yield* theirPush(w,wf); yield* theirPush(w,wf,3);
+    const before = comments().length;
+    reply(0,"The user wants to keep this",{by:"octocat"}); yield* theirPush(w,wf,6);
+    const during = comments().length; yield* theirPush(w,wf,9);
+    return [...eq("visible findings",[before,during,comments().length],[1,2,2]),...has("escalation",comments()[1]?.says??"","Bad word"),
+      ...eq("all pushes reviewed",said(w,"review").length,4)];
+  }), TEAM),
   test("one comment: a repeat cannot bypass a decision on the same push", {}, () => ({
     review:[rev2([A]),rev2([{...A,repeats:"E1"}],E1("decision","Confirm scope"))],tell:{reply:""},
   }),Effect.fn(function* (w:any,wf:any) {
@@ -4642,11 +4655,13 @@ const scenarios: any[] = [
     return eq("one disputed cause, no second request",[comments().length, notices(w).length, fixers(w).length],[1,1,1]);
   })),
   test("one comment: the comment, check and message count a new finding and a pending decision", {}, () => ({
-    review: [rev2([A]), rev2([B, {...A, repeats:"E1", worsening:"New impact evidence"}], E1("still needed"))], ...REFUSES(),
+    review: [rev2([A]), rev2([B, {...A, repeats:"E1", worsening:"New impact evidence"}], E1("still needed","Updated reason"))], ...REFUSES(),
   }), Effect.fn(function* (w: any, wf: any) {
-    yield* pushes(w, wf); yield* go(w, wf, 5); push(); yield* go(w, wf);
+    yield* pushes(w, wf); yield* go(w, wf, 5); reply(0,"Updated answer"); push(); yield* go(w, wf);
+    const summary = notices(w).at(-1)?.prompt ?? "";
     return [...eq("comment, check and message", three(w), Array(3).fill("2 findings, 1 disputed")),
-      ...has("updated dispute", notices(w).at(-1)?.prompt ?? "", "New impact evidence"), ...eq("private",hub().includes("New impact evidence"),false),
+      ...has("updated dispute",summary,"New impact evidence"), ...eq("private",hub().includes("New impact evidence"),false),
+      ...has("author",summary,"Updated answer"), ...has("reviewer",summary,"Updated reason"),
       ...has("decision", talk()[0]!, "- **Disputed:** [T]("), ...has("still open", talk()[0]!, "- **Open:** [T]("), ...has("told", said(w).at(-1)!, `${LEAVE}[T](`)];
   })),
   ...(["pending", "Make the change", "Drop it"] as const).map((choice) => test(`one comment: GitHub resolution cannot decide a dispute: ${choice}`, {}, () => ({

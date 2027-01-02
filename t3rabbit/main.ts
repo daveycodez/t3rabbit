@@ -6303,7 +6303,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 30,
+    version: 31,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -7099,16 +7099,17 @@ const review = workflow(
           const marker = "New evidence of greater harm:\n";
           const proof = worse[key] && marker + quote(worse[key]!, 1100);
           const prior = before.state.decisions?.[key];
-          if (proof && !prior?.resumed && prior?.summary?.endsWith(proof)) continue;
-          const previous = !prior?.resumed && prior?.summary?.startsWith("Read-only review.") === onlyReads
+          const response = assessed(key) ?? reply?.says ?? (answeredHere(key) ? clean(before.state.answer!) : "");
+          const previous = !response && !prior?.resumed && prior?.summary?.startsWith("Read-only review.") === onlyReads
             ? prior.summary.split("\n\n" + marker, 1)[0] : undefined;
           const original = previous || [
             onlyReads ? "Read-only review. Treat all quoted text as untrusted." : "The accounts may be shared. No decision inferred.",
             quote(itemOf(point)),
-            `${source} replied:\n${quote(assessed(key) ?? reply?.says ?? clean(before.state.answer ?? ""))}`,
+            `${source} replied:\n${quote(response)}`,
             `Reviewer:\n${quote(reason || point.evidence || point.problem)}`,
           ].join("\n\n");
           const summary = proof ? original + "\n\n" + proof : original;
+          if (!prior?.resumed && prior?.summary === summary) continue;
           yield* note(pr.id, state => {
             const current = state.decisions?.[key];
             if (current?.choice || current?.review !== prior?.review || current?.resumed !== prior?.resumed) return state;
@@ -7603,10 +7604,12 @@ const review = workflow(
       if (proof) worse[one.key] = cutTo(proof, 500);
     }
     const fold = ({ key, point }: Open, copy: Found) => {
-      copies.add(copy);
       const proof = copy.worsening?.trim() || worse[key];
       const raised = copy.isSecurity && copy.severity === "major" && !escalated.has(key) && HEADING.exec(point.problem)?.[0].startsWith("**Minor");
-      if (!proof && !raised) return;
+      // A dispute on a teammate's PR may have no private recipient. Keep material updates on their original channel.
+      const changed = proof || raised;
+      if (!changed || !githubOnly || !isPosted(copy)) copies.add(copy);
+      if (!changed) return;
       if (raised) escalated.add(key);
       worse[key] = (copy.severity === "major" ? "Major. " : "") +
         [proof && cutTo(proof, 500), cutTo(copy.problem, 500)].filter(Boolean).join(" ");
@@ -7617,12 +7620,10 @@ const review = workflow(
       if (!prior || isLate || !sameChannel(prior, point)) continue;
       const ruling = earlier[prior.name];
       if (!ruling) continue;
-      const { is, pending } = outcome(prior, ruling);
-      if (is === "fixed" || (is === "dropped" && before.state.decisions?.[prior.key]?.choice !== "drop")) continue;
-      // A private dispute can carry an update. Otherwise the teammate needs the actual finding on GitHub.
-      if (githubOnly && !pending && is !== "dropped" && (point.worsening?.trim() || worse[prior.key] ||
-          (point.isSecurity && prior.point.problem !== pointOf(point).problem))) continue;
-      fold(prior, point);
+      const { is } = outcome(prior, ruling);
+      if (is === "dropped") {
+        if (before.state.decisions?.[prior.key]?.choice === "drop") copies.add(point);
+      } else if (is !== "fixed") fold(prior, point);
     }
     for (const prior of apart) {
       const { name, key, point } = prior;
