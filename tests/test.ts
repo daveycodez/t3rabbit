@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
 import * as Workflow from "effect/workflow/Workflow";
 import * as WorkflowEngine from "effect/workflow/WorkflowEngine";
@@ -3001,11 +3002,27 @@ const scenarios: any[] = [
     yield* pushes(w, wf); return [...eq("models", models(w).sort(), ["review 2: claude-opus-5-6", "review: gpt-6.3-astra", "security: gemini-4-neon"]), ...eq("at the same time", read().crowded, undefined), ...eq("comments", comments().length, 2)];
   }), both(listed('"astra", "opus"', 2), setting("reviewsAtOnce", '1'))),
   (() => {
-    let agent: any; const HOLDS = (does: any) => () => ({ ...does, held: () => read().hold === true });
+    const held = new Set<string>();
+    let agent: any;
+    const HOLDS = (does: any) => (t: any) => { held.add(stepOf(t)); return { ...does, held: () => read().hold === true }; };
     return { name: "T3 Code restarts while two reviewers and a security review are at it: each is only done once", change: listed('"astra", "opus", "sonnet"', 2), agent: (t: any) => (agent ??= by({ asked: { output: { needsSecurityReview: true, securityReason: "auth" } }, review: LIMIT, "review 2": HOLDS(rev2([A])), "review 3": HOLDS(rev2([C])), security: HOLDS({ output: { points: [B] } }), tell: FIXES }))(t), check: Effect.fn(function* (w: any) {
-      agent = undefined; reset({ hold: true, pr: { private: true }, threads: [thread({ model: "gpt-6.2-sol" })] }); yield* w.server(Effect.fn(function* (wf: any) { yield* on(w, wf); push(); yield* tick2(w, wf); yield* until(() => w.turns.length === 4); return []; })); const before = models(w).length;
+      agent = undefined; held.clear(); reset({ hold: true, pr: { private: true }, threads: [thread({ model: "gpt-6.2-sol" })] });
+      const before = yield* w.server(Effect.fn(function* (wf: any) {
+        yield* on(w, wf); push(); yield* tick2(w, wf);
+        // T3 Code can suspend the run between steps of one reviewer while another waits. A turn ending
+        // would wake it, but we hold those results across both restarts. Wake only a suspended review.
+        // During setup, avoid yielding at the same instruction on every replay. Both restarts run as usual.
+        for (const end = performance.now() + 40_000; held.size < 3 && performance.now() < end; ) {
+          const [asleep] = held.size === 0 ? [] : sql(`SELECT r.run_id AS id FROM workflow_runs r
+            JOIN cluster_messages m ON m.entity_id = r.run_id AND m.entity_type = 'Workflow/' || r.engine_tag
+            WHERE r.workflow = 't3rabbit' AND r.ended_at IS NULL AND r.status IN ('running', 'waiting') AND m.tag = 'run' AND m.processed = 1`);
+          if (asleep) yield* wf.resume(asleep.id);
+          yield* Effect.sleep(20);
+        }
+        return [models(w).length, [...held].sort()];
+      })).pipe(Effect.provideService(Scheduler.PreventSchedulerYield, true));
       yield* w.server(Effect.fn(function* (wf: any) { yield* tick2(w, wf); return []; }));
-      return yield* w.server(Effect.fn(function* (wf: any) { edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf); return [...eq("before", before, 4), ...eq("models", models(w).sort(), ["review 2: claude-opus-5-6", "review 3: claude-sonnet-5-6", "review: gpt-6.3-astra", "security: gemini-4-neon"]), ...eq("reviews", posted().length, 1), ...eq("comments", comments().length, 3), ...eq("turns kept", stored("t3rabbit/turns/"), [])]; }));
+      return yield* w.server(Effect.fn(function* (wf: any) { edit((s) => { s.hold = false; }); yield* until(over); yield* go(w, wf); return [...eq("before", before, [4, ["review 2", "review 3", "security"]]), ...eq("models", models(w).sort(), ["review 2: claude-opus-5-6", "review 3: claude-sonnet-5-6", "review: gpt-6.3-astra", "security: gemini-4-neon"]), ...eq("reviews", posted().length, 1), ...eq("comments", comments().length, 3), ...eq("turns kept", stored("t3rabbit/turns/"), [])]; }));
     }) };
   })(),
 
