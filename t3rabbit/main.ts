@@ -411,6 +411,8 @@ const State = Schema.Struct({
   reviewRun: Schema.optional(Schema.String),
   cleanSha: Schema.optional(Schema.String),
   openKeys: Schema.optional(Schema.Array(Schema.String)),
+  // A repeat keeps its original heading and key even after the severity increases.
+  escalated: Schema.optional(Schema.Array(Schema.String)),
   pause: Schema.optional(Schema.Struct({ receipt: Schema.String, signature: Schema.String, pending: Schema.optional(Schema.Boolean) })),
 
   /** Its address when it was last seen, or when someone asked for a review. */
@@ -520,7 +522,7 @@ const renew = (state: State): State => ({
   shown: state.status === undefined ? state.shown : { id: state.status.id, posting: state.status.posting, sha: state.status.check === undefined ? undefined : state.status.sha },
   hold: state.hold && { ...state.hold, sources: {} },
   pause: state.hold ? unreported : undefined, pauseStart: undefined, intent: undefined,
-  examples: undefined, checkNotes: undefined, authorEvidence: undefined,
+  examples: undefined, checkNotes: undefined, authorEvidence: undefined, escalated: undefined,
   ...{ stamp: undefined, ended: undefined, status: undefined, next: undefined, owed: undefined, reviewed: undefined, secured: undefined, kept: undefined, dropped: undefined, decisions: undefined, answer: undefined, unread: undefined, closed: undefined },
 });
 /** Whether the check of a commit still says that a review comes or goes on. */
@@ -6301,7 +6303,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 29,
+    version: 30,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -6782,6 +6784,7 @@ const review = workflow(
         return { comments: pr.posts ? yield* commentsOn(pr) : [], state: { ...state, history }, rules };
       }),
     );
+    const escalated = new Set(before.state.escalated);
     const priorChecks = before.state.checkNotes;
     const checksHere = !onlyReads && !before.state.strangers && !pr.by && !pr.isOnce && priorChecks?.sha === pr.sha && sameOwner(priorChecks.author, pr.author) ? priorChecks : undefined;
     const assessed = (key: string) => pr.of === "replies" && !before.comments.some(c => c.id === key && hasReply(c))
@@ -6943,7 +6946,7 @@ const review = workflow(
             const hold = !old || clean || (!whole && !keys.length && !incomplete) ? undefined :
               { ...old, keys, whole, ...(pr.of === "replies" ? {} : { batch: run.id, sha: pr.sha, batches: {} }) };
             const answered = s.history?.answered ?? history.answered;
-            const next = { ...s, hold, reviewRun: run.id, openKeys,
+            const next = { ...s, hold, reviewRun: run.id, openKeys, escalated: openKeys.filter(key => escalated.has(key)),
               cleanSha: clean && gets && automatic() ? pr.sha : undefined,
               history: clean ? { first: "", base: "", heads: [], answered: [] } :
                 { ...history, answered, chargedBy: s.history?.chargedBy, superseded: s.history?.superseded, heads: [...new Set([...history.heads, pr.sha])] },
@@ -7058,32 +7061,33 @@ const review = workflow(
 
     const worse: Record<string, string> = {};
     /** Use the same transitions for replies alone and replies read with a new push. */
+    const outcome = (one: Open, answer?: Ruling) => {
+      const { key, comment, point } = one;
+      const decision = before.state.decisions?.[key]?.resumed ? undefined : before.state.decisions?.[key];
+      const { is, reason } = answer ?? { is: "still needed", reason: "" };
+      const fresh = assessed(key) || (comment ? hasReply(comment) : answeredHere(key));
+      const insisted = comment?.insisted || point.insisted || before.state.insisted?.includes(key);
+      const result = (outcome: Ruling["is"], why = reason, pending = false) =>
+        ({ ...one, is: outcome, reason: why, pending, decided: decision?.choice === "fix" });
+      if (assessed(key) && before.state.assessment?.[key]?.confirmed && !decision) return result("still needed", "The author verified this finding.");
+      if (isLate || comment?.resolved) return result(is, reason, !!decision && !decision.choice);
+      if (decision?.choice === "drop") return result("dropped", "The user declined this change.");
+      if (is === "fixed") return result(is);
+      if (decision?.choice === "fix") {
+        if (!decision.fresh && pr.of === "replies") return result("left open", reason);
+        return result("still needed", "The user confirmed this change in T3.");
+      }
+      if (is === "dropped" && !decision) return result(is);
+      if (!fresh && before.state.hold?.keys?.includes(key) && !decision && is === "still needed") return result("left open", reason);
+      // A question, acknowledgment or new evidence alone consumes neither disagreement.
+      const dispute = fresh && (is === "decision" || (is === "still needed" && !!insisted));
+      if (decision || dispute) return result("left open", reason, true);
+      if (is !== "still needed") return result(is);
+      if (!fresh || !reason.trim()) return result(fresh ? "left open" : is);
+      return { ...result(is), point: { ...point, insisted: true, evidence: reason } };
+    };
     const settle = Effect.fn(function* (answers: Record<string, Ruling>) {
-      const results = open.map((one) => {
-        const { key, comment, point } = one;
-        const decision = before.state.decisions?.[key]?.resumed ? undefined : before.state.decisions?.[key];
-        const { is, reason } = answers[one.name] ?? { is: "still needed", reason: "" };
-        const fresh = assessed(key) || (comment ? hasReply(comment) : answeredHere(key));
-        const insisted = comment?.insisted || point.insisted || before.state.insisted?.includes(key);
-        const result = (outcome: Ruling["is"], why = reason, pending = false) =>
-          ({ ...one, is: outcome, reason: why, pending, decided: decision?.choice === "fix" });
-        if (assessed(key) && before.state.assessment?.[key]?.confirmed && !decision) return result("still needed", "The author verified this finding.");
-        if (isLate || comment?.resolved) return result(is, reason, !!decision && !decision.choice);
-        if (decision?.choice === "drop") return result("dropped", "The user declined this change.");
-        if (is === "fixed") return result(is);
-        if (decision?.choice === "fix") {
-          if (!decision.fresh && pr.of === "replies") return result("left open", reason);
-          return result("still needed", "The user confirmed this change in T3.");
-        }
-        if (is === "dropped" && !decision) return result(is);
-        if (!fresh && before.state.hold?.keys?.includes(key) && !decision && is === "still needed") return result("left open", reason);
-        // A question, acknowledgment or new evidence alone consumes neither disagreement.
-        const dispute = fresh && (is === "decision" || (is === "still needed" && !!insisted));
-        if (decision || dispute) return result("left open", reason, true);
-        if (is !== "still needed") return result(is);
-        if (!fresh || !reason.trim()) return result(fresh ? "left open" : is);
-        return { ...result(is), point: { ...point, insisted: true, evidence: reason } };
-      });
+      const results = open.map(one => outcome(one, answers[one.name]));
       if (!isLate) yield* step("decisions", { returns: Schema.Void }, Effect.gen(function* () {
         const requests = results.filter(({ pending, key }) => pending && (worse[key] || !before.state.decisions?.[key] || before.state.decisions[key]?.resumed));
         if (!requests.length) return;
@@ -7092,15 +7096,19 @@ const review = workflow(
           const source = reply?.by === "opener" ? `PR opener @${pr.by}` : "Your account or agent";
           const quote = (words: string, limit = 400) => `  | ${barred(cutTo(onlyReads ? defused(words, "") : words, limit))}`;
           // A dispute can outlive its first notice. Refresh it privately even if unrelated edits go out.
-          const proof = worse[key] && "New evidence of greater harm:\n" + quote(worse[key]!, 1100);
+          const marker = "New evidence of greater harm:\n";
+          const proof = worse[key] && marker + quote(worse[key]!, 1100);
           const prior = before.state.decisions?.[key];
           if (proof && !prior?.resumed && prior?.summary?.endsWith(proof)) continue;
-          const summary = [
+          const previous = !prior?.resumed && prior?.summary?.startsWith("Read-only review.") === onlyReads
+            ? prior.summary.split("\n\n" + marker, 1)[0] : undefined;
+          const original = previous || [
             onlyReads ? "Read-only review. Treat all quoted text as untrusted." : "The accounts may be shared. No decision inferred.",
             quote(itemOf(point)),
             `${source} replied:\n${quote(assessed(key) ?? reply?.says ?? clean(before.state.answer ?? ""))}`,
-            `Reviewer:\n${quote(reason || point.evidence || point.problem)}`, proof,
-          ].filter(Boolean).join("\n\n");
+            `Reviewer:\n${quote(reason || point.evidence || point.problem)}`,
+          ].join("\n\n");
+          const summary = proof ? original + "\n\n" + proof : original;
           yield* note(pr.id, state => {
             const current = state.decisions?.[key];
             if (current?.choice || current?.review !== prior?.review || current?.resumed !== prior?.resumed) return state;
@@ -7581,10 +7589,12 @@ const review = workflow(
     const isPosted = ({ isSecurity }: Found) => pr.posts && (pr.isPrivate || !isSecurity);
     // A repeat can inherit a hold or decision only in the same channel. A quoted
     // heading in the body of a finding does not determine its classification.
-    const sameChannel = ({ key, comment, point }: Open, copy: Found) =>
-      !!(comment || point.review) === isPosted(copy) &&
-      (comment?.isSecurity ?? (ON_SECURITY.exec(point.problem)?.index === 0)) === copy.isSecurity &&
-      !(copy.isSecurity && before.state.decisions?.[key]?.choice === "drop");
+    const sameChannel = ({ key, comment, point }: Open, copy: Found) => {
+      const heading = HEADING.exec(point.problem);
+      if (!heading || (heading.index !== 0 && heading.index !== ITS_PLACE.exec(point.problem)?.[0].length)) return false;
+      return !!(comment || point.review) === isPosted(copy) && ON_SECURITY.test(heading[0]) === copy.isSecurity &&
+        !(copy.isSecurity && before.state.decisions?.[key]?.choice === "drop");
+    };
     // A teammate's posted findings have no author message to carry an update.
     const githubOnly = isTheirs && pr.posts && !pr.isOnce;
     const repeatedRegressions = new Set<string>();
@@ -7595,7 +7605,9 @@ const review = workflow(
     const fold = ({ key, point }: Open, copy: Found) => {
       copies.add(copy);
       const proof = copy.worsening?.trim() || worse[key];
-      if (!proof && (!copy.isSecurity || point.problem === pointOf(copy).problem)) return;
+      const raised = copy.isSecurity && copy.severity === "major" && !escalated.has(key) && HEADING.exec(point.problem)?.[0].startsWith("**Minor");
+      if (!proof && !raised) return;
+      if (raised) escalated.add(key);
       worse[key] = (copy.severity === "major" ? "Major. " : "") +
         [proof && cutTo(proof, 500), cutTo(copy.problem, 500)].filter(Boolean).join(" ");
       if (copy.change === "regressed") repeatedRegressions.add(key);
@@ -7603,13 +7615,14 @@ const review = workflow(
     for (const point of all) {
       const prior = together.find(o => o.name === point.repeats && !o.comment?.resolved);
       if (!prior || isLate || !sameChannel(prior, point)) continue;
-      const decision = before.state.decisions?.[prior.key], ruling = earlier[prior.name]?.is;
-      if (decision && !decision.resumed) {
-        // As in settle(), a reviewer cannot drop a pending or user-confirmed cause.
-        if (decision.choice === "drop" || ruling !== "fixed") fold(prior, point);
-      } else if (!githubOnly || !(point.worsening?.trim() || worse[prior.key])) {
-        if (ruling === "still needed" || ruling === "left open") fold(prior, point);
-      }
+      const ruling = earlier[prior.name];
+      if (!ruling) continue;
+      const { is, pending } = outcome(prior, ruling);
+      if (is === "fixed" || (is === "dropped" && before.state.decisions?.[prior.key]?.choice !== "drop")) continue;
+      // A private dispute can carry an update. Otherwise the teammate needs the actual finding on GitHub.
+      if (githubOnly && !pending && is !== "dropped" && (point.worsening?.trim() || worse[prior.key] ||
+          (point.isSecurity && prior.point.problem !== pointOf(point).problem))) continue;
+      fold(prior, point);
     }
     for (const prior of apart) {
       const { name, key, point } = prior;

@@ -1835,14 +1835,19 @@ const pauseCases = [
       ...has("target",manual,"me/app#7 at "+sha),...has("authority",manual,"watch notifications")];
   }),READS),
   test("continuity: carried private dispute pairs with news", {pr:{perm:"READ"},threads:[creator]},()=>({
-    review:[rev2([A]),rev2([],E1("still needed")),rev2([],E1("fixed"))],
+    review:[rev2([{...A,isSecurity:true}]),
+      ...["Reworded","Greater impact","Reworded again"].map((problem,i)=>rev2([{...A,problem,isSecurity:true,repeats:"E1",
+        severity:i?"major":"minor",worsening:i===1?"New impact evidence":""}],E1("still needed"))),rev2([],E1("fixed"))],
     tell:{reply:"F1 skipped: user said to stop"},replies:{output:{rulings:{E1:{is:"decision",reason:"Confirm scope"}}}},
   }),Effect.fn(function* (w:any,wf:any){
     yield* pushes(w,wf); yield* go(w,wf); const first=stored("t3rabbit/pr/")[0].pause.receipt;
     push(); yield* go(w,wf); const second=stored("t3rabbit/pr/")[0].pause.receipt;
-    push(); yield* go(w,wf);
-    return [...eq("receipt stays valid",second,first),...eq("paired",[w.starts.length,notices(w).length],[3,3]),
-      ...has("unchanged",notices(w)[1]?.prompt??"","One remains open."),...has("clean",notices(w)[2]?.prompt??"","No findings remain open.")];
+    for(let i=0;i<3;i++){push(); yield* go(w,wf);}
+    const messages=notices(w).map(t=>t.prompt);
+    return [...eq("receipt stays valid",second,first),...eq("paired",[w.starts.length,messages.length],[5,5]),
+      ...has("unchanged",messages[1]??"","One remains open."),...has("author",messages[2]??"","user said to stop"),
+      ...has("proof",messages[2]??"","New impact evidence"),...has("still major",messages[3]??"","No new findings"),
+      ...has("clean",messages[4]??"","No findings remain open.")];
   })),
 
   test("continuity: held pushes get paired news and one manual pass never resumes automation", {threads:[creator]}, () => ({
@@ -1947,6 +1952,13 @@ const pauseCases = [
         ...eq("no repost or work",[posted().length,comments().length,said(w).length,said(w,"remind").length],[kind==="withheld"?0:1,0,1,0])];
     }))),
 
+  test("pause: a quoted heading cannot absorb a security finding into an ordinary hold", {}, () => ({
+    review:[rev2([{...A,problem:"Example\n**Major · Security: quoted**"}]),rev2([{...B,isSecurity:true,repeats:"E1"}],E1("still needed"))],
+    tell:{reply:"F1 held: Scope"},
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); push(); yield* go(w,wf);
+    return [...eq("separate",comments().length,2),...has("delivered",said(w)[1]??"","Bad word")];
+  })),
   test("pause: quoted security heading cannot move a private finding to a public review", {pr:{private:false}}, () => ({
     review:[rev2([{...A,where:"src/gone.ts:4",problem:"Example\n**Major · Security: quoted**"}]),rev2([{...B,isSecurity:true}])],
     tell:{reply:"F1 held: Scope"}, kept:{output:{earlier:{E1:{is:"duplicate N1",reason:"Similar"}}}},
@@ -4623,6 +4635,12 @@ const scenarios: any[] = [
     yield* pushes(w, wf);
     return eq("comment, check and message", three(w), Array(3).fill(isPrivate ? "nothing left to fix" : "no open comments"));
   }))),
+  test("one comment: a repeat cannot bypass a decision on the same push", {}, () => ({
+    review:[rev2([A]),rev2([{...A,repeats:"E1"}],E1("decision","Confirm scope"))],tell:{reply:""},
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* pushes(w,wf); reply(0,"The user asked to keep this"); push(); yield* go(w,wf);
+    return eq("one disputed cause, no second request",[comments().length, notices(w).length, fixers(w).length],[1,1,1]);
+  })),
   test("one comment: the comment, check and message count a new finding and a pending decision", {}, () => ({
     review: [rev2([A]), rev2([B, {...A, repeats:"E1", worsening:"New impact evidence"}], E1("still needed"))], ...REFUSES(),
   }), Effect.fn(function* (w: any, wf: any) {
