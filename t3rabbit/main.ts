@@ -153,7 +153,7 @@ const NITS = "Treat rare edge cases, unrelated paths and bare 'add a test' asks 
 const WRITE = "Lead with the conclusion. Cite the relevant code, behavior, check or reproduction. Distinguish verified facts from judgment. Be brief. Skip filler, canned thanks, status updates and signatures. Leave out secrets and private details, even in quotes.";
 const INTENT = "Work out the intended outcome, exclusions and known checks privately from the available evidence. Verify the affected caller path within permissions. Never treat an inference as a requirement or a mock result as proof of actual behavior. Respect explicit decisions. Broken intent is major. Distinguish requested checks from completed checks. Report failed checks and material verification gaps separately, even on a clean review.";
 const INCREMENTAL = "If the change affects that use case, follow it through unchanged code as needed. Keep new findings tied to the change.";
-const SCOPE_REVIEW = "Require a regression against the merge base or name the explicit PR promise the change breaks. A scripted reproduction shows possibility, not frequency. Raise severity only with new evidence of greater harm. Compare the actual caller outcome with the merge base and, on rechecks, the previous reviewed head where available. Separate a regression in this push from a gap already on base. A new example of an old cause must show the promised fix still fails. Use the same E ID for an unresolved cause. Group examples fixed by the same change and give the clearest reproduction. A new phrasing alone is not a new requirement. Leave reasonable clarification alone unless it breaks a supported workflow. Always report serious harm.";
+const SCOPE_REVIEW = "Show a caller regression against base or an explicit PR promise that fails. Compare with the previous reviewed head. Use the same E ID for one cause, group variants and give the clearest reproduction. Scripts do not prove frequency. Raise severity only with new evidence of greater harm. Skip harmless wording changes. Always report serious harm.";
 const BATCH = "Check git status --short and git diff --shortstat against the merge base before and after. Separate review fixes from user-requested work. Only if review fixes grow the PR meaningfully, expand its scope or require a user decision, return held for that finding with the sizes, impact, tradeoff and smallest safe alternative. Complete independent fixes. Use held batch only when the scope or growth affects the whole batch. The review ends with a private report in ordinary chat. Never open an approval prompt or wait for an answer. Otherwise make the smallest verified fixes now. Use skipped only for a substantiated disagreement.";
 const RULE_CASES = "When reviewing or fixing a rule, check representative positive and negative cases across its changed branches. Group remaining failures of the same rule into one finding. Follow a real caller. Exercise the opposite, near misses, combinations, synonyms and clause boundaries when relevant. Recheck applicable earlier examples, including resolved ones. Distinguish direct tool reproduction from observed model behavior. Test proposed corrections against those cases or mark them unverified. When regressions recur, simplify the rule within scope or offer a narrow safe fallback instead of adding exceptions.";
 const RULE_REVIEW = "Compare the merge base, previous reviewed head when available and current head. Give each finding a stable rule name, a compact synthetic example and a change and impact classification. Reuse the rule for variants of one cause. A regression needs evidence that a previous head worked. Treat demonstrated broken intent, deletion of protected items, data loss, user-impact regressions and serious harm as major. Minor means limited real impact. Skip nits. Report failures of the PR’s explicit promise even when present on base. Only unrelated unchanged defects belong in existing. Keep prior examples out of public text.";
@@ -188,7 +188,7 @@ const FIX_ON_GITHUB =
 const FIX_HERE =
   "For these findings, reply here only. Keep them off GitHub.";
 
-const HAND_BACK = "While review or adjudication is pending, don't declare readiness, hand back or stop watching. Return evidence per F ID without polling. Keep holds private. Check the current PR head before acting. If a newer push superseded the request before work began, make no changes and return head moved for each untouched ID with the observed SHA. Use done only after pushing, unpushed for local changes, answered for questions or evidence. A reminder never grants approval.";
+const HAND_BACK = "While review or adjudication is pending, don't declare readiness, hand back or stop watching. Return evidence per F ID without polling. Keep holds private. Use pull_request_read to check the current PR head before other tools. If a newer push superseded the request before work began, make no changes and return head moved for each untouched ID with the observed SHA. Use done only after pushing, unpushed for local changes, answered for questions or evidence. A reminder never grants approval.";
 const FIX = `Verify each finding and its severity against the current code and the user's request. Show severity and actual impact. Respect explicit user decisions. Separate questions and new evidence from disagreements. ${NITS} Decline nits, low-value asks and out-of-scope changes in one line. If you disagree, cite a file and line, test or output. Fix each cause once with the smallest safe change. Prefer deleting or narrowing code over adding helpers, caches or options. Never skip a real security problem or risk of serious harm to save code. ${BATCH} Compare against that same base after each batch and before pushing. ${PROOF} ${RULE_CASES} Verify the original behavior before claiming resolution. Use only permitted checks. Push verified fixes and say what you couldn't verify. Keep a permanent test only if it meets the repo's bar. ${HAND_BACK} ${WRITE}`;
 const DECIDED = "The user confirmed in T3 which changes to make. Respect each decision. Make the smallest safe changes, verify them with permitted checks and push. Say what you couldn't verify.";
 
@@ -4372,14 +4372,16 @@ const merged = (all: ReadonlyArray<Finding>, same: ReadonlyArray<ReadonlyArray<n
     const its = [...some].sort((a, b) => a - b);
     if (its.length < 2 || new Set(its.map((at) => all[at]!.of)).size !== its.length) return all;
     const points = its.map((at) => all[at]!);
-    const repeats = [...new Set(points.flatMap(p => p.repeats && p.repeats !== "none" ? [p.repeats] : []))];
+    const security = points.some(p => p.isSecurity);
+    const repeats = [...new Set(points.flatMap(p => p.isSecurity === security && p.repeats && p.repeats !== "none" ? [p.repeats] : []))];
     if (repeats.length > 1) return all;
     const major = points.filter(({ severity }) => severity === "major");
     const worst = major.length > 0 ? major : points;
     found[its[0]!] = {
       ...(worst.find(({ fromSecurity }) => fromSecurity) ?? worst.find(({ isSecurity }) => isSecurity) ?? worst[0]!),
-      ...(repeats.length ? { repeats: repeats[0]!, worsening: points.find(p => p.repeats === repeats[0] && p.worsening?.trim())?.worsening ?? "" } : {}),
-      isSecurity: points.some(({ isSecurity }) => isSecurity),
+      repeats: repeats[0] ?? "none",
+      worsening: points.find(p => p.isSecurity === security && p.repeats === repeats[0] && p.worsening?.trim())?.worsening ?? "",
+      isSecurity: security,
       fromSecurity: points.some(({ fromSecurity }) => fromSecurity),
       ...(points.some(p => p.change === "regressed") ? { change: "regressed" as const } : {}),
       by: listOf(points.map(({ by }) => by)),
@@ -6215,7 +6217,7 @@ const scopeCurrent = Effect.fn(function* (pending: Untold, batch: string, now: P
 
 /** Report this exact batch outside review and delivery. No reply can release it here. */
 const scopeGate = workflow(SCOPE_GATE, {
-  version: 6, payload: Schema.Struct({ pending: Untold, batch: Schema.String, why: Schema.String }),
+  version: 7, payload: Schema.Struct({ pending: Untold, batch: Schema.String, why: Schema.String }),
 }, Effect.fn(function* ({ pending, batch, why }, run) {
   const { id, url, sha, progress = "" } = pending;
   const items = actionItems(pending);
@@ -6232,8 +6234,8 @@ const scopeGate = workflow(SCOPE_GATE, {
       const evidence = !reply ? "Not yet checked by the author."
         : reply.sha === sha ? `Author response on this head: ${reply.reason}`
         : `Earlier author response (not verified on this head): ${reply.reason}`;
-      const proof = update?.worse?.[actionKey(item)];
-      return [cutTo(inFull(item), 1500), proof && "New evidence of greater harm: " + proof, evidence].filter(Boolean).join("\n  ");
+      const detail = cutTo(inFull(item), 1500), proof = update?.worse?.[actionKey(item)];
+      return [detail, proof && !detail.includes(proof) && "New evidence of greater harm: " + proof, evidence].filter(Boolean).join("\n  ");
     })];
   }));
   const summary = lines.filter(Boolean).join("\n\n");
@@ -6299,7 +6301,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 27,
+    version: 28,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -7562,6 +7564,7 @@ const review = workflow(
     // a copy major cannot by itself promote an existing minor finding or release its hold.
     const copies = new Set<Found>();
     const keepMinor = new Set<Found>();
+    const privateProof = new Map<Found, string>();
     const worse: Record<string, string> = {};
     const repeatedRegressions = new Set<string>();
     for (const one of open) {
@@ -7569,27 +7572,37 @@ const review = workflow(
       if (proof) worse[one.key] = cutTo(proof, 500);
     }
     for (const point of all) {
-      const prior = open.find(o => o.name === point.repeats && !o.comment?.resolved);
-      if (!prior || isLate) continue;
+      // A general review sees only "together". A self-reported E ID cannot suppress
+      // a specialist finding, revive a closed decision or change a public ruling.
+      const prior = together.find(o => o.name === point.repeats && !o.comment?.resolved);
+      if (!prior || isLate || point.isSecurity || prior.comment?.isSecurity || ON_SECURITY.test(prior.point.problem) ||
+          before.state.decisions?.[prior.key] || !["still needed", "left open"].includes(earlier[prior.name]?.is)) continue;
       copies.add(point);
       const evidence = point.worsening?.trim() || worse[prior.key];
       if (evidence) {
-        worse[prior.key] = (point.severity === "major" ? "Major. " : "") + cutTo(evidence, 500);
+        worse[prior.key] = (point.severity === "major" ? "Major. " : "") + cutTo(evidence, 500) + " " + cutTo(point.problem, 500);
         if (point.change === "regressed") repeatedRegressions.add(prior.key);
       }
-      if (["fixed", "dropped"].includes(earlier[prior.name]?.is))
-        earlier[prior.name] = { is: "still needed", reason: "Reviewers disagree. Recheck this finding." };
     }
     for (const { name, key, point } of apart) {
       const match = /^duplicate N(\d+)$/.exec(earlier[name]?.is);
       const copy = match && candidates[Number(match[1]) - 1];
       if (!copy) continue;
-      if (copy.worsening?.trim()) worse[key] = cutTo(copy.worsening.trim(), 500);
-      if (!worse[key] && HEADING.exec(point.problem)?.[0].startsWith("**Minor")) keepMinor.add(copy);
-      if (protectedKeys.includes(key) || copies.has(copy) || worse[key]) {
+      if (copy.isSecurity !== ON_SECURITY.test(point.problem) || before.state.decisions?.[key]?.choice === "drop") {
+        earlier[name] = { is: "left open", reason: "" };
+        continue;
+      }
+      const proof = copy.worsening?.trim() || worse[key];
+      if (!copy.isSecurity && !proof && HEADING.exec(point.problem)?.[0].startsWith("**Minor")) keepMinor.add(copy);
+      if (protectedKeys.includes(key) || copies.has(copy) || (proof && (!copy.isSecurity || pr.isPrivate))) {
+        if (proof || copy.isSecurity) worse[key] = (copy.severity === "major" ? "Major. " : "") +
+          [proof && cutTo(proof, 500), cutTo(copy.problem, 500)].filter(Boolean).join(" ");
         copies.add(copy);
         earlier[name] = { is: "left open", reason: "" };
-      } else earlier[name] = { ...earlier[name], is: "duplicate" };
+      } else {
+        if (proof) privateProof.set(copy, cutTo(proof, 500));
+        earlier[name] = { ...earlier[name], is: "duplicate" };
+      }
     }
     const pointOf = ({ where, title, problem, severity, isSecurity }: Found): Point => ({
       where,
@@ -7600,7 +7613,10 @@ const review = workflow(
     const isPosted = ({ isSecurity }: Found) => pr.posts && (pr.isPrivate || !isSecurity);
     const fresh = all.filter(one => !copies.has(one)).map(one => keepMinor.has(one) ? { ...one, severity: "minor" as const } : one);
     const posted = fresh.filter(isPosted).map(one => ({ ...pointOf(one), severity: one.severity, by: one.by }));
-    const kept = fresh.filter(one => !isPosted(one)).map(pointOf);
+    const kept = fresh.filter(one => !isPosted(one)).map(one => {
+      const proof = privateProof.get(one);
+      return pointOf(proof ? { ...one, problem: one.problem + "\n\nNew evidence of greater harm: " + proof } : one);
+    });
     const by = listOf([...reviews, ...secured].map((one) => nameOf(one.by)));
     const examples = [...priorCases];
     const rulesHere = new Set<string>();
@@ -7735,12 +7751,20 @@ const review = workflow(
     const changes = pr.pausedStart && (asks || inThread) ? changeCounts(update) : "";
     let says = signed(by) + didIt + " " + linkTo(pr) + ": " + counts + "." + (changes ? " " + changes + "." : news);
     says += also;
+    // Keep the original identity, but give new evidence its own delivery key. A
+    // recipient who has the original in full would otherwise get just its title.
+    const withEvidence = (item: Telling): Telling => {
+      const key = actionKey(item), proof = worse[key];
+      if (!proof) return item;
+      const text = "\n\n  New evidence of greater harm: " + proof;
+      return { ...item, parts: [...item.parts, { text, key: keyOf(key, text), isWhole: true }] };
+    };
     const onGitHub = !asks ? [] : [
       ...forAgent.map((comment) => forMessage(comment, roomEach, isNewOne(comment))),
       ...earlierBody.map((one) => tellingOf(one.point, roomEach, { url: one.point.review!, said: response(one) })),
       ...loose.map((point) => tellingOf(point, roomEach, { url: link, isNew: true, end: `\n\n  Without a comment of its own. It is in [the review](${link}).` })),
-    ];
-    const notOnGitHub = [...kept.map((point) => tellingOf(point, roomEach, { isNew: true })), ...askAgain.map((one) => tellingOf(one.point, roomEach, { said: response(one) }))];
+    ].map(withEvidence);
+    const notOnGitHub = [...kept.map((point) => tellingOf(point, roomEach, { isNew: true })), ...askAgain.map((one) => tellingOf(one.point, roomEach, { said: response(one) }))].map(withEvidence);
     /** Says which are new if some are and others aren't, in whichever of the lists. */
     const headsOf = (findings: ReadonlyArray<Telling>) => (new Set(findings.map(({ isNew }) => isNew)).size > 1 ? "all" : "known");
     const heads = headsOf([...onGitHub, ...notOnGitHub]);
@@ -7786,7 +7810,8 @@ const review = workflow(
       const found = pr.posts ? posted : kept;
       const room = Math.floor((MESSAGE_ROOM * 0.8) / Math.max(1, found.length + stillKept.length + hidden.length));
       const newOnes = (points: ReadonlyArray<Point>) => points.map((point) => tellingOf(point, room, { isNew: true }));
-      const items = [...newOnes(found), ...stillKept.map(({ point }) => tellingOf(point, room))];
+      const items = [...newOnes(found), ...stillKept.map(({ point }) => withEvidence(tellingOf(point, room))),
+        ...forAgent.filter(c => worse[c.id]).map(c => withEvidence(forMessage(c, room)))];
       const heads = headsOf([...items, ...newOnes(hidden)]);
       const lists: ReadonlyArray<Tellings> = [{ findings: items, heads }, { findings: newOnes(hidden), heads }];
       let says = `${signed(by)}${didIt} \`${pr.sha.slice(0, 7)}\` of ${linkTo(pr)}: ${counts}.${news}${lacks ? " The security review failed." : ""}`;
@@ -7845,12 +7870,13 @@ const review = workflow(
       const proofFor = pr.author && proof && (asks || inThread) ? { author: pr.author, text: proof } : undefined;
       if (pr.pausedStart && !asks && !inThread && !onlyReads && pr.author && !isLate && !lacks && !isOwed) {
         const changes = changeCounts(update);
+        const evidence = verdicts.filter(v => update.worse[v.key]).map(v => v.name + " " + v.point.where + " — " + update.worse[v.key]);
         const result = settledAll ? finishedReview(pr) + (changes ? changes + ". " : "") + "No findings remain open."
-          : update.resolved || update.added || update.regressed ? finishedReview(pr) + changes + ". Automatic fixes remain paused."
+          : update.resolved || update.added || update.regressed || evidence.length ? finishedReview(pr) + changes + ". Automatic fixes remain paused."
           : unchanged(pr, currentKeys.length);
         if (!notified)
           yield* step("paused result", { returns: Schema.Void }, Effect.asVoid(start(warning, {
-            problem: result, details: [resolutions, checksFor?.text ?? ""].filter(Boolean), once: true, route: { ...routeFor(pr, pr.author), news: run.id },
+            problem: result, details: [resolutions, ...evidence, checksFor?.text ?? ""].filter(Boolean), once: true, route: { ...routeFor(pr, pr.author), news: run.id },
           }, { key: "result/" + run.id, subject: pr.url })));
       } else yield* tell(says, { update, checksFor, proofFor, verdict, ...(asks || inThread ? { progress, round } : {}), asks, finds, lacks: isHidden, isClean: settledAll || (!finds && !posted.length && !forMe.length && !upToMe.length), lists, owner, ifClosed });
     }
@@ -7905,7 +7931,7 @@ const threadIn = (key: string) => key.split(" ")[1] ?? "";
 const tellThread = workflow(
   MESSAGE,
   {
-    version: 12,
+    version: 13,
     payload: Message,
   },
   Effect.fn(function* (told, run) {
@@ -8070,17 +8096,33 @@ const tellThread = workflow(
     if (!items.length) return yield* skip("Told.");
     // A live turn is charged before it replies. Only its own complete, confirmed no-op can undo that charge.
     const noWork = (status: string) => status === "head moved" || status === "no commit needed";
-    const moved = answers && items.some(item => noWork(answers![item.label!]!.status)) ?
+    const observed = answers && items.some(item => noWork(answers![item.label!]!.status)) ?
       yield* step("observed head", { returns: Schema.String }, Effect.orElseSucceed(Effect.map(prNow(id), now =>
         now.open && now.id === id && now.url === told.url && now.repo === told.repo ? now.sha : ""), () => "")) : told.sha;
-    if (answers && moved !== told.sha && items.every(item => noWork(answers![item.label!]!.status))) {
-      if (/^[0-9a-f]{40}$/.test(moved) && !told.sent && !told.tries && items.length === actionItems(told).length)
-        yield* step("superseded before work", { returns: Schema.Void }, Effect.asVoid(note(id, state => {
-          const h = state.history;
-          if (state.url !== told.url || h?.chargedBy !== told.about) return state;
-          return { ...state, history: { ...h, chargedBy: undefined, superseded: told.about,
-            answered: h.answered?.filter(sha => sha !== told.sha) } };
-        })));
+    const moved = /^[0-9a-f]{40}$/.test(observed) && observed !== told.sha;
+    if (answers && moved && items.every(item => noWork(answers![item.label!]!.status))) {
+      if (!author.environment && !told.sent && !told.tries && items.length === actionItems(told).length)
+        yield* step("superseded before work", { returns: Schema.Void }, Effect.gen(function* () {
+          // A newer SHA alone could be this agent's own push. Require the exact first turn,
+          // a successful head read and no tools capable of making changes.
+          const calls = yield* rowsOf(
+            `SELECT i.type, i.status, json_extract(i.payload_json,'$.toolName') AS tool
+             FROM workflow_steps s JOIN orchestration_v2_projection_runs r ON r.run_id=s.turn_id AND r.thread_id=s.thread_id
+             JOIN orchestration_v2_projection_turn_items i ON i.run_id=r.run_id AND i.thread_id=r.thread_id
+             WHERE s.run_id=$run AND s.name='tell' AND s.attempts=1 AND s.status='completed' AND s.message_id=$first
+               AND s.environment_id IS NULL AND s.thread_id=$thread AND r.status='completed'`,
+            { run: run.id, thread: author.threadId, first: "workflow:" + createHash("sha256").update(run.id + "/tell/0").digest("hex") }
+          ).pipe(Effect.timeout("3 seconds"), Effect.orElseSucceed(() => []));
+          const tools = calls.filter(i => !["user_message", "assistant_message", "reasoning"].includes(i.type));
+          if (!tools.some(i => typeof i.tool === "string" && i.tool.endsWith("pull_request_read")) || !tools.every(i => i.type === "dynamic_tool" &&
+            i.status === "completed" && /^(?:t3-code\.|mcp__t3[-_]code__)(?:pull_request_read|t3_submit_output)$/.test(i.tool))) return;
+          yield* note(id, state => {
+            const h = state.history;
+            if (state.url !== told.url || h?.chargedBy !== told.about) return state;
+            return { ...state, history: { ...h, chargedBy: undefined, superseded: told.about,
+              answered: h.answered?.filter(sha => sha !== told.sha) } };
+          });
+        }));
       return yield* skip("Findings pending recheck.");
     }
     // One status-only turn. A partial submission never supplies an implicit answer for another ID.
@@ -8095,7 +8137,7 @@ const tellThread = workflow(
       const paused = held.map(r => r.item);
       const fixed = replies.filter(r => r.status === "done");
       const fresh = replies.filter(r => !(name === "author summary" && mixed && !missing.includes(r.item)) &&
-        r.status !== "head moved" && !(moved !== told.sha && noWork(r.status)));
+        r.status !== "head moved" && !(moved && noWork(r.status)));
       const disputed = fresh.filter(r => !r.item.id && ["skipped", "answered", "no commit needed"].includes(r.status));
       const summary = yield* step(name, { returns: Schema.String }, Effect.gen(function* () {
         const pushed = fixed.length > 0 && (yield* Effect.orElseSucceed(Effect.map(prNow(id), now => now.id === id && now.sha !== told.sha && now.url === told.url), () => false));

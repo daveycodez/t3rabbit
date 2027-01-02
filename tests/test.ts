@@ -1028,21 +1028,28 @@ const parity105 = [
 
 const gates = () => runsOf("t3rabbit-scope");
 const scope111 = [
-  test("carryover: two superseded requests keep the original finding for recheck", { pr:{perm:"READ"} }, () => {
+  ...[false,true].map(mutated => test("carryover: only verified no-op turns give back a cycle, mutated=" + mutated, { pr:{perm:"READ"}, projection:true }, () => {
     let n=0;
-    return { review: [rev2([A]),rev2([], E1("still needed"))], tell: () => {
+    return { review: [rev2([A]),rev2([], E1("still needed"))], tell: (t:any) => {
       const status = ["head moved","no commit needed"][n++] ?? "done";
+      const db = new DatabaseSync(process.env.STEPS_DB!);
+      const turn = {thread_id:t.thread, run_id:t.key, status:"completed"};
+      put(db,"orchestration_v2_projection_runs",turn);
+      for(const type of mutated ? ["dynamic_tool","command_execution"] : ["dynamic_tool"])
+        put(db,"orchestration_v2_projection_turn_items",{thread_id:t.thread,run_id:t.key,status:"completed",type,
+          payload_json:JSON.stringify({toolName:"t3-code.pull_request_read"})});
+      db.close();
       push();
       return {output:{answers:{F1:{status,reason:"Evidence"}}}};
     }, replies:OK };
   }, Effect.fn(function* (w:any,wf:any) {
     yield* on(w,wf); push();
-    for (let i=0;i<7;i++) { yield* tick2(w,wf);yield* until(over);yield* tick2(w,wf);yield* until(over); }
+    for (let i=0;i<(mutated?5:7);i++) { yield* tick2(w,wf);yield* until(over);yield* tick2(w,wf);yield* until(over); }
     const state=stored("t3rabbit/pr/")[0], prompts=said(w,"review");
-    return [...eq("only real work",state.history.answered.length,4),...eq("rounds",progressNotes().map(s=>s.split(".")[0]),[1,1,1,2,3,4,5].map(n=>"Review round "+n)),
+    return [...eq("only real work",state.history.answered.length,4),...eq("rounds",progressNotes().map(s=>s.split(".")[0]),(mutated?[1,2,3,4,5]:[1,1,1,2,3,4,5]).map(n=>"Review round "+n)),
       ...eq("prior identity",prompts.slice(1,3).map(p=>p.includes("E1") && p.includes("Wrong value")),[true,true]),
       ...eq("open",state.kept.length,1),...eq("one pause",gates().length,1), ...has("checkpoint",notices(w).at(-1)?.prompt??"","Four automatic fix cycles used.")];
-  })),
+  }))),
   ...["held","skipped","done","unpushed"].map(status=>test("carryover: mixed supersession counts "+status,{pr:{perm:"READ"}},()=>({
     review:rev2([A,B]),tell:()=>{push();return {output:{answers:{F1:{status:"head moved",reason:"New push"},F2:{status,reason:"Other work"}}}};}
   }),Effect.fn(function* (w:any,wf:any){
@@ -2042,8 +2049,8 @@ const pauseCases = [
       ...eq("reset",!!stored("t3rabbit/pr/")[0].hold,false)];
   })),
   ...[false,true].map(proved => test("pause: duplicate severity uses new evidence after grouping "+proved, {threads:[SONNET]},()=>({
-    review:[rev2([A]),rev2([{...A, repeats:"E1", worsening:proved?"Confirmed loss":""}],{...E1("still needed"),needsSecurityReview:true})],
-    security:rev2([{...A,severity:"major",problem:"Variant"}]),same:matched([["F1","F2"]]),
+    review:[rev2([A]),rev2([{...A, repeats:"E1", worsening:proved?"Confirmed loss":""}],E1("still needed"))],
+    "review 2":[rev2([]),rev2([{...A,severity:"major",problem:"Variant"}])],same:matched([["F1","F2"]]),
     tell:{reply:"F1 held: Choose scope"},
   }), Effect.fn(function* (w:any,wf:any){
     yield* pushes(w,wf);push();yield* go(w,wf);
@@ -2051,7 +2058,15 @@ const pauseCases = [
     return [...eq("once",[comments().length,fixers(w).length,asides(w).filter(a=>a.startsWith("which")).length],[1,1,1]),
       ...eq("major",last.includes("Major. Confirmed loss"),proved), ...eq("count", last.includes("1 worsened"),proved),
       ...eq("not public", hub().includes("Confirmed loss"),false)];
-  }),both(listed('"astra"'),secures('"neon"')))),
+  }),listed('"astra","neon"',2))),
+  test("carryover: an ordinary repeat cannot hide a grouped security finding", {threads:[SONNET],pr:{private:false}},()=>({
+    review:[rev2([A]),rev2([{...A,repeats:"E1"}],{...E1("still needed"),needsSecurityReview:true})],
+    security:rev2([{...B,problem:"Private variant"}]),same:matched([["F1","F2"]]),tell:{reply:"F1 held: Choose scope"},
+  }),Effect.fn(function* (w:any,wf:any){
+    yield* pushes(w,wf);push();yield* go(w,wf);
+    return [...has("severity",said(w)[1]??"","Major · Security"),...has("kept",said(w)[1]??"","Private variant"),
+      ...eq("private",hub().includes("Private variant"),false)];
+  }),both(listed('"astra"'),secures('"neon"'))),
   test("pause: round five through seven only repeat changes after confirmed delivery", {}, () => ({
     review:[...Array(4).fill(rev2([A])),rev2([{...A, rule:"Stored case", example:"Earlier synthetic example", publicSafe:true},B]),rev2([C],{earlier:{E1:{is:"still needed",reason:"OldCanary"},E2:{is:"fixed",reason:"ResolvedCanary"}}}),
       rev2([], {earlier:{E1:{is:"still needed",reason:"",worsening:"Greater harm proved"},E2:{is:"still needed",reason:""}}})],
