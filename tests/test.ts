@@ -4692,11 +4692,23 @@ const scenarios: any[] = [
       return [...eq("one thread",comments().length,1),...eq("public reply",comments()[0].replies.length,mode==="code"?1:0),
         ...eq("no disclosure",/Previously hidden|Bad word|x{48}/.test(hub()),false)];
     }),TEAM)),
-  ...["words","resolved dispute","resolved during review","redacted"].map(mode=>test("one comment: private teammate escalation "+mode,THEIRS,()=>({
+  ...["later push","matched","normalized"].map(mode=>test("one comment: public reclassification "+mode,
+    {...THEIRS,pr:{by:"octocat",private:false}},()=>({
+      review:[rev2([A]),rev2(mode==="matched"?[{...B,repeats:"E1"}]:[],{needsSecurityReview:true,
+        earlier:{E1:{is:"still needed",reason:"",worsening:mode==="later push"?"":"Other accounts see rows."}}}),
+        rev2([],{earlier:{E1:{is:"still needed",reason:"",worsening:"Other accounts see drafts."}}})],
+      security:{output:{points:[{...B,repeats:mode==="matched"?"none":mode==="normalized"?" e1 ":"E1"}]}},
+      same:matched([["F1","F2"]]),kept:{output:{earlier:{E2:{is:"still needed",reason:"Open"}}}},
+    }),Effect.fn(function* (w:any,wf:any) {
+      yield* on(w,wf); yield* theirPush(w,wf); yield* theirPush(w,wf,3); yield* theirPush(w,wf,20);
+      return [...eq("reviewed",said(w,"review").length,3),...eq("private",stored("t3rabbit/pr/")[0].kept.length,1),
+        ...eq("no public update",comments()[0].replies,[]),...eq("hidden",/Other accounts|Bad word/.test(hub()),false)];
+    }),TEAM)),
+  ...["words","type","resolved dispute","resolved during review","redacted"].map(mode=>test("one comment: private teammate escalation "+mode,THEIRS,()=>({
     review:[rev2([{...A,isSecurity:true}]), ...[1,2].map(i=>()=>{
       if(mode==="resolved during review" && i===1) resolveAll();
       return rev2([{...B,isSecurity:true,repeats:"E1",
-        problem:mode==="words"?"A password leaks when count > 2.":mode==="redacted"?"Contact user@example.com":"New impact"}],E1("still needed"));
+        problem:mode==="words"?"A password leaks when count > 2.":mode==="type"?"Map<string, Row> loses rows.":mode==="redacted"?"Contact user@example.com":"New impact"}],E1("still needed"));
     })],
   }),Effect.fn(function* (w:any,wf:any) {
     yield* on(w,wf); yield* theirPush(w,wf);
@@ -4710,6 +4722,8 @@ const scenarios: any[] = [
     const [item]=comments();
     return [...eq("first delivery",first,mode==="resolved during review"?0:1),...eq("open",item.resolved,false),
       ...eq("once",item.replies.length,1),...has("escalation",item.replies.join(" "),"Major."),
+      ...(mode==="words"?has("details",item.replies[0],"A password leaks when count > 2."):[]),
+      ...(mode==="type"?has("type",item.replies[0],"Map<string, Row> loses rows."):[]),
       ...eq("no email",hub().includes("user@example.com"),false),...eq("recorded",stored("t3rabbit/pr/")[0].escalated.length,1)];
   }),TEAM)),
   test("one comment: a teammate sees a disputed security escalation once, not rewordings", THEIRS, () => ({

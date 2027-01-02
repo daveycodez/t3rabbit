@@ -503,6 +503,8 @@ const State = Schema.Struct({
   posted: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** Those of them that are about security, whatever they say by now. */
   security: Schema.optional(Schema.Array(Schema.String)),
+  /** GitHub threads later associated with security findings. E numbers can change on each push. */
+  restrictedThreads: Schema.optional(Schema.Array(Schema.String)),
   /** When the last reply came that the reviewer has read, by comment. One can come while it answers the one before. */
   read: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** What its check and its one comment say, from the first review on. */
@@ -6306,7 +6308,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 33,
+    version: 34,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -7530,6 +7532,15 @@ const review = workflow(
         severity: of < reviews.length && point.impact && point.impact !== "limited" ? "major" as const : point.severity,
         isSecurity: point.isSecurity || of >= reviews.length, fromSecurity: of >= reviews.length, by: nameOf(by), of })),
     );
+    // Publication follows every security match, even when a different finding supplies the merged text.
+    const restricted = new Set(before.state.restrictedThreads);
+    const restrict = (point: Finding | undefined) => {
+      const name = point?.repeats?.trim().toUpperCase();
+      if (!name) return;
+      const prior = together.find(one => one.name === name);
+      if (prior?.comment) restricted.add(prior.key);
+    };
+    for (const point of each) if (point.isSecurity) restrict(point);
     const all = yield* Effect.gen(function* () {
       if (new Set(each.map(({ of }) => of)).size < 2) return each;
       const names = each.map((_, index) => `F${index + 1}`);
@@ -7548,7 +7559,12 @@ const review = workflow(
       }));
       if (launched.outcome === "failed" || !launched.value) return each;
       const reply = yield* T3.wait("matches", { returns: Matches, timeout: Math.max(1, deadline - Date.now()) });
-      return Option.isNone(reply) ? each : merged(each, reply.value.map((group) => group.map((name) => names.indexOf(name))));
+      if (Option.isNone(reply)) return each;
+      const groups = reply.value.map(group => group.map(name => names.indexOf(name)));
+      for (const group of groups) {
+        if (group.some(i => each[i]?.isSecurity)) group.forEach(i => restrict(each[i]));
+      }
+      return merged(each, groups);
     });
 
     /** Whoever says how the earlier comments stand: the first reviewer, or another one if that failed and nobody took its place. */
@@ -7616,16 +7632,14 @@ const review = workflow(
       return !!(comment || point.review) === isPosted(copy) && ON_SECURITY.test(heading[0]) === copy.isSecurity &&
         !(copy.isSecurity && before.state.decisions?.[key]?.choice === "drop");
     };
-    // The current review can reclassify an ordinary comment before its ruling is published.
-    const restricted = new Set(each.filter(p => p.isSecurity).map(p => p.repeats));
-    const updateThread = ({ name, comment, key }: Open, evidence: string | undefined, raised = false) => {
+    const updateThread = ({ comment, key }: Open, evidence: string | undefined, raised = false) => {
       if (!githubOnly || !comment || comment.resolved || !evidence || updates.get(key)?.raised) return;
-      if (!pr.isPrivate && (comment.isSecurity || restricted.has(name))) return;
+      if (!pr.isPrivate && (comment.isSecurity || restricted.has(key))) return;
       const words = evidence.trim().replace(/\s+/g, " ");
       const unsafe = !comment.isShown || !words || defused(words, "") !== words ||
-        /[\p{Cc}\p{Cf}<@]|:\/\/|\]\(|\[(?:removed|folder|email)\]|[a-z0-9_=-]{40,}|\b(?:private|sensitive|secrets?|passwords?|credentials?|api[ -]?key)\b/iu.test(words) ||
-        (onlyReads && words.includes(">"));
-      if (!pr.isPrivate && (unsafe || sensitiveText(words) || /bypass|\b(?:cve|ssrf|pii|idor|path traversal)\b/i.test(words))) return;
+        /[\p{Cc}\p{Cf}@]|:\/\/|\]\(|\[(?:removed|folder|email)\]|[a-z0-9_=-]{40,}|\b(?:secrets?|passwords?|credentials?|tokens?|api[ -]?key)\s*[:=]/iu.test(words) ||
+        (onlyReads && /[<>]/.test(words));
+      if (!pr.isPrivate && (unsafe || sensitiveText(words) || /<|api[ -]?key|bypass|\b(?:cve|ssrf|pii|idor|path traversal)\b/i.test(words))) return;
       const detail = unsafe ? "Recheck the increased impact. Details withheld." : cutTo(words, 500);
       updates.set(key, { text: (raised ? "Major. " : "") + detail, raised });
     };
@@ -7764,6 +7778,7 @@ const review = workflow(
       Effect.asVoid(
         note(pr.id, ({ answer, unread, unsecured: _, owed: __, ...state }) => ({
           ...applied(state, verdicts),
+          restrictedThreads: [...new Set([...(state.restrictedThreads ?? []), ...restricted])],
           ...(unread !== before.state.unread ? { unread } : {}),
           ...(answer !== before.state.answer ? { answer } : {}),
           ...(isLate ? { answer, unread } : { reviewed: { sha: pr.sha, base: files.base, automatic: automatic() }, ...(onlyReads ? {} : { full: pr.sha }) }),
