@@ -7,6 +7,59 @@ const s = JSON.parse(fs.readFileSync(S, "utf8"));
 // As the sandbox of Codex would, unless the test has one that lets all through.
 if (a[0] === "sandbox") process.exit(s.leaks ? require("child_process").spawnSync(a[a.indexOf("--") + 1], a.slice(a.indexOf("--") + 2), { stdio: "inherit" }).status : 0);
 // What it says about its settings, which `codexHas` can change. It ends once nobody asks any more.
+if (a.includes("--input-format") && of("--input-format") === "stream-json") {
+  const model = of("--model");
+  fs.appendFileSync(path.join(F, "starts.log"), model + "\n");
+  if (s.intentDown || s.unavailable === model || of("--tools") !== "" || of("--setting-sources") !== "" ||
+      of("--effort") !== "low" || !JSON.parse(of("--settings")).disableAllHooks ||
+      !["--restricted", "--safe-mode", "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config", "--no-chrome"].every(k => a.includes(k))) process.exit(2);
+  let warmed = false;
+  const send = item => console.log(JSON.stringify({ session_id: "test", ...item }));
+  require("readline").createInterface({ input: process.stdin }).on("line", line => {
+    const { message } = JSON.parse(line);
+    send({ type: "system", subtype: "init", model, tools: ["StructuredOutput"], permissionMode: "dontAsk", apiKeySource: "none",
+      mcp_servers: [], slash_commands: [], skills: [], additional_directories: [], ...s.unsafeClaude });
+    if (!warmed) {
+      if (!message.content.startsWith("Synthetic startup check.")) process.exit(1);
+      if (s.disableDuringWarmup) fs.writeFileSync(S, JSON.stringify({ ...s, offIn: { p1: ["claudeAgent"] } }));
+      warmed = true;
+      send({ type: "result", structured_output: { intent: "unrelated", targets: [], evidence: [] } });
+    } else {
+      fs.appendFileSync(path.join(F, "intent.log"), message.content + "\n");
+      send({ type: "result", stop_reason: s.refuse ? "refusal" : "tool_use", structured_output: s.interpretation });
+    }
+  });
+  return;
+}
+if (a[0] === "app-server" && a.includes("mcp_servers={}")) {
+  let unavailable = false;
+  const send = item => console.log(JSON.stringify(item));
+  require("readline").createInterface({input:process.stdin}).on("line", line=>{
+    const {id, method, params} = JSON.parse(line);
+    if (method==="initialize") send({id,result:{}});
+    if (method==="account/read") send({id,result:{account:{type:"chatgpt"}}});
+    if (method==="thread/start") {
+      if (!params.ephemeral || !params.isolatedDynamicTools || !params.baseInstructions || !params.developerInstructions ||
+          params.dynamicTools.length || params.environments.length || params.selectedCapabilityRoots.length || params.allowProviderModelFallback!==false) process.exit(1);
+      fs.appendFileSync(path.join(F,"starts.log"),params.model+"\n");
+      if (s.intentDown) process.exit(2);
+      unavailable = params.model === s.unavailable;
+      send({id,result:{model:params.model,modelProvider:"openai",isolatedDynamicTools:!s.unsafe,thread:{id:"isolated",ephemeral:true},
+        approvalPolicy:"never",instructionSources:s.globalPreferences?[path.join(process.env.HOME,".codex","AGENTS.md")]:[],sandbox:{type:"readOnly",networkAccess:false}}});
+    }
+    if (method==="turn/start") {
+      if(params.effort!=="low" || params.environments.length || params.outputSchema.additionalProperties!==false) process.exit(1);
+      fs.appendFileSync(path.join(F,"intent.log"),params.input[0].text+"\n");
+      while(JSON.parse(fs.readFileSync(S,"utf8")).delayIntent) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
+      send({id,result:{turn:{id:"turn"}}});
+      if (unavailable) return send({ method: "turn/completed", params: { threadId: "isolated",
+        turn: { id: "turn", status: "failed", error: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } } } } } });
+      send({method:"item/completed",params:{threadId:"isolated",turnId:"turn",item:{type:"agentMessage",text:JSON.stringify(s.interpretation)}}});
+      send({method:"turn/completed",params:{threadId:"isolated",turn:{id:"turn",status:"completed"}}});
+    }
+  });
+  return;
+}
 if (a[0] === "app-server") {
   const has = { layers: [], requirements: null, profile: "t3rabbit", ...s.codexHas }, results = [{}, { layers: [{ name: { type: "sessionFlags" }, config: { a: 1 } }, { name: { type: "system" }, config: {} }, ...has.layers] }, { requirements: has.requirements }, { approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false }, activePermissionProfile: { id: has.profile, extends: null }, instructionSources: [] }];
   require("readline").createInterface({ input: process.stdin }).on("line", (l) => { const { id, method } = JSON.parse(l); fs.appendFileSync(path.join(F, "app-server.log"), `${method}\n`); if (id !== undefined) console.log(JSON.stringify({ id, result: results[id] })); });
@@ -27,7 +80,7 @@ if (name === "claude") {
   if (one.tools || one.servers) require("child_process").spawn("/bin/sh", ["-c", `sleep 1; touch "${F}/got-out"`], { stdio: "ignore" });
   say({ type: "system", subtype: "init", tools: ["Glob", "Grep", "Read", "StructuredOutput", ...(one.tools ?? [])], mcp_servers: one.servers ?? [] });
   if (one.tools || one.servers) { return void setTimeout(() => {}, 5000); }
-  say(one.fails ? { type: "result", subtype: "success", is_error: true, result: one.fails } : { type: "result", subtype: "success", is_error: false, structured_output: output });
+  say(one.fails ? { type: "result", subtype: "success", is_error: true, stop_reason: one.stop_reason, result: one.fails } : { type: "result", subtype: "success", is_error: false, structured_output: output });
 } else {
   for (const item of [{ type: "tool_call", tool: "exec" }, { type: "command_execution", status: "completed" }, ...(one.does ?? [])]) say({ type: "item.completed", item });
   for (const line of one.says ?? []) say(line);

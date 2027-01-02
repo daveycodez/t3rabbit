@@ -27,6 +27,7 @@ import WorkflowRunTagIndexMigration from "./.t3code/apps/server/src/persistence/
 import WorkflowRunReferenceLookupMigration from "./.t3code/apps/server/src/persistence/Migrations/125_WorkflowRunReferenceLookup.ts";
 import WorkflowRunResultPreviewsMigration from "./.t3code/apps/server/src/persistence/Migrations/131_WorkflowRunResultPreviews.ts";
 import WorkflowStepMessageMigration from "./.t3code/apps/server/src/persistence/Migrations/182_WorkflowStepMessage.ts";
+import { outputRequestProblem } from "./.t3code/apps/server/src/orchestration-v2/runOutput.ts";
 import type { WorkflowDefinition } from "./.t3code/apps/server/src/workflows/workflow.ts";
 import { WorkflowAgentError, 
   type AgentResult,
@@ -132,6 +133,10 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const lost = new Map<string, string>();
   const agents = WorkflowAgents.of({
     start: Effect.fn("gradeWorkflow.agents.start")(function* (its) {
+      if (its.outputSchema) {
+        const reason = outputRequestProblem(its.outputSchema, { text: its.prompt });
+        if (reason) return yield* new WorkflowAgentError({ reason });
+      }
       // A later turn there has what the thread was made with, and `own` instead of a thread that was there before.
       const first = its.thread === undefined ? undefined : made.get(its.thread);
       const input = first === undefined ? its : ({ ...first, ...Object.fromEntries(Object.entries(its).filter(([, value]) => value !== undefined)), model: first.model, thread: undefined, own: its.thread } as unknown as AgentTurnInput);
@@ -141,7 +146,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
       }
       if (!asked.has(input.key)) {
         asked.set(input.key, input);
-        if (/^> \*\*T3Rabbit\*\*(?: has started|\n\nStarted) reviewing /.test(input.prompt)) starts.push(input);
+        if (/^> (?:🐰 )?\*\*T3Rabbit\*\*(?: has started|\n\nStarted) reviewing /.test(input.prompt)) starts.push(input);
         else (/: needs security\?\/|\/which are the same( \d+)?\//.test(input.key) ? asides : turns).push(input);
         if (its.thread === undefined) made.set(`thread-${input.key}`, input);
       }
@@ -154,7 +159,10 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
     result: Effect.fn("gradeWorkflow.agents.result")(function* (turn) {
       const said: any = agent(asked.get(turn.turnId)!);
       if (said.hang) return yield* Effect.never;
-      while (said.held?.()) yield* Effect.sleep(100);
+      while (said.held?.()) {
+        if ((agent as any).withdrawn?.(turn.turnId)) return { ending: "stopped" as const, detail: "cancelled", reply: "" };
+        yield* Effect.sleep(100);
+      }
       const why = said.lost?.();
       if (why) lost.set(turn.turnId, typeof why === "string" ? why : "unreachable");
       if (lost.has(turn.turnId)) return yield* new WorkflowAgentError({ reason: `Environment a refused t3_thread_wait: ${lost.get(turn.turnId)}` });
@@ -176,7 +184,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
         writeFileSync(`${file}.new`, JSON.stringify(state));
         renameSync(`${file}.new`, file);
       }
-      return yield* Effect.succeed("ended" as const);
+      return yield* Effect.succeed(state.confirmStop ? "stopped" as const : "ended" as const);
     }),
   });
   const engine = (loaded: ReadonlyArray<WorkflowDefinition>) =>

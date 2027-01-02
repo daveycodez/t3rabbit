@@ -89,7 +89,13 @@ if (a.join(" ") === "api user") {
   if (s.down) die("error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com");
   const { scopes = "gist, read:org, repo, workflow" } = s; answer(JSON.stringify({ login: "me", bio: "X-Oauth-Scopes: repo" }), { more: scopes === null ? [] : [`X-Oauth-Scopes: ${scopes}`] });
 } else if (v.query?.includes("state headRefOid baseRefName") && !v.query.includes("viewer { id }")) {
-  const its = prNow(); say(v.id ? { node: its } : { repository: { pullRequest: its } });
+  const its = prNow();
+  its.baseRepository.id = s.baseId ?? "R " + its.baseRepository.nameWithOwner;
+  its.baseRepository.hasIssuesEnabled = s.issuesEnabled !== false;
+  if (v.query.includes(" body")) { if (s.slowFocusGitHub) nap(6500); its.body = s.description ?? ""; its.lastEditedAt = null; Object.assign(its, s.edits); }
+  its.baseRefOid = s.tip ?? "base-tip";
+  if (its.headRepository) its.headRepository.id = "R " + its.headRepository.nameWithOwner;
+  say(v.id ? { viewer: { id: s.account ?? "U1", login: s.viewerLogin ?? "me" }, node: its } : { repository: { pullRequest: its } });
 } else if (a[0] === "api" && a[1] === "graphql") {
   const q = v.query ?? ""; if (s.down) die("could not connect"); if (s.locked) refuse("Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.", "FORBIDDEN");
   fs.appendFileSync(path.join(F, "gh.log"), (/(\w+)\(input/.exec(q)?.[1] ?? (q.includes("on IssueComment {") ? "one comment" : q.includes("issueComments") ? "own comments" : q.includes("user-review-requested") ? "requests" : q.includes("{ state url number") ? "one pr" : q.includes("thread: node(") ? "thread" : q.includes("unfinished:") ? "own review" : q.includes("drafts") ? "reviews" : q.includes("comments(first: 100, after") ? "talk" : q.includes("pr0:") ? "resolved" : q.includes("before: $before") ? "older" : q.includes("reviewThreads") ? "comments" : q.includes("repositories(") ? "repos" : q.includes("nodes(ids") ? "changed" : q.includes("node(id") ? `prs of ${v.repo}` : "prs")) + "\n");
@@ -106,7 +112,20 @@ if (a.join(" ") === "api user") {
       nodes: all.slice(from, to).map((p) => p.hidden ? null : nodeOf(p)) }; };
   /** The last 3 threads before this one. */
   const older = (p, to = (p.threads ?? []).length, from = Math.max(0, to - (s.page ?? 3))) => ({ pageInfo: { hasPreviousPage: from > 0, startCursor: String(from) }, nodes: (p.threads ?? []).slice(from, to).map((t) => ({ id: t.id, isResolved: t.resolved })) });
-  if (q.includes("on IssueComment {")) { const c = s.comments?.find((c) => c.id === v.id); say({ node: c ? { pullRequest: { id: c.pr ?? idAt(c.url) }, body: c.body, lastEditedAt: c.edited ? c.updatedAt : null, author: c.by === null ? null : { __typename: c.by?.endsWith("[bot]") ? "Bot" : "User", login: c.by?.replace("[bot]", "") ?? "me" } } : null }); }
+  if (q.includes("issues(first: 100")) {
+    const p = s.prs.find((p) => "R " + p.repo === v.id) ?? die("No repository");
+    if (s.issueDown) die("Unavailable");
+    const nodes = s.issues ?? [], page = { nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false } };
+    say({ node: { id: v.id, nameWithOwner: p.repo, issues: page } });
+  } else if (q.includes("createIssue(")) {
+    const { repositoryId, title, body } = v.input;
+    const p = s.prs.find((p) => "R " + p.repo === repositoryId) ?? die("No repository");
+    const number = 50 + (s.issues ?? []).length;
+    const issue = { number, url: "https://github.com/" + p.repo + "/issues/" + number, repository: { id: repositoryId }, title, body };
+    (s.issues ??= []).push(issue); save();
+    if (s.lostIssue) die("Reply lost");
+    say({ createIssue: { issue } });
+  } else if (q.includes("on IssueComment {")) { const c = s.comments?.find((c) => c.id === v.id); say({ node: c ? { pullRequest: { id: c.pr ?? idAt(c.url) }, body: c.body, lastEditedAt: c.edited ? c.updatedAt : null, author: c.by === null ? null : { __typename: c.by?.endsWith("[bot]") ? "Bot" : "User", login: c.by?.replace("[bot]", "") ?? "me" } } : null }); }
   else if (q.includes("issueComments")) {
     // The newest first, two to a page, as GitHub does it by when they changed.
     const all = (s.comments ?? []).filter((c) => c.by === undefined).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)), from = v.after ? +v.after : 0;
@@ -137,7 +156,7 @@ if (a.join(" ") === "api user") {
     say({ viewer: { id: s.account ?? "U1" }, node: { ...its, baseRepository: { ...its.baseRepository, id: `R ${mine.repo}` }, comments: { pageInfo: { hasNextPage: from + 2 < all.length, endCursor: String(from + 2) }, nodes: all.slice(from, from + 2).map(({ id, ...c }) => { const { author, lastEditedAt, editor } = written(c); return { id, body: c.body, author, lastEditedAt, editor }; }) } } });
   } else if (q.includes("thread: node(")) {
     const one = mine.threads?.find((t) => t.id === v.thread); if (!one) die(`gh: Could not resolve to a node with the global id of '${v.thread}'`);
-    say({ viewer: { id: s.account ?? "U1" }, node: { ...its, baseRepository: { ...its.baseRepository, id: `R ${mine.repo}` }, unfinished: { nodes: (mine.reviews ?? []).filter((r) => r.state === "PENDING").map(({ id }) => ({ id })) } }, thread: { isResolved: one.resolved, comments: { nodes: one.comments.map(written) } } });
+    say({ viewer: { id: s.account ?? "U1" }, node: { ...its, baseRepository: { ...its.baseRepository, id: `R ${mine.repo}` }, unfinished: { nodes: (mine.reviews ?? []).filter((r) => r.state === "PENDING").map(({ id }) => ({ id })) } }, thread: { isResolved: one.resolved, viewerCanUnresolve: true, comments: { nodes: one.comments.map(written) } } });
   } else if (q.includes("addComment(")) {
     if (s.noTalk) refuse("Resource not accessible", "FORBIDDEN"); const p = s.prs.find((p) => idOf(p) === v.subject), c = id("IC"); (p.talk ??= []).push({ id: c, body: v.body, by: "me" }); (s.talked ??= []).push(v.body); save(); if (!after) say({ addComment: { commentEdge: { node: { id: c } } } });
   } else if (q.includes("updateIssueComment(")) {
@@ -164,8 +183,8 @@ if (a.join(" ") === "api user") {
     for (const { body, ...at } of v.threads) { const t = id("T"); (p.threads ??= []).push({ id: t, review: r, ...at, resolved: false, comments: [{ body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); }
     save(); if (s.thenFull) fill(10, { posts: 100 }); if (!after) say({ addPullRequestReview: { pullRequestReview: { url: p.reviews.at(-1).url, comments: { nodes: v.threads.map((t, i) => ({ id: `C ${p.threads.at(i - v.threads.length).id} 0`, body: t.body })) } } } });
   } else if (q.includes("addPullRequestReviewThreadReply(")) {
-    const p = byThread(v.thread), state = p.reviews?.some((r) => r.state === "PENDING") ? "PENDING" : "SUBMITTED"; p.threads.find((t) => t.id === v.thread).comments.push({ body: v.body, url: `${p.url}#r`, createdAt: now(), state, by: "me" }); if (state === "SUBMITTED") (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); say({ addPullRequestReviewThreadReply: { comment: { id: "x", state } } });
-  } else if (q.includes("resolveReviewThread(")) { const its = byThread(v.thread); if (!isMine(its) && ["READ", "TRIAGE"].includes(its.perm)) die("Resource not accessible"); byThread(v.thread).threads.find((t) => t.id === v.thread).resolved = true; save(); say({ resolveReviewThread: { thread: { id: v.thread } } });
+    const p = byThread(v.thread), state = p.reviews?.some((r) => r.state === "PENDING") ? "PENDING" : "SUBMITTED"; p.threads.find((t) => t.id === v.thread).comments.push({ body: v.body, url: `${p.url}#r`, createdAt: now(), state, by: "me" }); if (state === "SUBMITTED") (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); say({ addPullRequestReviewThreadReply: { comment: { id: "x", state, url: s.missingReplyUrl ? null : p.url + "#r" } } });
+  } else if (q.includes("resolveReviewThread(")) { const its = byThread(v.thread); if (!isMine(its) && ["READ", "TRIAGE"].includes(its.perm)) die("Resource not accessible"); byThread(v.thread).threads.find((t) => t.id === v.thread).resolved = !q.includes("unresolveReviewThread("); save(); say({ resolveReviewThread: { thread: { id: v.thread } } });
   } else die("unexpected query " + q);
   if (after) fail();
 } else if (a[0] === "api" && a[1].includes("/activity?")) {
@@ -187,6 +206,11 @@ if (a.join(" ") === "api user") {
   if (f && !after) die("HTTP 502");
   const p = s.prs.find((p) => a[1] === `repos/${p.repo}/pulls/${p.number}/comments`); const isFile = v.subject_type === "file"; if ((isFile ? s.noFiles?.includes(v.path) : s.noLines || v.side !== "RIGHT") || !has(p, v.path, isFile ? undefined : v.line) || p.reviews?.some((r) => r.state === "PENDING")) { answer(JSON.stringify({ message: "Validation Failed", errors: [p.reviews?.some((r) => r.state === "PENDING") ? "user_id can only have one pending review per pull request" : { resource: "PullRequestReviewComment", code: "invalid", field: isFile ? "path" : "line" }], status: "422" }), { status: "422 Unprocessable Entity" }); die("gh: Validation Failed (HTTP 422)"); }
   const t = id("T"); (p.threads ??= []).push({ id: t, path: v.path, ...(isFile ? {} : { line: v.line, startLine: v.start_line }), resolved: false, comments: [{ body: v.body, url: `${p.url}#c${t}`, createdAt: now(), state: "SUBMITTED", by: "me" }] }); (p.reviews ??= []).push({ id: id("PRR"), state: "COMMENTED", body: "", url: "" }); save(); if (s.whilePosting) { Object.assign(p, s.whilePosting); delete s.whilePosting; save(); } if (after) die("HTTP 502"); answer(JSON.stringify({ node_id: `C ${t} 0` }));
+} else if (a[0] === "api" && a[1].includes("/check-runs?")) {
+  answer(JSON.stringify({check_runs:s.checkRuns ? [
+    { head_sha:s.prs[0].sha, name:"Curr\u202eent job", conclusion:"success" },
+    { head_sha:"stale", name:"Other commit", conclusion:"failure" },
+  ] : []}));
 } else if (a[0] === "api") {
   if (s.noStatus) { fs.appendFileSync(path.join(F, "gh.log"), "no check\n"); if (s.noStatus === true) die("HTTP 403"); s.noStatus--; save(); die("HTTP 502"); }
   // Something changes right while a check with this state is written.
