@@ -4674,6 +4674,44 @@ const scenarios: any[] = [
           ...eq("answer only with reply",replies.join(" ").includes("Checked the reply"),mode==="dispute")];
       }),readOnly?READS:TEAM);
   })),
+  ...[false,true].map(update => test("one comment: a first reply during review survives an evidence update "+update,THEIRS,()=>({
+    review:[rev2([A]),()=>{reply(0,"Consider the default",{by:"octocat"});return rev2([],{earlier:{E1:{
+      is:"still needed",reason:"",worsening:update?"A second row is lost.":""}}});}],
+    replies:{output:{rulings:{E1:{is:"dropped",reason:"The default handles it."}}}},
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* on(w,wf); yield* theirPush(w,wf); yield* theirPush(w,wf,3); yield* go(w,wf,3);
+    return [...eq("read once",said(w,"replies").length,1),...eq("resolved",comments()[0].resolved,true),
+      ...eq("evidence",hub().includes("A second row is lost."),update)];
+  }),TEAM)),
+  ...["reclassified","opaque","code"].map(mode=>test("one comment: public teammate evidence "+mode,
+    {...THEIRS,pr:{by:"octocat",private:false}},()=>({
+      review:[rev2([A]),rev2(mode==="reclassified"?[{...B,isSecurity:true,repeats:"E1"}]:[],
+        {earlier:{E1:{is:"still needed",reason:"",worsening:mode==="opaque"?"x".repeat(48):mode==="code"?"Rows > 2 are lost.":"Previously hidden rows become visible."}}})],
+    }),Effect.fn(function* (w:any,wf:any) {
+      yield* on(w,wf); yield* theirPush(w,wf); yield* theirPush(w,wf,3);
+      return [...eq("one thread",comments().length,1),...eq("public reply",comments()[0].replies.length,mode==="code"?1:0),
+        ...eq("no disclosure",/Previously hidden|Bad word|x{48}/.test(hub()),false)];
+    }),TEAM)),
+  ...["words","resolved dispute","resolved during review","redacted"].map(mode=>test("one comment: private teammate escalation "+mode,THEIRS,()=>({
+    review:[rev2([{...A,isSecurity:true}]), ...[1,2].map(i=>()=>{
+      if(mode==="resolved during review" && i===1) resolveAll();
+      return rev2([{...B,isSecurity:true,repeats:"E1",
+        problem:mode==="words"?"A password leaks when count > 2.":mode==="redacted"?"Contact user@example.com":"New impact"}],E1("still needed"));
+    })],
+  }),Effect.fn(function* (w:any,wf:any) {
+    yield* on(w,wf); yield* theirPush(w,wf);
+    if(mode.startsWith("resolved")){
+      sql("UPDATE workflow_store SET value_json=json_set(value_json,'$.decisions',json('"+JSON.stringify({[pr().threads[0].id]:{review:"prior",summary:"Earlier"}})+"')) WHERE key LIKE 't3rabbit/pr/%'");
+      if(mode==="resolved dispute") resolveAll();
+    }
+    yield* theirPush(w,wf,3);
+    const first=stored("t3rabbit/pr/")[0].escalated.length;
+    yield* theirPush(w,wf,6);
+    const [item]=comments();
+    return [...eq("first delivery",first,mode==="resolved during review"?0:1),...eq("open",item.resolved,false),
+      ...eq("once",item.replies.length,1),...has("escalation",item.replies.join(" "),"Major."),
+      ...eq("no email",hub().includes("user@example.com"),false),...eq("recorded",stored("t3rabbit/pr/")[0].escalated.length,1)];
+  }),TEAM)),
   test("one comment: a teammate sees a disputed security escalation once, not rewordings", THEIRS, () => ({
     review: [rev2([{...A,isSecurity:true}]),
       rev2([{...A,isSecurity:true,repeats:"E1",problem:"Same harm"}], E1("still needed")),

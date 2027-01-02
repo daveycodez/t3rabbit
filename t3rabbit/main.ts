@@ -2301,7 +2301,8 @@ const answerOn = Effect.fn(function* (pr: Parameters<typeof mayNotWrite>[0], run
     }));
     if (gone !== "") return gone;
   }
-  const read = verdicts.flatMap(({ comment: { id, replies } }) => replies.filter(({ by }) => by !== "reviewer").slice(-1).map(({ at }) => [id, at]));
+  // Even an empty snapshot matters. A first reply can arrive before our evidence update.
+  const read = verdicts.map(({ comment: { id, replies } }) => [id, replies.findLast(r => r.by !== "reviewer")?.at ?? ""]);
   yield* note(pr.id, (state) => ({ ...state, read: { ...state.read, ...Object.fromEntries(read) } }));
   return "";
 });
@@ -6305,7 +6306,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 32,
+    version: 33,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -6787,6 +6788,7 @@ const review = workflow(
       }),
     );
     const escalated = new Set(before.state.escalated);
+    const updates = new Map<string, { text: string; raised: boolean }>();
     const priorChecks = before.state.checkNotes;
     const checksHere = !onlyReads && !before.state.strangers && !pr.by && !pr.isOnce && priorChecks?.sha === pr.sha && sameOwner(priorChecks.author, pr.author) ? priorChecks : undefined;
     const assessed = (key: string) => pr.of === "replies" && !before.comments.some(c => c.id === key && hasReply(c))
@@ -6934,6 +6936,11 @@ const review = workflow(
           const shown = shows && gets ? yield* showStatus(pr, { isReview: pr.of !== "replies", found }) : undefined;
           // The message goes by the same, also if it was read again.
           const { comments } = shown ?? found;
+          // A thread may have closed while we were posting. Count only visible escalations.
+          for (const c of comments) {
+            const update = updates.get(c.id);
+            if (update?.raised && c.replies.some(r => r.by === "reviewer" && r.says.includes(update.text))) escalated.add(c.id);
+          }
           const { forMe, open } = standingOf(comments, []);
           const clean = !forMe.length && !open.length && !state.kept?.length && !state.owed && state.unsecured === undefined;
           const history = before.state.history!;
@@ -7064,7 +7071,6 @@ const review = workflow(
     const worse: Record<string, string> = {};
     // A teammate has no author turn. Keep publishable updates separate from private dispute summaries.
     const githubOnly = isTheirs && pr.posts && !pr.isOnce;
-    const updates = new Map<string, string>();
     /** Use the same transitions for replies alone and replies read with a new push. */
     const outcome = (one: Open, answer?: Ruling) => {
       const { key, comment, point } = one;
@@ -7156,7 +7162,7 @@ const review = workflow(
       if (is === "fixed" || is === "dropped") return [{ comment, is, reason, noted: noted[comment.id] }];
       const answering = hasReply(comment) || (decided && before.state.decisions?.[comment.id]?.fresh);
       const parts = answering ? [reason] : [];
-      const update = updates.get(comment.id);
+      const update = updates.get(comment.id)?.text;
       if (update && !parts.some(text => text.includes(update)) &&
           !comment.replies.some(r => r.by === "reviewer" && r.says.includes(update))) {
         parts.push("New evidence of greater harm: " + update);
@@ -7610,12 +7616,18 @@ const review = workflow(
       return !!(comment || point.review) === isPosted(copy) && ON_SECURITY.test(heading[0]) === copy.isSecurity &&
         !(copy.isSecurity && before.state.decisions?.[key]?.choice === "drop");
     };
-    const updateThread = ({ comment, key }: Open, evidence: string | undefined) => {
-      if (!githubOnly || !comment?.isShown || comment.resolved || comment.wasResolved || !evidence) return;
+    // The current review can reclassify an ordinary comment before its ruling is published.
+    const restricted = new Set(each.filter(p => p.isSecurity).map(p => p.repeats));
+    const updateThread = ({ name, comment, key }: Open, evidence: string | undefined, raised = false) => {
+      if (!githubOnly || !comment || comment.resolved || !evidence || updates.get(key)?.raised) return;
+      if (!pr.isPrivate && (comment.isSecurity || restricted.has(name))) return;
       const words = evidence.trim().replace(/\s+/g, " ");
-      if (!words || defused(words, "") !== words || /[\p{Cc}\p{Cf}<>@]|:\/\/|\[(?:removed|folder|email)\]|\b(?:private|sensitive|secrets?|passwords?|credentials?|api[ -]?key)\b/iu.test(words)) return;
-      if (!pr.isPrivate && (comment.isSecurity || sensitiveText(words))) return;
-      updates.set(key, cutTo(words, 500));
+      const unsafe = !comment.isShown || !words || defused(words, "") !== words ||
+        /[\p{Cc}\p{Cf}<@]|:\/\/|\]\(|\[(?:removed|folder|email)\]|[a-z0-9_=-]{40,}|\b(?:private|sensitive|secrets?|passwords?|credentials?|api[ -]?key)\b/iu.test(words) ||
+        (onlyReads && words.includes(">"));
+      if (!pr.isPrivate && (unsafe || sensitiveText(words) || /bypass|\b(?:cve|ssrf|pii|idor|path traversal)\b/i.test(words))) return;
+      const detail = unsafe ? "Recheck the increased impact. Details withheld." : cutTo(words, 500);
+      updates.set(key, { text: (raised ? "Major. " : "") + detail, raised });
     };
     const repeatedRegressions = new Set<string>();
     for (const one of open) {
@@ -7629,8 +7641,8 @@ const review = workflow(
       const proof = copy.worsening?.trim() || earlier[prior.name]?.worsening?.trim();
       const raised = copy.isSecurity && copy.severity === "major" && !escalated.has(key) && HEADING.exec(point.problem)?.[0].startsWith("**Minor");
       if (!proof && !raised) return;
-      updateThread(prior, raised ? "Major. " + (proof || copy.problem) : proof);
-      if (raised) escalated.add(key);
+      updateThread(prior, proof || copy.problem, raised);
+      if (raised && !(githubOnly && prior.comment)) escalated.add(key);
       worse[key] = (copy.severity === "major" ? "Major. " : "") +
         [proof && cutTo(proof, 500), cutTo(copy.problem, 500)].filter(Boolean).join(" ");
       if (copy.change === "regressed") repeatedRegressions.add(key);
