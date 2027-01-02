@@ -346,6 +346,8 @@ Each security attempt has 20 minutes in total, including any wait for permission
 
 If T3 confirms it stopped a timed-out security turn, T3Rabbit checks that the same review still owns the open PR at that commit. It allows one recovery attempt across all security reviewers, using the next different eligible model in the configured security review order. It skips the timed-out model even on another provider and skips models already covering other security slots. The recovery instructions allow only reading existing files and the diff, prohibit commands, tests, probes and permission requests, and require reporting verification gaps. A manual stop, an uncertain stop, a refusal or a permission denial ends the attempt. Read-only reviews stay on their isolated tools and get no recovery turn.
 
+For a failed read-only Codex turn, the CLI gives T3Rabbit only an error message. T3Rabbit can try another reviewer for a recognizable service failure, such as overload or a usage limit. An unrecognized message leaves the review incomplete because it could be a refusal.
+
 If no replacement is eligible, recovery fails or only some security reviewers finish, T3Rabbit saves completed findings and check notes in a private report. It gives no clearance or fix request from the incomplete batch. The next push still needs security review from the last successful coverage point.
 
 With `always: true`, every push gets one, and nobody is asked:

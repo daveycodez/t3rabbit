@@ -4241,7 +4241,7 @@ const askCodex = Effect.fn(function* ({ command, home = join(HOME, ".codex") }: 
       // Another version, or what this computer has set up for all its users, can give it more than was taken away above.
       const isFine = !type?.startsWith("item.") || CODEX_DOES.includes(item?.type) || (item?.type === "tool_call" && CODEX_TOOLS.includes(item.tool));
       if (!CODEX_SAYS.includes(type) || !isFine) throw new Error(`it did more than it should: ${item?.tool ?? item?.type ?? type}`);
-      if (type === "turn.failed") throw new Error(CODEX_DENIALS.includes(error?.codexErrorInfo) ? "model refused to answer" : error?.message ?? type);
+      if (type === "turn.failed") throw new Error(`${type}: ${error?.message ?? ""}`);
       if (type === "turn.completed") isDone = true;
     },
   );
@@ -5069,7 +5069,9 @@ const SECURITY_TIMEOUT = "20 minutes";
 // T3 appends detail when the stop wasn't confirmed. Those turns may still be running.
 const STOPPED_ON_TIMEOUT = "the agent's turn was stopped: it was not done after 20m";
 // Text-only failures. A provider's EACCES or HTTP 403 is not a denied tool request.
-const SECURITY_REFUSAL = /\b(?:(?:model|user|provider) refused|safeguards flagged this message|flagged for possible (?:cybersecurity|biological) risk|safety policy|policy (?:blocked|denied|violation)|approval (?:denied|rejected|required)|permission request (?:denied|rejected))\b|^(?:the agent's turn was cut short: |the agent could not be started: |claude: |codex: )?(?:failed: )?permission denied\b/i;
+const SECURITY_REFUSAL = /\b(?:(?:model|user|provider) refused|safeguards flagged this message|flagged for possible (?:cybersecurity|biological) risk|(?:safety|content|cyber|bio|misalignment)[ _]policy(?:_violation)?|inference[ _]hook[ _](?:blocked|denied)|policy (?:blocked|denied|violation)|approval (?:denied|rejected|required)|permission request (?:denied|rejected))\b|^(?:the agent's turn was cut short: |the agent could not be started: |claude: |codex: )?(?:(?:turn\.)?failed: )?permission denied\b/i;
+// Codex exec gives no code for a failed turn. An opaque message can be a customized refusal.
+const CODEX_SERVICE_FAILURE = /\b(?:overloaded|at capacity|(?:rate|usage) limit|quota|service unavailable|connection (?:refused|reset|timed out)|not signed in|EACCES|403 access denied|(?:HTTP|status) (?:40[13]|429|50[0234]))\b/i;
 const RECOVER_SECURITY = "Recovery attempt. Use only the existing diff and repository files through read-only file tools. Do not run shell commands, tests, project code or probes. Do not ask for permissions. Report material verification gaps in checks.";
 const LATER = "The security review can't run just now. It is tried again.";
 /** What the check says if one that every push has to get never came, as when the user stopped it. */
@@ -6242,7 +6244,7 @@ const pauseFixes = Effect.fn(function* (pending: Untold, why: string, explicit: 
 const review = workflow(
   "t3rabbit",
   {
-    version: 24,
+    version: 25,
     payload: Schema.Struct({
       ...Pr.fields,
       pausedStart: Schema.optional(Schema.Boolean),
@@ -6425,9 +6427,13 @@ const review = workflow(
           const read: any = yield* security
             ? step.try(its, { returns: Schema.NullOr(returns as Schema.Codec<any>) }, work.pipe(Effect.timeoutOption(SECURITY_TIMEOUT), Effect.map(Option.getOrNull)))
             : step.try(its, { returns }, work);
-          if (security && (read.outcome === "failed" ? read.reason.includes("it was not done after") || SECURITY_REFUSAL.test(read.reason) : read.value === null))
-            return { is: "incomplete" as const };
-          if (read.outcome === "failed") return yield* fails(read.reason);
+          if (read.outcome === "failed") {
+            const { reason } = read;
+            const opaque = reason.includes("turn.failed:") && !CODEX_SERVICE_FAILURE.test(reason);
+            if (security && (opaque || reason.includes("it was not done after") || SECURITY_REFUSAL.test(reason))) return { is: "incomplete" as const };
+            return yield* fails(reason);
+          }
+          if (security && read.value === null) return { is: "incomplete" as const };
           const { value } = read;
           if (value.needsSecurityReview) yield* onSecurity?.(value.securityReason) ?? Effect.void;
           yield* saveDiscoveries(its, value.existing);
